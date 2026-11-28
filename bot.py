@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+from shutil import disk_usage
 import sqlite3
 import subprocess
 import tempfile
@@ -365,7 +366,10 @@ def menu(owner):
     rows.append([InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg"),
                  InlineKeyboardButton("☁️ سرور AWS", callback_data="aws")])
     if owner:
-        rows.append([InlineKeyboardButton("👑 پنل مدیریت", callback_data="license_panel")])
+        rows.append([
+            InlineKeyboardButton("👑 پنل مدیریت", callback_data="license_panel"),
+            InlineKeyboardButton("📊 منابع میزبان ربات", callback_data="host_resources"),
+        ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -718,6 +722,63 @@ async def server_button(update, context):
             return
         if not await login_server(update, context, password, remember=False):
             await show_saved_password_retry(query.message, state)
+
+
+def host_cpu_ticks():
+    with open("/proc/stat", encoding="ascii") as proc_stat:
+        fields = proc_stat.readline().split()
+    if len(fields) < 9 or fields[0] != "cpu":
+        raise ValueError("Missing aggregate CPU counters")
+    ticks = [int(value) for value in fields[1:9]]
+    return sum(ticks), ticks[3] + ticks[4]
+
+
+def host_resource_report():
+    total_before, idle_before = host_cpu_ticks()
+    time.sleep(1)
+    total_after, idle_after = host_cpu_ticks()
+    elapsed = total_after - total_before
+    cpu = 100 * (1 - (idle_after - idle_before) / elapsed) if elapsed > 0 else None
+    memory = {}
+    for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+        key, value = line.split(":", 1)
+        if key in {"MemTotal", "MemAvailable"}:
+            memory[key] = int(value.split()[0]) * 1024
+    ram_total = memory["MemTotal"]
+    ram_used = ram_total - memory["MemAvailable"]
+
+    def usage(label, used, total):
+        gib = 1024 ** 3
+        return f"{label} · {used / gib:.2f} از {total / gib:.2f} GiB ({used / total:.1%})"
+
+    root_disk = disk_usage("/")
+    lines = [
+        "📊 منابع میزبان ربات",
+        f"CPU · {max(0, min(100, cpu)):.1f}٪" if cpu is not None else "CPU · در دسترس نیست",
+        usage("رم", ram_used, ram_total),
+        usage("دیسک /", root_disk.used, root_disk.total),
+    ]
+    if ROOT.stat().st_dev != Path("/").stat().st_dev:
+        bot_disk = disk_usage(ROOT)
+        lines.append(usage("دیسک محل نصب ربات", bot_disk.used, bot_disk.total))
+    return "\n".join(lines)
+
+
+async def host_resources_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_operator(update):
+        return
+    clear(context)
+    try:
+        report = await asyncio.to_thread(host_resource_report)
+    except (OSError, KeyError, ValueError, ZeroDivisionError):
+        report = "خواندن منابع میزبان ربات ناموفق بود."
+    await query.message.reply_text(
+        report, reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 تازه‌سازی", callback_data="host_resources"),
+        ]]),
+    )
 
 
 async def license_panel(message):
@@ -5097,6 +5158,7 @@ if __name__ == "__main__":
         kamatera_server_button,
         pattern=r"^kms:[a-f0-9]{16}:(?:(?:page|detail):[0-9]+|power:(?:on|off|restart)|(?:confirm|status|delete):0|confirm:delete)$",
     ))
+    add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
     add(CallbackQueryHandler(my_servers, pattern=r"^my_servers$"))
     add(CallbackQueryHandler(
         server_button,
