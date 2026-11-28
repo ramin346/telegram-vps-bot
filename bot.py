@@ -38,6 +38,7 @@ import cloudflare
 import cloud_saved
 import database_backup
 import dns_rotation
+import dns_watch
 import hetzner
 import host_checks
 import host_monitor
@@ -273,6 +274,7 @@ def init_servers(db):
     replacement.init(db)
     dns_rotation.init(db)
     host_monitor.init(db)
+    dns_watch.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
@@ -3875,11 +3877,95 @@ async def host_check_button(update, context):
             [InlineKeyboardButton("🇮🇷 پینگ از ایران", callback_data="hc:ping"),
              InlineKeyboardButton("ℹ️ اطلاعات IP", callback_data="hc:info")],
             [InlineKeyboardButton("🕒 پایش دوره‌ای", callback_data="hc:monitor")],
+            [InlineKeyboardButton("🌐 پایش IP ساب‌دامنه", callback_data="dw:menu")],
             [InlineKeyboardButton("بازگشت", callback_data="cancel")],
         ]))
         return
     context.user_data["host_check"] = query.data.split(":")[1]
     await query.message.reply_text("یک IP عمومی یا نام دامنه بفرست. برای لغو /cancel را بزن.")
+
+
+async def dns_watch_menu(message, user_id):
+    row = dns_watch.get(ADMIN_DB, user_id)
+    rows = [[InlineKeyboardButton("✏️ تنظیم پایش" if row else "➕ تنظیم پایش", callback_data="dw:setup")]]
+    text = "🌐 پایش IP ساب‌دامنه"
+    if row:
+        _, host, interval, due_at, _ = row
+        date = datetime.fromtimestamp(due_at, ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+        text += f"\n{host}\nهر {interval / 3600:g} ساعت\nبررسی بعدی: {date} به وقت تهران"
+        rows.append([InlineKeyboardButton("⏹ توقف پایش", callback_data="dw:stop")])
+    rows.append([InlineKeyboardButton("بازگشت", callback_data="host_checks")])
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def dns_watch_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    user_id = update.effective_user.id
+    if query.data == "dw:setup":
+        context.user_data["dns_watch"] = {"step": "hostname"}
+        await query.message.reply_text("ساب‌دامنهٔ موردنظر را بفرست، مثلاً node.example.com.")
+        return
+    if query.data == "dw:stop":
+        dns_watch.remove(ADMIN_DB, user_id)
+        await query.message.reply_text("پایش IP متوقف شد.")
+    await dns_watch_menu(query.message, user_id)
+
+
+async def dns_watch_text(update, context):
+    state = context.user_data["dns_watch"]
+    message = update.message
+    value = message.text.strip()
+    if state["step"] == "hostname":
+        try:
+            state["hostname"] = ssl_domain(value)
+        except ValueError:
+            await message.reply_text("یک ساب‌دامنهٔ معتبر، بدون URL یا پورت، بفرست.")
+            return
+        state["step"] = "interval"
+        await message.reply_text("هر چند ساعت گزارش بفرستم؟ عددی بین ۰٫۲۵ و ۷۲۰ بفرست. مثلاً ۳.")
+        return
+    try:
+        value = value.replace("٫", ".")
+        if not re.fullmatch(r"d{1,3}(?:.d{1,4})?", value):
+            raise ValueError
+        interval = int(Decimal(value) * 3600)
+        if not host_monitor.MIN_INTERVAL <= interval <= host_monitor.MAX_INTERVAL:
+            raise ValueError
+    except (ValueError, InvalidOperation):
+        await message.reply_text("یک عدد بین ۰٫۲۵ و ۷۲۰ ساعت بفرست.")
+        return
+    user_id = update.effective_user.id
+    hostname = state["hostname"]
+    addresses = await dns_watch.resolve(hostname)
+    dns_watch.save(ADMIN_DB, user_id, hostname, interval, addresses)
+    clear(context)
+    await message.reply_text(dns_watch.report(hostname, addresses, None)[:3500])
+    await dns_watch_menu(message, user_id)
+
+
+async def run_dns_watch(bot, row):
+    user_id, hostname, _, _, previous = row
+    if not user_has_access(user_id):
+        dns_watch.advance(ADMIN_DB, row)
+        return
+    addresses = await dns_watch.resolve(hostname)
+    if not user_has_access(user_id) or dns_watch.get(ADMIN_DB, user_id) != row:
+        return
+    try:
+        text = dns_watch.report(hostname, addresses, json.loads(previous) if previous is not None else None)
+        await send_monitor_report(bot, user_id, text)
+    except TelegramError:
+        dns_watch.advance(ADMIN_DB, row, retry=True)
+    else:
+        dns_watch.advance(ADMIN_DB, row, addresses)
+
+
+async def dns_watch_job(context):
+    await asyncio.gather(*(run_dns_watch(context.bot, row) for row in dns_watch.due(ADMIN_DB)))
 
 
 async def host_check_text(update, context):
@@ -4981,6 +5067,9 @@ async def handle_text(update, context):
     if "host_monitor" in state:
         await host_monitor_text(update, context)
         return
+    if "dns_watch" in state:
+        await dns_watch_text(update, context)
+        return
     if "host_check" in state:
         await host_check_text(update, context)
         return
@@ -5145,6 +5234,7 @@ if __name__ == "__main__":
         aws_button,
         pattern=r"^(?:aws(?::(?:list|new|key))?|awp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm|list|refresh|start|stop|reboot|terminate))$",
     ))
+    add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
     add(CallbackQueryHandler(
@@ -5197,6 +5287,7 @@ if __name__ == "__main__":
     application.add_error_handler(report_error)
     application.job_queue.run_repeating(dns_rotation_job, interval=15, first=1)
     application.job_queue.run_repeating(host_monitor_job, interval=60, first=5)
+    application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
     application.run_polling(drop_pending_updates=True, allowed_updates=["message", "callback_query"])

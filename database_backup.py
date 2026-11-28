@@ -1,8 +1,10 @@
 import base64
+from ipaddress import ip_address
 import json
 import os
 
 import dns_rotation
+import host_checks
 import host_monitor
 import replacement
 
@@ -33,6 +35,8 @@ TABLES = {
     "aws_accounts": (("user_id", "i"), ("credentials", "s")),
     "cherry_accounts": (("user_id", "i"), ("token", "s")),
     "host_monitors": (("user_id", "i"), ("hosts", "t"), ("next_at", "i")),
+    "dns_watches": (("user_id", "i"), ("hostname", "t"), ("interval", "i"),
+                    ("next_at", "i"), ("addresses", "t?")),
     "host_monitor_settings": (("user_id", "i"), ("interval", "i")),
     "node_replacements": (
         ("id", "i"), ("user_id", "i"), ("rotation_id", "n"), ("target", "t"), ("provider", "t"),
@@ -90,7 +94,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         rotations = contents.get("dns_rotations", [])
@@ -125,6 +129,14 @@ def restore_file(data, password, storage_cipher):
             if rotation.account_id is not None and profiles.get(rotation.account_id) != rotation.user_id:
                 raise ValueError
             dns_rotation.read_steps(rotation)
+        for _, hostname, seconds, next_at, addresses in rows["dns_watches"]:
+            if (host_checks.parse_host(hostname) != hostname or ":" in hostname
+                    or hostname.rsplit(".", 1)[-1].isdigit() or next_at > 253402200000
+                    or not host_monitor.MIN_INTERVAL <= seconds <= host_monitor.MAX_INTERVAL):
+                raise ValueError
+            if addresses is not None:
+                for address in host_monitor.read_hosts(addresses):
+                    ip_address(address)
         for _, seconds in rows["host_monitor_settings"]:
             if not host_monitor.MIN_INTERVAL <= seconds <= host_monitor.MAX_INTERVAL:
                 raise ValueError
