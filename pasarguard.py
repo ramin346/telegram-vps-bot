@@ -1,6 +1,7 @@
 """PasarGuard panel API and per-user connection settings."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 import asyncio
 import json
@@ -94,6 +95,8 @@ class Panel:
                     f"مسیر /api/{path} در این آدرس پیدا نشد (HTTP 404). "
                     "آدرس ورود پنل، پورت و مسیر پراکسی معکوس را بررسی کن."
                 ) from None
+            if status == 403 and path == "node/usage":
+                raise PanelError("کلید به آمار نودها دسترسی ندارد (HTTP 403). مجوز nodes:stats را در پنل بررسی کن.") from None
             if status == 403 and path == "cores":
                 raise PanelError("کلید به خواندن Core دسترسی ندارد (HTTP 403). مجوز cores:read را در پنل بررسی کن.") from None
             raise PanelError(f"پنل پاسارگارد خطای HTTP {status} داد.") from None
@@ -123,6 +126,25 @@ class Panel:
                 return
             raise PanelError("نودی با همین آدرس یا نام و تنظیمات متفاوت در پنل وجود دارد.")
         await self.request("POST", "node", json=node)
+
+    async def recent_node_usage(self):
+        end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        start = end - timedelta(hours=6)
+        data = await self.request("GET", "node/usage", params={
+            "start": start.isoformat(), "end": end.isoformat(), "period": "minute", "group_by_node": "true",
+        })
+        stats = data["stats"]
+        rows = []
+        missing = 0
+        for node in await self.nodes():
+            buckets = stats.get(str(node["id"]))
+            if not buckets:
+                missing += 1
+                continue
+            uplink = sum(bucket["uplink"] for bucket in buckets)
+            downlink = sum(bucket["downlink"] for bucket in buckets)
+            rows.append((node["name"], node["address"], uplink + downlink))
+        return start, end, rows, missing
 
     async def nodes(self):
         nodes = []
