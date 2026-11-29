@@ -99,7 +99,7 @@ def safe_keyboard(markup):
         for button in row:
             data = button.callback_data
             if button.copy_text or (isinstance(data, str) and (
-                {"confirm", "make", "apply", "rot_confirm", "rot_remove", "revoke", "keep", "auto"} & set(data.split(":"))
+                {"confirm", "zone_confirm", "make", "apply", "rot_confirm", "rot_remove", "revoke", "keep", "auto"} & set(data.split(":"))
             )):
                 return False
     return True

@@ -60,6 +60,15 @@ async def zones(token):
     return await collection("/zones", token, 50)
 
 
+async def create_zone(token, account_id, name):
+    result = (await request("POST", "/zones", token, payload={
+        "account": {"id": account_id}, "name": name, "type": "full",
+    })).get("result")
+    if not isinstance(result, dict) or not result.get("id"):
+        raise APIError()
+    return result
+
+
 async def records(token, zone_id, search=""):
     filters = {"name.contains": search} if search else {}
     return await collection(records_path(zone_id), token, 100, **filters)

@@ -3116,7 +3116,8 @@ async def cf_account_menu(message, state):
     await message.reply_text(
         f"حساب Cloudflare: {state['account_name']}",
         reply_markup=cf_keyboard(state, [
-            [("🌐 مدیریت DNS", "zones"), ("🔑 تعویض توکن همین حساب", "replace")],
+            [("🌐 مدیریت DNS", "zones"), ("➕ افزودن دامنه", "add_zone")],
+            [("🔑 تعویض توکن همین حساب", "replace")],
             [("تغییر حساب", "accounts")],
         ]),
     )
@@ -3315,7 +3316,30 @@ async def cloudflare_button(update, context):
         await message.reply_text("ابتدا API Token را ثبت کن.")
         return
     try:
-        if action == "zones":
+        if action == "add_zone" and state.get("step") == "account":
+            state.update(step="zone_account_id")
+            state.pop("nonce", None)
+            await message.reply_text(
+                "Account ID کلودفلر را بفرست. این شناسهٔ ۳۲ کاراکتری در داشبورد حساب Cloudflare نمایش داده می‌شود."
+            )
+        elif action == "zone_confirm" and state.get("step") == "zone_review":
+            state.pop("nonce", None)
+            result = await cloudflare.create_zone(token, state["zone_account_id"], state["zone_name"])
+            nameservers = [name for name in (result.get("name_servers") or []) if isinstance(name, str)]
+            text = f"دامنهٔ {state['zone_name']} به Cloudflare اضافه شد."
+            if nameservers:
+                text += ("\n\nNameserverهای Cloudflare را در پنل ثبت‌کنندهٔ دامنه وارد کن:"
+                         + "\n" + "\n".join(nameservers))
+            else:
+                text += "\nNameserverهای فعال‌سازی را در داشبورد Cloudflare ببین."
+            text += "\nقبل از تغییر Nameserverها، رکوردهای فعلی DNS را در Cloudflare بررسی کن."
+            state["step"] = "account"
+            await message.reply_text(text, reply_markup=cf_keyboard(state, [
+                [("🌐 فهرست دامنه‌ها", "zones"), ("بازگشت به حساب", "account_menu")],
+            ]))
+        elif action == "account_menu":
+            await cf_account_menu(message, state)
+        elif action == "zones":
             rows = await cloudflare.zones(token)
             state.update(step="zones", choices=[(row, row["name"]) for row in rows])
             await cf_picker(message, state)
@@ -3378,7 +3402,7 @@ async def cloudflare_button(update, context):
         elif action == "rotate" or action.startswith("rot_"):
             await cf_rotation_button(message, state, token, update.effective_user.id, action, context)
     except cloudflare.APIError as exc:
-        await cf_error(message, state, exc, action in {"confirm", "rot_confirm"})
+        await cf_error(message, state, exc, action in {"confirm", "rot_confirm", "zone_confirm"})
 
 
 async def cf_error(message, state, exc, writing=False):
@@ -3397,6 +3421,26 @@ async def cloudflare_text(update, context):
     step = state.get("step")
     value = message.text.strip()
     user_id = update.effective_user.id
+    if step == "zone_account_id":
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", value):
+            await message.reply_text("Account ID باید ۳۲ کاراکتر از اعداد و حروف a تا f باشد.")
+            return
+        state.update(step="zone_name", zone_account_id=value.lower())
+        await message.reply_text("دامنهٔ اصلی را بفرست، مثلاً example.com.")
+        return
+    if step == "zone_name":
+        try:
+            state["zone_name"] = ssl_domain(value)
+        except ValueError:
+            await message.reply_text("یک دامنهٔ معتبر بدون URL یا پورت بفرست.")
+            return
+        state["step"] = "zone_review"
+        await message.reply_text(
+            f"دامنهٔ {state['zone_name']} به حساب «{state['account_name']}» اضافه شود؟"
+            f"\nAccount ID: {state['zone_account_id']}",
+            reply_markup=cf_keyboard(state, [[("✅ تأیید افزودن دامنه", "zone_confirm"), ("لغو", "account_menu")]]),
+        )
+        return
     if step == "account_name":
         if not 1 <= len(value) <= 40 or not value.isprintable():
             await message.reply_text("نام حساب را در یک خط و حداکثر ۴۰ کاراکتر بفرست.")
@@ -5254,7 +5298,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         cloudflare_button,
-        pattern=r"^(?:cloudflare|cf:(?:key|zones|add)|cp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|accounts|replace|zones|list|edit_list|search|dns|add|type:(?:A|AAAA|CNAME|NS)|field:(?:name|content|proxied|ttl)|proxy:(?:on|off)|ttl:(?:1|60|300|600|1800|3600)|delete|confirm|rotate|rot_(?:next|review|confirm|list|refresh|now|cancel|delete|remove|replace|page:[0-9]{1,8})))$",
+        pattern=r"^(?:cloudflare|cf:(?:key|zones|add)|cp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|accounts|replace|zones|add_zone|zone_confirm|account_menu|list|edit_list|search|dns|add|type:(?:A|AAAA|CNAME|NS)|field:(?:name|content|proxied|ttl)|proxy:(?:on|off)|ttl:(?:1|60|300|600|1800|3600)|delete|confirm|rotate|rot_(?:next|review|confirm|list|refresh|now|cancel|delete|remove|replace|page:[0-9]{1,8})))$",
     ))
     add(CallbackQueryHandler(
         hetzner_button,
