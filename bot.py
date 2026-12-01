@@ -46,6 +46,7 @@ import host_monitor
 import kamatera
 import linode
 import navigation
+import node_quality
 import pasarguard
 import panel_install
 import replacement
@@ -277,6 +278,7 @@ def init_servers(db):
     dns_rotation.init(db)
     host_monitor.init(db)
     dns_watch.init(db)
+    node_quality.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
@@ -317,7 +319,7 @@ def save_server(user_id, address, username, password, key_data=None):
 
 def server_label(host, port, username):
     address = f"[{host}]" if ":" in host else host
-    return f"{username}@{address}:{port}"
+    return f"{username}@{address}:{port}" if username else f"{address}:{port}"
 
 
 def private_owner(update):
@@ -4002,6 +4004,7 @@ async def host_check_button(update, context):
              InlineKeyboardButton("ℹ️ اطلاعات IP", callback_data="hc:info")],
             [InlineKeyboardButton("🕒 پایش دوره‌ای", callback_data="hc:monitor")],
             [InlineKeyboardButton("🌐 پایش IP ساب‌دامنه", callback_data="dw:menu")],
+            [InlineKeyboardButton("📊 گزارش کیفیت ۲۴ ساعته", callback_data="quality:menu")],
             [InlineKeyboardButton("بازگشت", callback_data="cancel")],
         ]))
         return
@@ -4090,6 +4093,97 @@ async def run_dns_watch(bot, row):
 
 async def dns_watch_job(context):
     await asyncio.gather(*(run_dns_watch(context.bot, row) for row in dns_watch.due(ADMIN_DB)))
+
+
+async def quality_menu(message, user_id):
+    targets = node_quality.targets(ADMIN_DB, user_id)
+    rows = [
+        [InlineKeyboardButton("📊 نمایش گزارش", callback_data="quality:report")],
+        [InlineKeyboardButton("➕ افزودن نود یا تونل", callback_data="quality:add")],
+    ]
+    rows.extend([
+        [InlineKeyboardButton(f"حذف پایش {server_label(host, port, '')}"[:64], callback_data=f"quality:remove:{target_id}")]
+        for target_id, host, port in targets
+    ])
+    await message.reply_text(
+        "📊 کیفیت ۲۴ ساعته · تست TCP از ایران\n"
+        "هر ۱۵ دقیقه دسترسی به پورت بررسی می‌شود. گزارش از زمان افزودن هر مقصد شروع می‌شود.",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def quality_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    user_id = update.effective_user.id
+    action = query.data
+    message = query.message
+    if action == "quality:add":
+        if len(node_quality.targets(ADMIN_DB, user_id)) >= 10:
+            await message.reply_text("حداکثر ۱۰ مقصد را می‌توانی پایش کنی.")
+            return
+        context.user_data["quality"] = True
+        await message.reply_text("نام ساب‌دامنه یا IP و پورت کانفیگ را بفرست، مثلاً node.example.com:443")
+        return
+    if action.startswith("quality:remove:"):
+        node_quality.remove(ADMIN_DB, user_id, int(action.rsplit(":", 1)[1]))
+    if action == "quality:report":
+        now = int(time.time())
+        lines = ["📊 کیفیت اتصال TCP از ایران در ۲۴ ساعت گذشته"]
+        for target_id, host, port in node_quality.targets(ADMIN_DB, user_id):
+            ok, failed, latency, outages, unknown, count = node_quality.summary(ADMIN_DB, target_id, now)
+            lines.append(f"\n{server_label(host, port, '')}")
+            if not count:
+                lines.append("هنوز نمونه‌ای ثبت نشده است.")
+                continue
+            rate = f"{ok / (ok + failed):.1%} ({ok}/{ok + failed})" if ok + failed else "نامشخص"
+            speed = f"{latency:.0f} میلی‌ثانیه" if latency is not None else "—"
+            lines.append(
+                f"اتصال موفق: {rate} · میانگین زمان اتصال: {speed}\n"
+                f"دوره‌های قطعی مشاهده‌شده: {outages} · بررسی نامشخص: {unknown} از {count}"
+            )
+        if len(lines) == 1:
+            lines.append("اول یک مقصد برای پایش اضافه کن.")
+        await send_monitor_report(context.bot, user_id, "\n".join(lines))
+    await quality_menu(message, user_id)
+
+
+async def quality_text(update, context):
+    message = update.message
+    user_id = update.effective_user.id
+    value = message.text.strip()
+    try:
+        # The quality report measures the listener used by the configuration, so a port is required.
+        if not re.fullmatch(r"(?:\[[a-fA-F0-9:.]+\]|[^\s:]+):[0-9]{1,5}", value):
+            raise ValueError
+        host, port = parse_address(value)
+        host = host_checks.parse_host(host)
+        if len(node_quality.targets(ADMIN_DB, user_id)) >= 10:
+            await message.reply_text("حداکثر ۱۰ مقصد را می‌توانی پایش کنی.")
+            return
+        node_quality.add(ADMIN_DB, user_id, host, port)
+    except ValueError:
+        await message.reply_text("مقصد معتبر همراه پورت بفرست، مثلاً node.example.com:443 یا [2001:db8::1]:443.")
+        return
+    except sqlite3.IntegrityError:
+        await message.reply_text("این مقصد از قبل در فهرست پایش است.")
+        return
+    clear(context)
+    await message.reply_text("مقصد ذخیره شد. اولین نمونه تا نوبت بعدی زمان‌بند ثبت می‌شود.")
+    await quality_menu(message, user_id)
+
+
+async def quality_job(context):
+    async def sample(row):
+        ok = user_has_access(row[1])
+        result = await node_quality.probe(row[2], row[3]) if ok else None
+        if user_has_access(row[1]) or result is None:
+            node_quality.save_sample(ADMIN_DB, row, result, int(time.time()))
+
+    await asyncio.gather(*(sample(row) for row in node_quality.due(ADMIN_DB, int(time.time()))))
 
 
 async def host_check_text(update, context):
@@ -5191,6 +5285,9 @@ async def handle_text(update, context):
     if "host_monitor" in state:
         await host_monitor_text(update, context)
         return
+    if state.get("quality"):
+        await quality_text(update, context)
+        return
     if "dns_watch" in state:
         await dns_watch_text(update, context)
         return
@@ -5357,6 +5454,7 @@ if __name__ == "__main__":
         aws_button,
         pattern=r"^(?:aws(?::(?:list|new|key))?|awp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm|list|refresh|start|stop|reboot|terminate))$",
     ))
+    add(CallbackQueryHandler(quality_button, pattern=r"^quality:(?:menu|add|report|remove:[0-9]{1,19})$"))
     add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
@@ -5412,6 +5510,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(dns_rotation_job, interval=15, first=1)
     application.job_queue.run_repeating(host_monitor_job, interval=60, first=5)
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
+    application.job_queue.run_repeating(quality_job, interval=60, first=20)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
     application.run_polling(drop_pending_updates=True, allowed_updates=["message", "callback_query"])

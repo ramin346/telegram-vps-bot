@@ -53,6 +53,15 @@ def iran_node(location):
 
 
 async def ping_iran(host):
+    return await check_iran(host, "check-ping")
+
+
+async def tcp_iran(host, port):
+    address = f"[{host}]" if ":" in host else host
+    return await check_iran(f"{address}:{port}", "check-tcp")
+
+
+async def check_iran(host, endpoint):
     async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
         directory = (await get_json(client, CHECK_HOST + "/nodes/hosts")).get("nodes")
         if not isinstance(directory, dict):
@@ -64,7 +73,7 @@ async def ping_iran(host):
         if not iran:
             return {}, {}
         params = [("host", host), *(("node", node) for node in sorted(iran))]
-        started = await get_json(client, CHECK_HOST + "/check-ping", params=params)
+        started = await get_json(client, CHECK_HOST + "/" + endpoint, params=params)
         request_id = started.get("request_id")
         nodes = started.get("nodes")
         if started.get("ok") != 1 or not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", request_id):
