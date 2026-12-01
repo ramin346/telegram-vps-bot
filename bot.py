@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import paramiko
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
     CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -48,6 +49,7 @@ import navigation
 import pasarguard
 import panel_install
 import replacement
+import ssh_auth
 import vultr
 
 ROOT = Path(__file__).resolve().parent
@@ -303,8 +305,9 @@ def init_servers(db):
     return Fernet(key_path.read_bytes())
 
 
-def save_server(user_id, address, username, password):
-    secret = SERVER_CIPHER.encrypt(password.encode()) if password is not None else None
+def save_server(user_id, address, username, password, key_data=None):
+    payload = ssh_auth.KEY_PREFIX + key_data if key_data is not None else password.encode() if password is not None else None
+    secret = SERVER_CIPHER.encrypt(payload) if payload is not None else None
     with ADMIN_DB:
         ADMIN_DB.execute("""
             INSERT INTO servers (user_id, host, port, username, secret) VALUES (?, ?, ?, ?, ?)
@@ -611,9 +614,9 @@ async def show_saved_password_retry(message, state):
     token = server_list_token(state)
     server_id = state["saved_server_id"]
     await message.reply_text(
-        "اگر رمز SSH عوض شده، رمز جدید را وارد کن تا دوباره اتصال را تست کنم.",
+        "اطلاعات ورود جدید را انتخاب کن تا دوباره اتصال را تست کنم.",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔑 وارد کردن رمز جدید", callback_data=f"s:{token}:new_password:{server_id}")],
+            [InlineKeyboardButton("🔑 تغییر رمز یا کلید SSH", callback_data=f"s:{token}:new_password:{server_id}")],
             [InlineKeyboardButton("لغو", callback_data="cancel")],
         ]),
     )
@@ -702,8 +705,7 @@ async def server_button(update, context):
         return
     if verb == "new_password" and state.get("saved_server_id") == server_id:
         state.pop("servers_token")
-        state["password_only"] = True
-        await ask_password(query.message, owner=False)
+        await ask_password(query.message, state, private_owner(update))
         return
     if verb == "pick" and action == "panel_install":
         state.pop("servers_token")
@@ -713,17 +715,7 @@ async def server_button(update, context):
     if verb == "connect" or (verb == "pick" and action):
         state.pop("servers_token")
         state.update(action=action or "ssh", address=(host, port), username=username, saved_server_id=server_id)
-        if secret is None and not (private_owner(update) and os.getenv("SSH_KEY_PATH")):
-            await ask_password(query.message, private_owner(update))
-            return
-        try:
-            password = SERVER_CIPHER.decrypt(secret).decode() if secret is not None else None
-        except InvalidToken:
-            await query.message.reply_text("رمز ذخیره‌شده خوانده نشد.")
-            await show_saved_password_retry(query.message, state)
-            return
-        if not await login_server(update, context, password, remember=False):
-            await show_saved_password_retry(query.message, state)
+        await login_saved_server(update, context, secret)
 
 
 def host_cpu_ticks():
@@ -898,11 +890,110 @@ def parse_address(value):
     return str(IPv6Address(match[1])) if match[1] else match[2], port
 
 
-async def ask_password(message, owner):
-    prompt = "رمز SSH را بفرست. بعد از ورود موفق، اطلاعات برای حساب تلگرام تو ذخیره می‌شود. ربات تلاش می‌کند پیام رمز را حذف کند."
+async def ask_password(message, state, owner):
+    state.pop("ssh_key_data", None)
+    state["ssh_method"] = "choose"
+    rows = [[("🔑 پسورد", "password"), ("📎 آپلود فایل SSH", "upload")]]
     if owner and os.getenv("SSH_KEY_PATH"):
-        prompt += " برای ورود با کلید تنظیم‌شده، یک نقطه (.) بفرست."
-    await message.reply_text(prompt + " گفت‌وگو با ربات تلگرام رمزنگاری سرتاسری ندارد.")
+        rows.append([("🔐 کلید تنظیم‌شده روی ربات", "local")])
+    await message.reply_text(
+        "روش ورود SSH را انتخاب کن. اطلاعات ورود پس از اتصال موفق رمزگذاری و ذخیره می‌شود. "
+        "چت با ربات تلگرام رمزنگاری سرتاسری ندارد.",
+        reply_markup=nonce_keyboard(state, rows, "sa"),
+    )
+
+
+async def ssh_auth_button(update, context):
+    query = update.callback_query
+    state = context.user_data
+    _, nonce, method = query.data.split(":")
+    if (not private_admin(update) or state.get("ssh_method") not in {"choose", "password", "upload", "passphrase"}
+            or nonce != state.get("nonce") or "client" in state or "servers_token" in state):
+        await query.answer("این منو بسته شده است.")
+        return
+    await query.answer()
+    state.pop("ssh_key_data", None)
+    if method == "local":
+        if private_owner(update) and os.getenv("SSH_KEY_PATH"):
+            await finish_ssh_auth(update, context)
+        return
+    state["ssh_method"] = method
+    if method == "upload":
+        await query.message.reply_text("فایل کلید خصوصی SSH را به‌صورت فایل بفرست. کلید عمومی با پسوند .pub کافی نیست.")
+    else:
+        await query.message.reply_text("رمز عبور SSH را بفرست. ربات تلاش می‌کند پیام رمز را حذف کند.")
+
+
+async def finish_ssh_auth(update, context, password=None, *, pkey=None, key_data=None):
+    state = context.user_data
+    state.pop("ssh_key_data", None)
+    state.pop("ssh_method", None)
+    state.pop("nonce", None)
+    if not await login_server(update, context, password, pkey=pkey, key_data=key_data):
+        if "saved_server_id" in state:
+            await show_saved_password_retry(update.effective_message, state)
+        else:
+            await ask_password(update.effective_message, state, private_owner(update))
+
+
+async def accept_ssh_key(update, context, data, passphrase=None):
+    message = update.effective_message
+    state = context.user_data
+    try:
+        pkey, normalized = await asyncio.to_thread(ssh_auth.load_key, data, passphrase)
+    except TypeError:
+        if passphrase is None:
+            state.update(ssh_method="passphrase", ssh_key_data=data)
+            await message.reply_text("کلید رمز دارد. رمز خود فایل کلید (Passphrase) را بفرست.")
+            return
+        await message.reply_text("رمز فایل کلید پذیرفته نشد. دوباره بفرست.")
+    except (ValueError, UnsupportedAlgorithm, paramiko.SSHException):
+        if passphrase is not None:
+            await message.reply_text("رمز فایل کلید پذیرفته نشد یا کلید قابل خواندن نیست.")
+        else:
+            await message.reply_text("فایل کلید قابل خواندن نیست. یک کلید خصوصی RSA، ECDSA یا Ed25519 بفرست.")
+    else:
+        await finish_ssh_auth(update, context, pkey=pkey, key_data=normalized)
+
+
+async def ssh_or_backup_document(update, context):
+    state = context.user_data
+    if state.get("ssh_method") != "upload" or not private_admin(update):
+        await backup_document(update, context)
+        return
+    message = update.message
+    doc = message.document
+    try:
+        if not doc.file_size or not 0 < doc.file_size <= ssh_auth.MAX_KEY_SIZE:
+            await message.reply_text("فایل کلید باید حداکثر ۶۴ کیلوبایت باشد.")
+            return
+        remote = await doc.get_file()
+        data = bytes(await remote.download_as_bytearray())
+    except TelegramError:
+        await message.reply_text("دریافت فایل ناموفق بود. دوباره آن را بفرست.")
+        return
+    finally:
+        await delete_secret_message(message)
+    if not 0 < len(data) <= ssh_auth.MAX_KEY_SIZE:
+        await message.reply_text("اندازهٔ فایل کلید معتبر نیست.")
+        return
+    await accept_ssh_key(update, context, data)
+
+
+async def login_saved_server(update, context, secret):
+    state = context.user_data
+    message = update.effective_message
+    if secret is None and not (private_owner(update) and os.getenv("SSH_KEY_PATH")):
+        await ask_password(message, state, private_owner(update))
+        return
+    try:
+        password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+    except (InvalidToken, ValueError, TypeError, UnsupportedAlgorithm, paramiko.SSHException):
+        await message.reply_text("اطلاعات ورود ذخیره‌شده خوانده نشد.")
+        await show_saved_password_retry(message, state)
+        return
+    if not await login_server(update, context, password, remember=False, pkey=pkey):
+        await show_saved_password_retry(message, state)
 
 
 async def send_code(message, value, copy=False):
@@ -1988,18 +2079,7 @@ async def panel_install_button(update, context):
         await query.message.reply_text("سرور انتخاب‌شده تغییر کرده است. دوباره انتخابش کن.", reply_markup=panel_menu())
         return
     state["panel_install_step"] = "connect"
-    secret = row[3]
-    if secret is None and not (private_owner(update) and os.getenv("SSH_KEY_PATH")):
-        await ask_password(query.message, private_owner(update))
-        return
-    try:
-        password = SERVER_CIPHER.decrypt(secret).decode() if secret is not None else None
-    except InvalidToken:
-        await query.message.reply_text("رمز ذخیره‌شده خوانده نشد.")
-        await show_saved_password_retry(query.message, state)
-        return
-    if not await login_server(update, context, password, remember=False):
-        await show_saved_password_retry(query.message, state)
+    await login_saved_server(update, context, row[3])
 
 
 async def panel_credentials_text(update, context):
@@ -5164,22 +5244,21 @@ async def handle_text(update, context):
             await message.reply_text("نام کاربری معتبر نیست. دوباره بفرست.")
             return
         state["username"] = username
-        await ask_password(message, private_owner(update))
+        await ask_password(message, state, private_owner(update))
         return
     if "client" not in state:
-        use_key = (
-            not state.get("password_only") and private_owner(update)
-            and message.text == "." and os.getenv("SSH_KEY_PATH")
-        )
-        password = None if use_key else message.text
-        if password is not None:
-            try:
-                await message.delete()
-            except TelegramError:
-                await message.reply_text("حذف پیام رمز ناموفق بود. پیام را دستی حذف کن.")
-        state.pop("servers_token", None)
-        if not await login_server(update, context, password) and "saved_server_id" in state:
-            await show_saved_password_retry(message, state)
+        method = state.get("ssh_method")
+        if method == "upload":
+            await message.reply_text("کلید SSH را به‌صورت فایل بفرست.")
+            return
+        if method == "passphrase":
+            await delete_secret_message(message)
+            await accept_ssh_key(update, context, state["ssh_key_data"], message.text.encode())
+            return
+        use_key = method != "password" and private_owner(update) and message.text == "." and os.getenv("SSH_KEY_PATH")
+        if not use_key:
+            await delete_secret_message(message)
+        await finish_ssh_auth(update, context, None if use_key else message.text)
         return
     try:
         await operate(message, state, state["client"], message.text)
@@ -5187,12 +5266,12 @@ async def handle_text(update, context):
         await cancel(update, context)
 
 
-async def login_server(update, context, password, remember=True):
+async def login_server(update, context, password, remember=True, *, pkey=None, key_data=None):
     state = context.user_data
     message = update.effective_message
     try:
         client = await asyncio.to_thread(
-            connect, *state["address"], state["username"], password,
+            connect, *state["address"], state["username"], password, pkey,
         )
     except paramiko.BadHostKeyException:
         await message.reply_text("کلید SSH این سرور تغییر کرده است. کلید جدید را روی میزبان ربات بررسی کن.")
@@ -5202,7 +5281,7 @@ async def login_server(update, context, password, remember=True):
         return False
     if remember:
         try:
-            save_server(update.effective_user.id, state["address"], state["username"], password)
+            save_server(update.effective_user.id, state["address"], state["username"], password, key_data)
         except sqlite3.Error:
             await message.reply_text("اتصال برقرار شد، اما ذخیرهٔ سرور ناموفق بود.")
     if state["action"] == "ssh":
@@ -5326,7 +5405,8 @@ if __name__ == "__main__":
         license_button,
         pattern=r"^(?:license_panel|lic:(?:add|list)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
-    add(MessageHandler(filters.Document.ALL, backup_document))
+    add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
+    add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))
     add(MessageHandler(filters.TEXT, handle_text))
     application.add_error_handler(report_error)
     application.job_queue.run_repeating(dns_rotation_job, interval=15, first=1)
