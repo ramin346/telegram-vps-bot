@@ -363,21 +363,32 @@ def menu(owner):
         InlineKeyboardButton("📡 پینگ و اطلاعات IP", callback_data="host_checks"),
     ])
     rows.extend([
-        [InlineKeyboardButton("☁️ سرور کاماترا", callback_data="kamatera"),
-         InlineKeyboardButton("☁️ سرور Linode", callback_data="linode")],
-        [InlineKeyboardButton("☁️ سرور هتزنر", callback_data="hetzner"),
-         InlineKeyboardButton("☁️ سرور Vultr", callback_data="vultr")],
+        [InlineKeyboardButton("☁️ دیتاسنترها", callback_data="datacenters")],
         [InlineKeyboardButton("🌐 Cloudflare", callback_data="cloudflare"),
-         InlineKeyboardButton("🍒 سرور Cherry", callback_data="cherry")],
+         InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")],
     ])
-    rows.append([InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg"),
-                 InlineKeyboardButton("☁️ سرور AWS", callback_data="aws")])
     if owner:
         rows.append([
             InlineKeyboardButton("👑 پنل مدیریت", callback_data="license_panel"),
             InlineKeyboardButton("📊 منابع میزبان ربات", callback_data="host_resources"),
         ])
     return InlineKeyboardMarkup(rows)
+
+
+async def datacenters_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    await query.message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("کاماترا", callback_data="kamatera"),
+         InlineKeyboardButton("Linode", callback_data="linode")],
+        [InlineKeyboardButton("هتزنر", callback_data="hetzner"),
+         InlineKeyboardButton("Vultr", callback_data="vultr")],
+        [InlineKeyboardButton("Cherry Servers", callback_data="cherry"),
+         InlineKeyboardButton("Amazon AWS", callback_data="aws")],
+    ]))
 
 
 async def navigation_button(update, context):
@@ -5440,6 +5451,7 @@ if __name__ == "__main__":
     add(CommandHandler("cancel", cancel))
     add(CommandHandler("update", update_command))
     add(CallbackQueryHandler(cancel, pattern=r"^cancel$"))
+    add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
         pattern=r"^(?:replacement_(?:list|add)|rp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|provider:(?:hetzner|linode|kamatera|vultr|cherry)|keep|auto|list|cancel|ping))$",
