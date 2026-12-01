@@ -355,22 +355,27 @@ def clear_user_data(state):
     state.clear()
 
 
+def colored_button(label, action, style="primary"):
+    # Forward the Bot API field on older python-telegram-bot releases too.
+    return InlineKeyboardButton(label, callback_data=action, api_kwargs={"style": style})
+
+
 def menu(owner):
-    rows = [[InlineKeyboardButton(LABELS[name], callback_data=name)] for name in ("ssh", "node", "ssl")]
-    rows.append([InlineKeyboardButton(LABELS[name], callback_data=name) for name in ("on", "off")])
+    rows = [[colored_button(LABELS[name], name)] for name in ("ssh", "node", "ssl")]
+    rows.append([colored_button(LABELS["on"], "on", "success"), colored_button(LABELS["off"], "off", "danger")])
     rows.append([
-        InlineKeyboardButton("🖥 سرورهای من", callback_data="my_servers"),
-        InlineKeyboardButton("📡 پینگ و اطلاعات IP", callback_data="host_checks"),
+        colored_button("🖥 سرورهای من", "my_servers"),
+        colored_button("📡 پینگ و اطلاعات IP", "host_checks"),
     ])
     rows.extend([
-        [InlineKeyboardButton("☁️ دیتاسنترها", callback_data="datacenters")],
-        [InlineKeyboardButton("🌐 Cloudflare", callback_data="cloudflare"),
-         InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")],
+        [colored_button("☁️ دیتاسنترها", "datacenters")],
+        [colored_button("🌐 Cloudflare", "cloudflare"),
+         colored_button("🛡 پاسارگارد", "pg")],
     ])
     if owner:
         rows.append([
-            InlineKeyboardButton("👑 پنل مدیریت", callback_data="license_panel"),
-            InlineKeyboardButton("📊 منابع میزبان ربات", callback_data="host_resources"),
+            colored_button("👑 پنل مدیریت", "license_panel"),
+            colored_button("📊 منابع میزبان ربات", "host_resources"),
         ])
     return InlineKeyboardMarkup(rows)
 
@@ -382,12 +387,9 @@ async def datacenters_button(update, context):
         return
     clear(context)
     await query.message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("کاماترا", callback_data="kamatera"),
-         InlineKeyboardButton("Linode", callback_data="linode")],
-        [InlineKeyboardButton("هتزنر", callback_data="hetzner"),
-         InlineKeyboardButton("Vultr", callback_data="vultr")],
-        [InlineKeyboardButton("Cherry Servers", callback_data="cherry"),
-         InlineKeyboardButton("Amazon AWS", callback_data="aws")],
+        [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
+        [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
+        [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
     ]))
 
 
