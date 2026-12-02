@@ -60,3 +60,11 @@ def shared(db, user_id, account_id=None):
     if account_id is None:
         return db.execute(sql + " ORDER BY a.name, a.id", (user_id,)).fetchall()
     return db.execute(sql + " AND a.id = ?", (user_id, account_id)).fetchone()
+
+
+def grant(db, owner_id, account_ids, recipient):
+    with db:
+        return db.executemany("""
+            INSERT OR IGNORE INTO totp_shares(account_id, recipient)
+            SELECT id, ? FROM totp_accounts WHERE id = ? AND owner_id = ?
+        """, ((recipient, account_id, owner_id) for account_id in account_ids)).rowcount

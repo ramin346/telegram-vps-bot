@@ -446,6 +446,7 @@ async def totp_menu(message, user_id):
     if user_has_access(user_id):
         rows.insert(0, [InlineKeyboardButton("🔐 حساب‌های من", callback_data="twofa:mine"),
                         InlineKeyboardButton("➕ افزودن حساب", callback_data="twofa:add")])
+        rows.insert(1, [InlineKeyboardButton("☑️ اشتراک گروهی", callback_data="twofa:bulk")])
     await message.reply_text("🔐 کدهای 2FA", reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -488,6 +489,28 @@ async def totp_sharing_menu(message, state, account_id, name, page=0):
     await message.reply_text(state["prompt"], reply_markup=nonce_keyboard(state, rows, "tfa"))
 
 
+def totp_bulk_page(state, page):
+    choices = state["choices"]
+    selected = state["selected"]
+    offset = page * 8
+    rows = [
+        [(f"{'✅' if account_id in selected else '⬜'} {name[:60]}", f"toggle:{index}")]
+        for index, (account_id, name) in enumerate(choices[offset:offset + 8], offset)
+    ]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"bulk_page:{page - 1}"))
+    if offset + 8 < len(choices):
+        pages.append(("بعدی", f"bulk_page:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    if selected:
+        rows.append([("ادامه و ورود آیدی", "bulk_next")])
+    rows.append([("لغو", "menu")])
+    state["page"] = page
+    return f"حساب‌های 2FA را انتخاب کن. تعداد انتخاب‌شده: {len(selected)}", nonce_keyboard(state, rows, "tfa")
+
+
 async def totp_button(update, context):
     query = update.callback_query
     await query.answer()
@@ -506,7 +529,8 @@ async def totp_button(update, context):
         clear(context)
         state = context.user_data["totp"] = {}
         action = action.removeprefix("twofa:")
-    if action == "twofa":
+    if action in {"twofa", "menu"}:
+        clear(context)
         await totp_menu(message, user_id)
         return
     if action == "shared":
@@ -515,6 +539,40 @@ async def totp_button(update, context):
     if action == "mine" and user_has_access(user_id):
         rows = ADMIN_DB.execute("SELECT id, name FROM totp_accounts WHERE owner_id = ? ORDER BY name", (user_id,)).fetchall()
         await totp_picker(message, state, "mine", rows, "حساب‌های 2FA خودت")
+        return
+    if action == "bulk" and user_has_access(user_id):
+        choices = ADMIN_DB.execute(
+            "SELECT id, name FROM totp_accounts WHERE owner_id = ? ORDER BY name, id", (user_id,),
+        ).fetchall()
+        if not choices:
+            await message.reply_text("اول یک حساب 2FA اضافه کن.")
+            await totp_menu(message, user_id)
+            return
+        state.update(step="bulk_select", choices=choices, selected=[])
+        text, keyboard = totp_bulk_page(state, 0)
+        await message.reply_text(text, reply_markup=keyboard)
+        return
+    if state.get("step") == "bulk_select" and user_has_access(user_id):
+        if action.startswith(("toggle:", "bulk_page:")):
+            verb, raw = action.split(":")
+            index = int(raw)
+            page = state["page"]
+            if verb == "toggle" and page * 8 <= index < min((page + 1) * 8, len(state["choices"])):
+                selected = state["selected"]
+                account_id = state["choices"][index][0]
+                if account_id in selected:
+                    selected.remove(account_id)
+                else:
+                    selected.append(account_id)
+            elif verb == "bulk_page" and index * 8 < len(state["choices"]):
+                page = index
+            else:
+                return
+            text, keyboard = totp_bulk_page(state, page)
+            await query.edit_message_text(text, reply_markup=keyboard)
+        elif action == "bulk_next" and state["selected"]:
+            state.update(step="bulk_recipient", nonce=None)
+            await message.reply_text(f"آیدی عددی تلگرام گیرنده برای {len(state['selected'])} حساب را بفرست.")
         return
     if action == "add" and user_has_access(user_id):
         state["step"] = "name"
@@ -612,17 +670,35 @@ async def totp_text(update, context):
         clear(context)
         await message.reply_text("حساب 2FA ذخیره شد.")
         await totp_menu(message, user_id)
-    elif step == "recipient":
+    elif step in {"recipient", "bulk_recipient"}:
         if not re.fullmatch(r"[0-9]{1,16}", value) or not 0 < int(value) < 2**52 or int(value) == user_id:
             await message.reply_text("آیدی عددی معتبر گیرنده را بفرست.")
+            return
+        recipient = int(value)
+        if step == "bulk_recipient":
+            selected = state["selected"]
+            owned_ids = {row[0] for row in ADMIN_DB.execute(
+                "SELECT id FROM totp_accounts WHERE owner_id = ?", (user_id,),
+            )}
+            if not selected or not owned_ids.issuperset(selected):
+                clear(context)
+                await message.reply_text("فهرست حساب‌ها تغییر کرده است. دوباره حساب‌ها را انتخاب کن.")
+                await totp_menu(message, user_id)
+                return
+            count = len(selected)
+            totp_accounts.grant(ADMIN_DB, user_id, selected, recipient)
+            clear(context)
+            await message.reply_text(
+                f"اشتراک {count} حساب برای آیدی {recipient} ثبت شد. گیرنده از «استفادهٔ چندنفره» حساب‌ها را می‌بیند."
+            )
+            await totp_menu(message, user_id)
             return
         account_id = state["account_id"]
         row = totp_accounts.owned(ADMIN_DB, user_id, account_id)
         if row is None:
             clear(context)
             return
-        with ADMIN_DB:
-            ADMIN_DB.execute("INSERT OR IGNORE INTO totp_shares VALUES (?, ?)", (account_id, int(value)))
+        totp_accounts.grant(ADMIN_DB, user_id, [account_id], recipient)
         await message.reply_text("اشتراک ثبت شد. گیرنده با /start و «استفادهٔ چندنفره» حساب را می‌بیند.")
         await totp_sharing_menu(message, state, account_id, row[2])
 
@@ -5769,7 +5845,7 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
-    if state.get("totp", {}).get("step") in {"name", "secret", "recipient"}:
+    if state.get("totp", {}).get("step") in {"name", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
     if state.get("aws", {}).get("step") in {"credentials", "name"}:
@@ -5955,7 +6031,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(cancel, pattern=r"^cancel$"))
     add(CallbackQueryHandler(
         totp_button,
-        pattern=r"^(?:twofa(?::(?:mine|shared|add))?|tfa:[a-f0-9]{16}:(?:mine|shared|refresh|sharing|grant|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
+        pattern=r"^(?:twofa(?::(?:mine|shared|add|bulk))?|tfa:[a-f0-9]{16}:(?:menu|mine|shared|refresh|sharing|grant|delete|confirm|bulk_next|(?:pick|page|toggle|bulk_page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
