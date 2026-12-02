@@ -6,6 +6,7 @@ import os
 import dns_rotation
 import host_checks
 import host_monitor
+import license_codes
 import replacement
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -17,6 +18,8 @@ SUFFIX = ".tvps"
 # s = encrypted text at rest, i = integer, t = text, ? = nullable
 TABLES = {
     "admins": (("user_id", "i"),),
+    "license_codes": (("digest", "t"), ("days", "i"), ("redeemed_by", "i?")),
+    "timed_licenses": (("user_id", "i"), ("expires_at", "i")),
     "servers": (("id", "i"), ("user_id", "i"), ("host", "t"), ("port", "i"), ("username", "t"), ("secret", "s?")),
     "server_resource_watches": (("server_id", "i"), ("next_at", "i"), ("alerted", "n"), ("status", "t")),
     "server_folders": (("id", "i"), ("user_id", "i"), ("name", "t")),
@@ -96,7 +99,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         rotations = contents.get("dns_rotations", [])
@@ -106,6 +109,12 @@ def restore_file(data, password, storage_cipher):
                 for row in rotations
             ]
         rows = {table: restore_rows(contents.get(table, []), columns, storage_cipher) for table, columns in TABLES.items()}
+        for digest, days, _ in rows["license_codes"]:
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest) or days > license_codes.MAX_DAYS:
+                raise ValueError
+        for _, expires_at in rows["timed_licenses"]:
+            if expires_at > 253402200000:
+                raise ValueError
         servers = {row[0]: row[1] for row in rows["servers"]}
         folders = {row[0]: row[1] for row in rows["server_folders"]}
         for server_id, next_at, alerted, status in rows["server_resource_watches"]:

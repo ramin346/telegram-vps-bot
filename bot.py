@@ -45,6 +45,7 @@ import host_checks
 import host_monitor
 import kamatera
 import linode
+import license_codes
 import navigation
 import node_quality
 import pasarguard
@@ -281,6 +282,7 @@ def init_servers(db):
     dns_watch.init(db)
     node_quality.init(db)
     resource_watch.init(db)
+    license_codes.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
@@ -336,7 +338,7 @@ def private_operator(update):
 
 
 def user_has_access(user_id):
-    return user_id in OWNER_IDS or user_id in ADDED_ADMINS
+    return user_id in OWNER_IDS or user_id in ADDED_ADMINS or license_codes.active(ADMIN_DB, user_id)
 
 
 def private_admin(update):
@@ -420,7 +422,8 @@ async def start(update, context):
     elif update.effective_chat.type == "private":
         await update.message.reply_text(
             f"برای استفاده از ربات به لایسنس نیاز داری. آیدی عددی تو: {update.effective_user.id}\n"
-            "این آیدی را برای مدیر ربات بفرست تا دسترسی را فعال کند."
+            "کد لایسنس را وارد کن یا آیدی‌ات را برای مدیر بفرست.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎟 وارد کردن کد لایسنس", callback_data="redeem_license")]]),
         )
 
 
@@ -794,7 +797,8 @@ async def host_resources_button(update, context):
 
 async def license_panel(message):
     await message.reply_text("👑 پنل مدیریت ربات", reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ فعال‌سازی لایسنس", callback_data="lic:add"),
+        [InlineKeyboardButton("🎟 ساخت کد لایسنس", callback_data="lic:create")],
+        [InlineKeyboardButton("➕ فعال‌سازی با آیدی", callback_data="lic:add"),
          InlineKeyboardButton("📋 لایسنس‌های فعال", callback_data="lic:list")],
         [InlineKeyboardButton("💾 پشتیبان‌گیری و بازیابی", callback_data="backup"),
          InlineKeyboardButton(LABELS["update"], callback_data="update")],
@@ -803,7 +807,9 @@ async def license_panel(message):
 
 
 async def list_licenses(message, state, page=0):
-    choices = [(user_id, str(user_id)) for user_id in sorted(ADDED_ADMINS - OWNER_IDS)]
+    active = {user_id: license_expiry_label(expiry) for user_id, expiry in license_codes.list_active(ADMIN_DB)}
+    active.update({user_id: "دائمی" for user_id in ADDED_ADMINS})
+    choices = [(user_id, f"{user_id} · {active[user_id]}") for user_id in sorted(active.keys() - OWNER_IDS)]
     state["choices"] = choices
     await show_cloud_picker(message, state, page, "لایسنس فعال را انتخاب کن.", "licp", "پنل مدیریت", "license_panel")
 
@@ -830,6 +836,9 @@ async def license_button(update, context):
     elif action == "lic:add":
         state["enter_id"] = True
         await message.reply_text("آیدی عددی تلگرام کاربر را بفرست. برای لغو /cancel را بزن.")
+    elif action == "lic:create":
+        state["create_code"] = True
+        await message.reply_text("اعتبار لایسنس چند روز باشد؟ عددی بین ۱ تا ۳۶۵۰ بفرست.")
     elif action == "lic:list":
         await list_licenses(message, state)
     elif action.startswith("page:"):
@@ -854,6 +863,7 @@ async def license_button(update, context):
         async with ROTATION_LOCK:
             with ADMIN_DB:
                 ADMIN_DB.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+                ADMIN_DB.execute("DELETE FROM timed_licenses WHERE user_id = ?", (user_id,))
                 ADMIN_DB.execute(
                     "UPDATE dns_rotations SET status = 'cancelled', note = ? WHERE user_id = ? AND status = 'active'",
                     ("لایسنس کاربر لغو شد.", user_id),
@@ -865,6 +875,57 @@ async def license_button(update, context):
                 clear_user_data(user_state)
         await message.reply_text(f"لایسنس {user_id} لغو شد.")
         await list_licenses(message, state)
+
+
+def license_expiry_label(timestamp):
+    return datetime.fromtimestamp(timestamp, ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+
+
+async def create_license_text(update, context):
+    message = update.message
+    value = message.text.strip()
+    if not re.fullmatch(r"\d{1,4}", value) or not 1 <= int(value) <= license_codes.MAX_DAYS:
+        await message.reply_text("مدت اعتبار را به روز و با عددی بین ۱ تا ۳۶۵۰ بفرست.")
+        return
+    days = int(value)
+    code = license_codes.create(ADMIN_DB, days)
+    clear(context)
+    await message.reply_text(f"کد یک‌بارمصرف {days} روزه ساخته شد. مدت اعتبار از زمان ورود کد شروع می‌شود.")
+    await send_code(message, code, copy=True)
+    await license_panel(message)
+
+
+async def redeem_license(update, context, code):
+    message = update.effective_message
+    user_id = update.effective_user.id
+    if update.message:
+        await delete_secret_message(message)
+    if user_id in OWNER_IDS or user_id in ADDED_ADMINS:
+        await message.reply_text("دسترسی فعلی تو دائمی است و نیازی به مصرف کد نیست.")
+        return
+    expiry = license_codes.redeem(ADMIN_DB, code, user_id)
+    if expiry is None:
+        await message.reply_text("کد معتبر نیست یا قبلاً استفاده شده است. دوباره کد را بفرست.")
+        return
+    clear(context)
+    navigation.reset(update.effective_chat.id)
+    await message.reply_text(
+        f"لایسنس فعال شد. اعتبار تا {license_expiry_label(expiry)} به وقت تهران.",
+        reply_markup=menu(False),
+    )
+
+
+async def redeem_license_entry(update, context):
+    if update.callback_query:
+        await update.callback_query.answer()
+    if update.effective_chat.type != "private":
+        return
+    if not update.callback_query and context.args:
+        await redeem_license(update, context, " ".join(context.args))
+        return
+    clear(context)
+    context.user_data["enter_license_code"] = True
+    await update.effective_message.reply_text("کد لایسنس را بفرست.")
 
 
 async def activate_license(update, context):
@@ -5395,10 +5456,17 @@ async def replacement_job(context):
 
 
 async def handle_text(update, context):
-    if not private_admin(update):
-        return
     state = context.user_data
     message = update.message
+    if update.effective_chat.type == "private" and (
+        state.get("enter_license_code") or (
+            not user_has_access(update.effective_user.id) and license_codes.FORMAT.fullmatch(message.text.strip().upper())
+        )
+    ):
+        await redeem_license(update, context, message.text)
+        return
+    if not private_admin(update):
+        return
     if state.get("aws", {}).get("step") in {"credentials", "name"}:
         await aws_text(update, context)
         return
@@ -5452,6 +5520,9 @@ async def handle_text(update, context):
         return
     if "kamatera" in state:
         await kamatera_text(update, context)
+        return
+    if private_operator(update) and state.get("license", {}).get("create_code"):
+        await create_license_text(update, context)
         return
     if private_operator(update) and state.get("license", {}).get("enter_id"):
         await activate_license(update, context)
@@ -5574,6 +5645,8 @@ if __name__ == "__main__":
     add(CommandHandler(["start", "menu"], start))
     add(CommandHandler("cancel", cancel))
     add(CommandHandler("update", update_command))
+    add(CommandHandler("license", redeem_license_entry))
+    add(CallbackQueryHandler(redeem_license_entry, pattern=r"^redeem_license$"))
     add(CallbackQueryHandler(cancel, pattern=r"^cancel$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
@@ -5638,7 +5711,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         license_button,
-        pattern=r"^(?:license_panel|lic:(?:add|list)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
+        pattern=r"^(?:license_panel|lic:(?:add|list|create)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
     add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))
