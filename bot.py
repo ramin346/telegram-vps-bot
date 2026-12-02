@@ -461,7 +461,8 @@ async def totp_show_code(message, state, row, own):
     state.update(step="code", account_id=account_id, own=own)
     buttons = [[("🔄 کد جدید", "refresh")]]
     if own:
-        buttons.append([("🤝 مدیریت اشتراک", "sharing"), ("🗑 حذف حساب", "delete")])
+        buttons.append([("✏️ تغییر اسم", "rename"), ("🤝 مدیریت اشتراک", "sharing")])
+        buttons.append([("🗑 حذف حساب", "delete")])
     buttons.append([("بازگشت به فهرست", "mine" if own else "shared")])
     await message.reply_text(
         f"{escape(name)}\n<code>{code}</code>\nاعتبار هنگام ارسال: {seconds} ثانیه",
@@ -620,7 +621,13 @@ async def totp_button(update, context):
         row = totp_accounts.owned(ADMIN_DB, user_id, account_id) if owners_only else None
         if row is None:
             return
-        if action == "sharing" and step == "code":
+        if action == "rename" and step == "code" and state.get("own"):
+            state["step"] = "rename"
+            await message.reply_text(
+                f"نام جدید حساب «{row[2]}» را بفرست.",
+                reply_markup=nonce_keyboard(state, [[("انصراف", "refresh")]], "tfa"),
+            )
+        elif action == "sharing" and step == "code":
             await totp_sharing_menu(message, state, account_id, row[2])
         elif action == "grant" and step == "recipients":
             state.update(step="recipient", nonce=None)
@@ -647,9 +654,24 @@ async def totp_text(update, context):
     user_id = update.effective_user.id
     value = message.text.strip()
     step = state["step"]
-    if step == "name":
+    if step in {"name", "rename"}:
         if not 1 <= len(value) <= 64 or not value.isprintable():
             await message.reply_text("نام حساب را در یک خط و حداکثر ۶۴ کاراکتر بفرست.")
+            return
+        if step == "rename":
+            account_id = state["account_id"]
+            try:
+                with ADMIN_DB:
+                    changed = ADMIN_DB.execute(
+                        "UPDATE totp_accounts SET name = ? WHERE id = ? AND owner_id = ?",
+                        (value, account_id, user_id),
+                    ).rowcount
+            except sqlite3.IntegrityError:
+                await message.reply_text("این نام قبلاً ثبت شده. نام دیگری بفرست.")
+                return
+            clear(context)
+            await message.reply_text(f"نام حساب به «{value}» تغییر کرد." if changed else "حساب پیدا نشد.")
+            await totp_menu(message, user_id)
             return
         state.update(step="secret", name=value)
         await message.reply_text("کلید راه‌اندازی Base32 را بفرست. چت ربات تلگرام رمزنگاری سرتاسری ندارد.")
@@ -5845,7 +5867,7 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
-    if state.get("totp", {}).get("step") in {"name", "secret", "recipient", "bulk_recipient"}:
+    if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
     if state.get("aws", {}).get("step") in {"credentials", "name"}:
@@ -6031,7 +6053,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(cancel, pattern=r"^cancel$"))
     add(CallbackQueryHandler(
         totp_button,
-        pattern=r"^(?:twofa(?::(?:mine|shared|add|bulk))?|tfa:[a-f0-9]{16}:(?:menu|mine|shared|refresh|sharing|grant|delete|confirm|bulk_next|(?:pick|page|toggle|bulk_page):[0-9]{1,8}))$",
+        pattern=r"^(?:twofa(?::(?:mine|shared|add|bulk))?|tfa:[a-f0-9]{16}:(?:menu|mine|shared|refresh|sharing|grant|rename|delete|confirm|bulk_next|(?:pick|page|toggle|bulk_page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
