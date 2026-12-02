@@ -2086,6 +2086,7 @@ def panel_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 نصب پاسارگارد", callback_data="pg:install")],
         [InlineKeyboardButton("🔑 تنظیم اتصال پنل", callback_data="pg:key")],
+        [InlineKeyboardButton("🔌 نودهای قطع", callback_data="pg:disconnected")],
         [InlineKeyboardButton("📉 کم‌مصرف‌ترین نودها", callback_data="pg:usage-low"),
          InlineKeyboardButton("📈 پرمصرف‌ترین نودها", callback_data="pg:usage-high")],
         [InlineKeyboardButton("🎯 اینباند پیش‌فرض Host نودها", callback_data="pg:default")],
@@ -2277,6 +2278,107 @@ async def show_panel_node_usage(message, panel, *, highest):
     if missing:
         lines.append(f"نودهای بدون آمار در این بازه: {missing}")
     await message.reply_text("\n".join(lines), reply_markup=panel_menu())
+
+
+PANEL_DISCONNECTED_STATES = {
+    "error": "خطای اتصال",
+    "disabled": "غیرفعال",
+    "disconnected": "قطع",
+    "offline": "آفلاین",
+}
+
+
+async def show_disconnected_nodes(message, state, panel, page=0):
+    nodes = [node for node in await panel.nodes() if node["status"] in PANEL_DISCONNECTED_STATES]
+    nodes.sort(key=lambda node: (node["name"].casefold(), node["id"]))
+    size = 5
+    page = min(page, max(0, (len(nodes) - 1) // size))
+    offset = page * size
+    nonce = secrets.token_hex(8)
+    state.update(nonce=nonce, page=page, visible={
+        node["id"]: (node["name"], node["address"]) for node in nodes[offset:offset + size]
+    })
+    for node in nodes[offset:offset + size]:
+        node_id = node["id"]
+        await message.reply_text(
+            f"{node['name'][:256]}\nآدرس: {node['address'][:256]}\n"
+            f"وضعیت: {PANEL_DISCONNECTED_STATES[node['status']]}",
+            reply_markup=InlineKeyboardMarkup([[
+                colored_button("🔄 اتصال مجدد", f"pn:{nonce}:reconnect:{node_id}"),
+                colored_button("🗑 حذف نود", f"pn:{nonce}:delete:{node_id}", "danger"),
+            ]]),
+        )
+    controls = []
+    if page:
+        controls.append(InlineKeyboardButton("⬅️ صفحهٔ قبل", callback_data=f"pn:{nonce}:page:{page - 1}"))
+    if offset + size < len(nodes):
+        controls.append(InlineKeyboardButton("صفحهٔ بعد ➡️", callback_data=f"pn:{nonce}:page:{page + 1}"))
+    rows = [controls] if controls else []
+    rows.append([InlineKeyboardButton("🔄 تازه‌سازی", callback_data=f"pn:{nonce}:page:{page}"),
+                 InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")])
+    text = f"نودهای قطع یا غیرفعال: {len(nodes)}" if nodes else "نود قطع یا غیرفعالی پیدا نشد."
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def disconnected_nodes_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    message = query.message
+    user_id = update.effective_user.id
+    try:
+        url, credentials, _, _ = pasarguard.account(ADMIN_DB, SERVER_CIPHER, user_id)
+        if query.data == "pg:disconnected":
+            clear(context)
+            state = context.user_data["panel_disconnected"] = {"url": url}
+            async with pasarguard.connect(url, credentials) as panel:
+                await show_disconnected_nodes(message, state, panel)
+            return
+        _, nonce, action, raw_id = query.data.split(":")
+        state = context.user_data.get("panel_disconnected", {})
+        if nonce != state.get("nonce") or url != state.get("url"):
+            raise pasarguard.PanelError("این دکمه قدیمی است. فهرست نودهای قطع را دوباره باز کن.")
+        value = int(raw_id)
+        async with pasarguard.connect(url, credentials) as panel:
+            if action == "page":
+                await show_disconnected_nodes(message, state, panel, value)
+                return
+            if value not in state["visible"] or (action == "confirm" and value != state.get("confirm_id")):
+                return
+            node = await panel.request("GET", f"node/{value}")
+            if (node["name"], node["address"]) != state["visible"][value] or node["status"] not in PANEL_DISCONNECTED_STATES:
+                raise pasarguard.PanelError("وضعیت یا مشخصات نود تغییر کرده است. فهرست را تازه‌سازی کن.")
+            if action == "delete":
+                nonce = state["nonce"] = secrets.token_hex(8)
+                state["confirm_id"] = value
+                await message.reply_text(
+                    f"نود «{node['name']}» با آدرس {node['address']} از پنل پاسارگارد حذف شود؟",
+                    reply_markup=InlineKeyboardMarkup([[
+                        colored_button("🗑 تأیید حذف نود", f"pn:{nonce}:confirm:{value}", "danger"),
+                        InlineKeyboardButton("لغو", callback_data=f"pn:{nonce}:page:{state['page']}"),
+                    ]]),
+                )
+                return
+            state.pop("nonce", None)
+            state.pop("confirm_id", None)
+            if action == "confirm":
+                await panel.request("DELETE", f"node/{value}")
+                result = f"نود «{node['name']}» از پنل حذف شد."
+            else:
+                await panel.request("POST", f"node/{value}/reconnect")
+                result = f"درخواست اتصال مجدد نود «{node['name']}» به پنل ارسال شد."
+            await message.reply_text(result, reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔄 فهرست نودهای قطع", callback_data="pg:disconnected"),
+            ]]))
+    except (pasarguard.PanelError, InvalidToken, KeyError, TypeError) as error:
+        await message.reply_text(
+            str(error) if isinstance(error, pasarguard.PanelError) else "خواندن اطلاعات پنل ناموفق بود.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔄 فهرست نودهای قطع", callback_data="pg:disconnected"),
+                InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg"),
+            ]]),
+        )
 
 
 async def panel_button(update, context):
@@ -5666,6 +5768,10 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(resource_watch_button, pattern=r"^(?:resource_watch|rw:[a-f0-9]{16}:(?:pick|page):[0-9]{1,8})$"))
     add(CallbackQueryHandler(quality_button, pattern=r"^quality:(?:menu|add|report|remove:[0-9]{1,19})$"))
     add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
+    add(CallbackQueryHandler(
+        disconnected_nodes_button,
+        pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm):[0-9]{1,19})$",
+    ))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
     add(CallbackQueryHandler(
