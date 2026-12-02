@@ -53,6 +53,7 @@ import panel_install
 import replacement
 import resource_watch
 import ssh_auth
+import totp_accounts
 import vultr
 
 ROOT = Path(__file__).resolve().parent
@@ -283,6 +284,7 @@ def init_servers(db):
     node_quality.init(db)
     resource_watch.init(db)
     license_codes.init(db)
+    totp_accounts.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
@@ -294,6 +296,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM vultr_accounts
         UNION ALL SELECT 1 FROM cherry_accounts
         UNION ALL SELECT 1 FROM aws_accounts
+        UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
         UNION ALL SELECT 1 FROM pasarguard_installs
         UNION ALL SELECT 1 FROM cloud_saved_pending WHERE secret IS NOT NULL
@@ -375,6 +378,7 @@ def menu(owner):
         [colored_button("☁️ دیتاسنترها", "datacenters")],
         [colored_button("🌐 Cloudflare", "cloudflare"),
          colored_button("🛡 پاسارگارد", "pg")],
+        [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
     if owner:
         rows.append([
@@ -420,11 +424,207 @@ async def start(update, context):
         clear(context)
         await update.message.reply_text("عملیات سرور را انتخاب کن.", reply_markup=menu(private_operator(update)))
     elif update.effective_chat.type == "private":
+        clear(context)
+        user_id = update.effective_user.id
+        rows = [[InlineKeyboardButton("🎟 وارد کردن کد لایسنس", callback_data="redeem_license")]]
+        if shared_totp_choices(user_id):
+            rows.insert(0, [InlineKeyboardButton("🤝 استفادهٔ چندنفره", callback_data="twofa:shared")])
         await update.message.reply_text(
-            f"برای استفاده از ربات به لایسنس نیاز داری. آیدی عددی تو: {update.effective_user.id}\n"
+            f"برای استفاده از امکانات مدیریت سرور به لایسنس نیاز داری. آیدی عددی تو: {update.effective_user.id}\n"
             "کد لایسنس را وارد کن یا آیدی‌ات را برای مدیر بفرست.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎟 وارد کردن کد لایسنس", callback_data="redeem_license")]]),
+            reply_markup=InlineKeyboardMarkup(rows),
         )
+
+
+def shared_totp_choices(user_id):
+    return [(aid, f"{name} · از {owner}") for aid, owner, name in totp_accounts.shared(ADMIN_DB, user_id)
+            if user_has_access(owner)]
+
+
+async def totp_menu(message, user_id):
+    rows = [[InlineKeyboardButton("🤝 استفادهٔ چندنفره", callback_data="twofa:shared")]]
+    if user_has_access(user_id):
+        rows.insert(0, [InlineKeyboardButton("🔐 حساب‌های من", callback_data="twofa:mine"),
+                        InlineKeyboardButton("➕ افزودن حساب", callback_data="twofa:add")])
+    await message.reply_text("🔐 کدهای 2FA", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def totp_picker(message, state, step, choices, prompt, page=0):
+    state.update(step=step, choices=choices, prompt=prompt)
+    await show_cloud_picker(message, state, page, prompt, "tfa", "🔐 کدهای 2FA", "twofa")
+
+
+async def totp_show_code(message, state, row, own):
+    account_id, _, name, encrypted = row
+    code, seconds = totp_accounts.current(SERVER_CIPHER.decrypt(encrypted))
+    state.update(step="code", account_id=account_id, own=own)
+    buttons = [[("🔄 کد جدید", "refresh")]]
+    if own:
+        buttons.append([("🤝 مدیریت اشتراک", "sharing"), ("🗑 حذف حساب", "delete")])
+    buttons.append([("بازگشت به فهرست", "mine" if own else "shared")])
+    await message.reply_text(
+        f"{escape(name)}\n<code>{code}</code>\nاعتبار هنگام ارسال: {seconds} ثانیه",
+        parse_mode="HTML", protect_content=True, reply_markup=nonce_keyboard(state, buttons, "tfa"),
+    )
+
+
+async def totp_sharing_menu(message, state, account_id, name, page=0):
+    recipients = ADMIN_DB.execute(
+        "SELECT recipient FROM totp_shares WHERE account_id = ? ORDER BY recipient", (account_id,),
+    ).fetchall()
+    state.update(step="recipients", account_id=account_id, choices=[(row[0], str(row[0])) for row in recipients],
+                 prompt=f"گیرندگان «{name}». برای لغو اشتراک، آیدی گیرنده را انتخاب کن.")
+    page = min(page, max(0, (len(recipients) - 1) // 8))
+    offset = page * 8
+    rows = [[(str(row[0]), f"pick:{index}")] for index, row in enumerate(recipients[offset:offset + 8], offset)]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"page:{page - 1}"))
+    if offset + 8 < len(recipients):
+        pages.append(("بعدی", f"page:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    rows.extend([[("➕ اشتراک با آیدی عددی", "grant")], [("⬅️ کد حساب", "refresh")]])
+    await message.reply_text(state["prompt"], reply_markup=nonce_keyboard(state, rows, "tfa"))
+
+
+async def totp_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if update.effective_chat.type != "private":
+        return
+    message = query.message
+    user_id = update.effective_user.id
+    action = query.data
+    if action.startswith("tfa:"):
+        _, nonce, action = action.split(":", 2)
+        state = context.user_data.get("totp", {})
+        if nonce != state.get("nonce"):
+            await message.reply_text("این دکمه قدیمی است. منوی کدهای 2FA را دوباره باز کن.")
+            return
+    else:
+        clear(context)
+        state = context.user_data["totp"] = {}
+        action = action.removeprefix("twofa:")
+    if action == "twofa":
+        await totp_menu(message, user_id)
+        return
+    if action == "shared":
+        await totp_picker(message, state, "shared", shared_totp_choices(user_id), "حساب‌های به‌اشتراک‌گذاشته‌شده با تو")
+        return
+    if action == "mine" and user_has_access(user_id):
+        rows = ADMIN_DB.execute("SELECT id, name FROM totp_accounts WHERE owner_id = ? ORDER BY name", (user_id,)).fetchall()
+        await totp_picker(message, state, "mine", rows, "حساب‌های 2FA خودت")
+        return
+    if action == "add" and user_has_access(user_id):
+        state["step"] = "name"
+        await message.reply_text("یک نام برای این حساب بفرست، مثلاً پنل تیم.")
+        return
+
+    step = state.get("step")
+    account_id = state.get("account_id")
+    owners_only = user_has_access(user_id)
+    try:
+        if action.startswith(("pick:", "page:")) and step in {"mine", "shared", "recipients"}:
+            verb, raw = action.split(":")
+            index = int(raw)
+            if step == "recipients":
+                row = totp_accounts.owned(ADMIN_DB, user_id, account_id) if owners_only else None
+                if row is None:
+                    return
+                if verb == "pick" and index < len(state["choices"]):
+                    recipient = state["choices"][index][0]
+                    with ADMIN_DB:
+                        ADMIN_DB.execute("DELETE FROM totp_shares WHERE account_id = ? AND recipient = ?", (account_id, recipient))
+                    await message.reply_text(f"دسترسی {recipient} لغو شد.")
+                await totp_sharing_menu(message, state, account_id, row[2], index if verb == "page" else index // 8)
+                return
+            if verb == "page":
+                if index * 8 < len(state["choices"]):
+                    await show_cloud_picker(message, state, index, state["prompt"], "tfa", "🔐 کدهای 2FA", "twofa")
+                return
+            if index >= len(state["choices"]):
+                return
+            account_id = state["choices"][index][0]
+            state["own"] = step == "mine"
+            action = "refresh"
+        if action == "refresh":
+            if state.get("own"):
+                row = totp_accounts.owned(ADMIN_DB, user_id, account_id) if owners_only else None
+            else:
+                share = totp_accounts.shared(ADMIN_DB, user_id, account_id) if account_id is not None else None
+                row = totp_accounts.owned(ADMIN_DB, share[1], account_id) if share and user_has_access(share[1]) else None
+            if row is None:
+                await message.reply_text("دسترسی به این حساب در دسترس نیست.")
+                return
+            await totp_show_code(message, state, row, state.get("own"))
+            return
+        row = totp_accounts.owned(ADMIN_DB, user_id, account_id) if owners_only else None
+        if row is None:
+            return
+        if action == "sharing" and step == "code":
+            await totp_sharing_menu(message, state, account_id, row[2])
+        elif action == "grant" and step == "recipients":
+            state.update(step="recipient", nonce=None)
+            await message.reply_text("آیدی عددی تلگرام گیرنده را بفرست. می‌تواند آیدی‌اش را با /start در ربات ببیند.")
+        elif action == "delete" and step == "code":
+            state["step"] = "confirm_delete"
+            await message.reply_text(
+                f"حساب «{row[2]}» و دسترسی گیرندگان از ربات حذف شود؟",
+                reply_markup=nonce_keyboard(state, [[("تأیید حذف", "confirm"), ("انصراف", "refresh")]], "tfa"),
+            )
+        elif action == "confirm" and step == "confirm_delete":
+            with ADMIN_DB:
+                ADMIN_DB.execute("DELETE FROM totp_accounts WHERE id = ? AND owner_id = ?", (account_id, user_id))
+            clear(context)
+            await message.reply_text("حساب 2FA از ربات حذف شد.")
+            await totp_menu(message, user_id)
+    except InvalidToken:
+        await message.reply_text("خواندن کلید رمزگذاری‌شده ناموفق بود.")
+
+
+async def totp_text(update, context):
+    state = context.user_data["totp"]
+    message = update.message
+    user_id = update.effective_user.id
+    value = message.text.strip()
+    step = state["step"]
+    if step == "name":
+        if not 1 <= len(value) <= 64 or not value.isprintable():
+            await message.reply_text("نام حساب را در یک خط و حداکثر ۶۴ کاراکتر بفرست.")
+            return
+        state.update(step="secret", name=value)
+        await message.reply_text("کلید راه‌اندازی Base32 را بفرست. چت ربات تلگرام رمزنگاری سرتاسری ندارد.")
+    elif step == "secret":
+        await delete_secret_message(message)
+        try:
+            secret = totp_accounts.decode_setup_key(value)
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT INTO totp_accounts(owner_id, name, secret) VALUES (?, ?, ?)",
+                                 (user_id, state["name"], SERVER_CIPHER.encrypt(secret)))
+        except ValueError:
+            await message.reply_text("کلید Base32 معتبر نیست. کلید راه‌اندازی را دوباره بفرست.")
+            return
+        except sqlite3.IntegrityError:
+            state["step"] = "name"
+            await message.reply_text("این نام قبلاً ثبت شده. نام دیگری بفرست.")
+            return
+        clear(context)
+        await message.reply_text("حساب 2FA ذخیره شد.")
+        await totp_menu(message, user_id)
+    elif step == "recipient":
+        if not re.fullmatch(r"[0-9]{1,16}", value) or not 0 < int(value) < 2**52 or int(value) == user_id:
+            await message.reply_text("آیدی عددی معتبر گیرنده را بفرست.")
+            return
+        account_id = state["account_id"]
+        row = totp_accounts.owned(ADMIN_DB, user_id, account_id)
+        if row is None:
+            clear(context)
+            return
+        with ADMIN_DB:
+            ADMIN_DB.execute("INSERT OR IGNORE INTO totp_shares VALUES (?, ?)", (account_id, int(value)))
+        await message.reply_text("اشتراک ثبت شد. گیرنده با /start و «استفادهٔ چندنفره» حساب را می‌بیند.")
+        await totp_sharing_menu(message, state, account_id, row[2])
 
 
 async def update_bot(message, context):
@@ -5569,6 +5769,9 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if state.get("totp", {}).get("step") in {"name", "secret", "recipient"}:
+        await totp_text(update, context)
+        return
     if state.get("aws", {}).get("step") in {"credentials", "name"}:
         await aws_text(update, context)
         return
@@ -5750,6 +5953,10 @@ if __name__ == "__main__":
     add(CommandHandler("license", redeem_license_entry))
     add(CallbackQueryHandler(redeem_license_entry, pattern=r"^redeem_license$"))
     add(CallbackQueryHandler(cancel, pattern=r"^cancel$"))
+    add(CallbackQueryHandler(
+        totp_button,
+        pattern=r"^(?:twofa(?::(?:mine|shared|add))?|tfa:[a-f0-9]{16}:(?:mine|shared|refresh|sharing|grant|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
+    ))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
