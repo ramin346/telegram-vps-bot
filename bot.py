@@ -50,6 +50,7 @@ import node_quality
 import pasarguard
 import panel_install
 import replacement
+import resource_watch
 import ssh_auth
 import vultr
 
@@ -279,6 +280,7 @@ def init_servers(db):
     host_monitor.init(db)
     dns_watch.init(db)
     node_quality.init(db)
+    resource_watch.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
@@ -4018,6 +4020,7 @@ async def host_check_button(update, context):
             [InlineKeyboardButton("🕒 پایش دوره‌ای", callback_data="hc:monitor")],
             [InlineKeyboardButton("🌐 پایش IP ساب‌دامنه", callback_data="dw:menu")],
             [InlineKeyboardButton("📊 گزارش کیفیت ۲۴ ساعته", callback_data="quality:menu")],
+            [InlineKeyboardButton("🔔 هشدار CPU و رم", callback_data="resource_watch")],
             [InlineKeyboardButton("بازگشت", callback_data="cancel")],
         ]))
         return
@@ -4197,6 +4200,125 @@ async def quality_job(context):
             node_quality.save_sample(ADMIN_DB, row, result, int(time.time()))
 
     await asyncio.gather(*(sample(row) for row in node_quality.due(ADMIN_DB, int(time.time()))))
+
+
+async def resource_watch_menu(message, state, user_id, page=0):
+    rows = ADMIN_DB.execute("""
+        SELECT s.id, s.host, s.port, s.username, n.name, w.status
+        FROM servers s
+        LEFT JOIN cloud_saved_names n ON n.server_id = s.id
+        LEFT JOIN server_resource_watches w ON w.server_id = s.id
+        WHERE s.user_id = ? ORDER BY s.id DESC
+    """, (user_id,)).fetchall()
+    choices = []
+    for server_id, host, port, username, name, status in rows:
+        marker = "⚪" if status is None else "⚠️" if status == "unavailable" else "✅"
+        label = f"{name} · {host}" if name else server_label(host, port, username)
+        choices.append((server_id, f"{marker} {label}"))
+    state["choices"] = choices
+    page = min(page, max(0, (len(choices) - 1) // 8))
+    await show_cloud_picker(
+        message, state, page,
+        "🔔 هشدار CPU و رم · ۸۵٪\nبرای روشن یا خاموش‌کردن پایش، سرور را انتخاب کن.\n"
+        "✅ فعال · ⚪ خاموش · ⚠️ آخرین بررسی ناموفق\nبررسی هر پنج دقیقه از طریق SSH انجام می‌شود.",
+        "rw", "پینگ و اطلاعات IP", "host_checks",
+        empty_prompt="ابتدا سرورهای لینوکسی را با اتصال SSH موفق در «سرورهای من» ذخیره کن.",
+    )
+
+
+async def resource_watch_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    user_id = update.effective_user.id
+    action = query.data
+    if action == "resource_watch":
+        clear(context)
+        state = context.user_data["resource_watch"] = {}
+        await resource_watch_menu(query.message, state, user_id)
+        return
+    state = context.user_data.get("resource_watch", {})
+    _, nonce, verb, value = action.split(":")
+    if nonce != state.get("nonce"):
+        return
+    index = int(value)
+    if verb == "page":
+        await resource_watch_menu(query.message, state, user_id, index)
+        return
+    if index >= len(state["choices"]):
+        return
+    server_id = state["choices"][index][0]
+    row = ADMIN_DB.execute(
+        "SELECT secret FROM servers WHERE id = ? AND user_id = ?", (server_id, user_id),
+    ).fetchone()
+    if row:
+        with ADMIN_DB:
+            removed = ADMIN_DB.execute(
+                "DELETE FROM server_resource_watches WHERE server_id = ?", (server_id,),
+            ).rowcount
+            if not removed and (row[0] is not None or (user_id in OWNER_IDS and os.getenv("SSH_KEY_PATH"))):
+                ADMIN_DB.execute(
+                    "INSERT INTO server_resource_watches (server_id, next_at) VALUES (?, ?)",
+                    (server_id, int(time.time())),
+                )
+        if not removed and row[0] is None and not (user_id in OWNER_IDS and os.getenv("SSH_KEY_PATH")):
+            await query.message.reply_text("اول یک‌بار با رمز یا کلید SSH به این سرور وصل شو تا اطلاعات ورود ذخیره شود.")
+    await resource_watch_menu(query.message, state, user_id, index // 8)
+
+
+def read_remote_resources(host, port, username, secret):
+    password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+    client = connect(host, port, username, password, pkey)
+    try:
+        code, output = run(client, resource_watch.COMMAND, timeout=12)
+        if code:
+            raise ValueError("Linux resource read failed")
+        return resource_watch.parse(output)
+    finally:
+        client.close()
+
+
+async def run_resource_watch(bot, row):
+    server_id, user_id, host, port, username, secret, next_at, alerted = row
+    state = "unavailable"
+    if user_has_access(user_id) and (secret is not None or (user_id in OWNER_IDS and os.getenv("SSH_KEY_PATH"))):
+        try:
+            cpu, ram = await asyncio.to_thread(read_remote_resources, host, port, username, secret)
+        except (OSError, EOFError, ValueError, TypeError, KeyError, InvalidToken, UnsupportedAlgorithm, paramiko.SSHException):
+            pass
+        else:
+            state = "ok"
+            current = resource_watch.high_metrics(cpu, ram)
+            crossed = current & ~alerted
+            alerted &= current
+            if crossed and user_has_access(user_id) and ADMIN_DB.execute(
+                "SELECT 1 FROM server_resource_watches WHERE server_id = ? AND next_at = ?", (server_id, next_at),
+            ).fetchone():
+                label = "CPU و رم" if crossed == 3 else "CPU" if crossed == 1 else "رم"
+                try:
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=f"🚨 هشدار مصرف {label}\n{server_label(host, port, username)}\nCPU: {cpu:.1f}٪ · رم: {ram:.1f}٪",
+                    )
+                except TelegramError:
+                    pass
+                else:
+                    alerted |= crossed
+    with ADMIN_DB:
+        ADMIN_DB.execute("""
+            UPDATE server_resource_watches SET next_at = ?, alerted = ?, status = ?
+            WHERE server_id = ? AND next_at = ?
+        """, (int(time.time()) + resource_watch.INTERVAL, alerted, state, server_id, next_at))
+
+
+async def resource_watch_job(context):
+    rows = ADMIN_DB.execute("""
+        SELECT s.id, s.user_id, s.host, s.port, s.username, s.secret, w.next_at, w.alerted
+        FROM server_resource_watches w JOIN servers s ON s.id = w.server_id
+        WHERE w.next_at <= ? ORDER BY w.next_at, s.id LIMIT 6
+    """, (int(time.time()),)).fetchall()
+    await asyncio.gather(*(run_resource_watch(context.bot, row) for row in rows))
 
 
 async def host_check_text(update, context):
@@ -5468,6 +5590,7 @@ if __name__ == "__main__":
         aws_button,
         pattern=r"^(?:aws(?::(?:list|new|key))?|awp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm|list|refresh|start|stop|reboot|terminate))$",
     ))
+    add(CallbackQueryHandler(resource_watch_button, pattern=r"^(?:resource_watch|rw:[a-f0-9]{16}:(?:pick|page):[0-9]{1,8})$"))
     add(CallbackQueryHandler(quality_button, pattern=r"^quality:(?:menu|add|report|remove:[0-9]{1,19})$"))
     add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
@@ -5525,6 +5648,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(host_monitor_job, interval=60, first=5)
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
     application.job_queue.run_repeating(quality_job, interval=60, first=20)
+    application.job_queue.run_repeating(resource_watch_job, interval=60, first=25)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
     application.run_polling(drop_pending_updates=True, allowed_updates=["message", "callback_query"])

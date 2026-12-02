@@ -18,6 +18,7 @@ SUFFIX = ".tvps"
 TABLES = {
     "admins": (("user_id", "i"),),
     "servers": (("id", "i"), ("user_id", "i"), ("host", "t"), ("port", "i"), ("username", "t"), ("secret", "s?")),
+    "server_resource_watches": (("server_id", "i"), ("next_at", "i"), ("alerted", "n"), ("status", "t")),
     "server_folders": (("id", "i"), ("user_id", "i"), ("name", "t")),
     "server_folder_members": (("server_id", "i"), ("folder_id", "i")),
     "cloud_saved_names": (("server_id", "i"), ("name", "t")),
@@ -95,7 +96,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         rotations = contents.get("dns_rotations", [])
@@ -107,6 +108,9 @@ def restore_file(data, password, storage_cipher):
         rows = {table: restore_rows(contents.get(table, []), columns, storage_cipher) for table, columns in TABLES.items()}
         servers = {row[0]: row[1] for row in rows["servers"]}
         folders = {row[0]: row[1] for row in rows["server_folders"]}
+        for server_id, next_at, alerted, status in rows["server_resource_watches"]:
+            if server_id not in servers or next_at > 253402200000 or alerted > 3 or status not in {"", "ok", "unavailable"}:
+                raise ValueError
         for server_id, folder_id in rows["server_folder_members"]:
             if server_id not in servers or folder_id not in folders or servers[server_id] != folders[folder_id]:
                 raise ValueError
