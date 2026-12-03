@@ -3,10 +3,11 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from ipaddress import ip_interface
 import re
 import secrets
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from telegram.ext import ExtBot
 
 BACK = "nav:back"
@@ -202,6 +203,36 @@ def reissue(page, bot):
     return state, markup
 
 
+IPV4_TEXT = re.compile(r"(?<![\w.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,3})?(?![\w]|\.[\w])")
+IPV6_TEXT = re.compile(r"(?<![\w.:%])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]*(?:/[0-9]{1,3})?(?![\w:%])")
+URL_TEXT = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+
+
+def with_ip_entities(text, kwargs):
+    if kwargs.get("parse_mode") or kwargs.get("entities"):
+        return kwargs
+    urls = [match.span() for match in URL_TEXT.finditer(text)]
+    matches = sorted([*IPV4_TEXT.finditer(text), *IPV6_TEXT.finditer(text)], key=lambda match: match.start())
+    entities = []
+    end = 0
+    for match in matches:
+        start = match.start()
+        if start < end or any(a <= start < b for a, b in urls):
+            continue
+        value = match.group().rstrip(".")
+        try:
+            ip_interface(value)
+        except ValueError:
+            continue
+        end = start + len(value)
+        entities.append(MessageEntity(MessageEntity.CODE, start, len(value)))
+        if len(entities) == 100:
+            break
+    if not entities:
+        return kwargs
+    return {**kwargs, "entities": MessageEntity.adjust_message_entities_to_utf_16(text, entities)}
+
+
 class NavigationBot(ExtBot):
     __slots__ = ("can_navigate",)
 
@@ -217,7 +248,7 @@ class NavigationBot(ExtBot):
         original = kwargs.get("reply_markup")
         if enabled:
             kwargs["reply_markup"] = with_navigation(original)
-        result = await super().send_message(chat_id, text, **kwargs)
+        result = await super().send_message(chat_id, text, **with_ip_entities(text, kwargs))
         if enabled:
             remember(chat_id, text, original, kwargs)
         return result
@@ -227,7 +258,9 @@ class NavigationBot(ExtBot):
         original = kwargs.get("reply_markup")
         if enabled:
             kwargs["reply_markup"] = with_navigation(original)
-        result = await super().edit_message_text(text, chat_id=chat_id, message_id=message_id, **kwargs)
+        result = await super().edit_message_text(
+            text, chat_id=chat_id, message_id=message_id, **with_ip_entities(text, kwargs),
+        )
         if enabled:
             remember(chat_id, text, original, kwargs)
         return result
