@@ -40,6 +40,7 @@ import cloud_saved
 import database_backup
 import dns_rotation
 import dns_watch
+import doprax
 import hetzner
 import host_checks
 import host_monitor
@@ -286,6 +287,8 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS aws_accounts (user_id INTEGER PRIMARY KEY, credentials BLOB NOT NULL)")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS mizbanertebat_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     cloud_saved.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -306,6 +309,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM vultr_accounts
         UNION ALL SELECT 1 FROM cherry_accounts
         UNION ALL SELECT 1 FROM aws_accounts
+        UNION ALL SELECT 1 FROM doprax_accounts
         UNION ALL SELECT 1 FROM mizbanertebat_accounts
         UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
@@ -413,7 +417,7 @@ async def datacenters_button(update, context):
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
-        [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat")],
+        [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat"), colored_button("Doprax", "doprax")],
     ]))
 
 
@@ -485,6 +489,198 @@ async def mizbanertebat_text(update, context):
     clear(context)
     await message.reply_text("✅ کلید API تأیید شد و به‌صورت رمزگذاری‌شده ذخیره شد.")
     await mizbanertebat_menu(message, user_id)
+
+
+def doprax_token(user_id):
+    row = ADMIN_DB.execute("SELECT token FROM doprax_accounts WHERE user_id = ?", (user_id,)).fetchone()
+    if not row:
+        raise doprax.APIError("ابتدا کلید API دوپراکس را ثبت کن.")
+    return SERVER_CIPHER.decrypt(row[0]).decode()
+
+
+async def doprax_menu(message):
+    await message.reply_text("☁️ Doprax", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔑 ثبت یا تعویض کلید API", callback_data="dop:key")],
+        [InlineKeyboardButton("📋 سرورهای موجود", callback_data="dop:list"),
+         InlineKeyboardButton("💳 موجودی", callback_data="dop:balance")],
+        [InlineKeyboardButton("➕ ساخت VPS", callback_data="dop:new")],
+        [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")],
+    ]))
+
+
+async def doprax_show_list(message, state, token, page=1):
+    rows, has_next = await doprax.instances(token, page)
+    state.update(step="instances", choices=[row[0] for row in rows], page=page)
+    keyboard = [[(f"{name} · {status}"[:64], f"pick:{i}")] for i, (_, name, status) in enumerate(rows)]
+    pages = []
+    if page > 1:
+        pages.append(("⬅️ قبلی", f"list:{page - 1}"))
+    if has_next:
+        pages.append(("بعدی ➡️", f"list:{page + 1}"))
+    if pages:
+        keyboard.append(pages)
+    keyboard.append([("منوی Doprax", "menu")])
+    await message.reply_text(
+        f"سرورهای Doprax · صفحهٔ {page}" if rows else "سروری در این صفحه نیست.",
+        reply_markup=nonce_keyboard(state, keyboard, "dp"),
+    )
+
+
+async def doprax_show_details(message, state, token, instance):
+    result = await doprax.details(token, instance)
+    vm = result["service"]
+    net = result.get("access") or {}
+    vm_code = (vm.get("metadata") or {}).get("vm_code")
+    state.update(step="detail", instance=instance, vm_code=vm_code, name=str(vm.get("name") or instance)[:120])
+    rows = [[("روشن", "start"), ("خاموش", "stop"), ("ری‌استارت", "reboot")],
+            [("🗑 حذف", "delete"), ("🔄 تازه‌سازی", "refresh")]]
+    if vm_code:
+        rows.append([("🔑 اطلاعات ورود", "access")])
+    rows.append([("سرورهای موجود", f"list:{state.get('page', 1)}"), ("منوی Doprax", "menu")])
+    await message.reply_text(
+        f"{state['name']}\nشناسه: {instance}\nوضعیت: {vm.get('status') or '—'}"
+        f"\nIPv4: {net.get('public_ipv4') or '—'}\nIPv6: {net.get('public_ipv6') or '—'}",
+        reply_markup=nonce_keyboard(state, rows, "dp"),
+    )
+
+
+async def doprax_creation_picker(message, state, step, choices, prompt):
+    state.update(step=step, choices=choices, prompt=prompt)
+    await show_cloud_picker(message, state, 0, prompt, "dp", "منوی Doprax", "doprax")
+
+
+async def doprax_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    message = query.message
+    user_id = update.effective_user.id
+    action = query.data
+    if action.startswith("dp:"):
+        _, nonce, action = action.split(":", 2)
+        state = context.user_data.get("doprax", {})
+        if nonce != state.get("nonce"):
+            await message.reply_text("این دکمه قدیمی است. منوی Doprax را دوباره باز کن.")
+            return
+    else:
+        clear(context)
+        state = context.user_data["doprax"] = {}
+        action = action.removeprefix("dop:")
+    if action in {"doprax", "menu"}:
+        clear(context)
+        await doprax_menu(message)
+        return
+    if action == "key":
+        state["step"] = "key"
+        await message.reply_text("کلید API دوپراکس را از Account ← API Keys بگیر و در یک خط بفرست.")
+        return
+    try:
+        token = doprax_token(user_id)
+        step = state.get("step")
+        if action == "balance":
+            balance = await doprax.balance(token)
+            await message.reply_text(
+                f"موجودی قابل استفاده: {balance['available_balance_cents'] / 100:.2f} {balance['currency']}"
+            )
+            await doprax_menu(message)
+        elif action == "list" or action.startswith("list:"):
+            await doprax_show_list(message, state, token, int(action.split(":")[1]) if ":" in action else 1)
+        elif action == "new":
+            plans = await doprax.plans(token)
+            await doprax_creation_picker(message, state, "plan", [
+                (row, f"{row['plan']} · {row.get('monthly_price', '—')} {row.get('currency', '')}/ماه") for row in plans
+            ], "پلن ProVM برای Ubuntu 24.04 را انتخاب کن.")
+        elif action.startswith("page:") and step in {"plan", "location"}:
+            page = int(action.split(":")[1])
+            if page * 8 < len(state["choices"]):
+                await show_cloud_picker(message, state, page, state["prompt"], "dp", "منوی Doprax", "doprax")
+        elif action.startswith("pick:"):
+            index = int(action.split(":")[1])
+            if index >= len(state["choices"]):
+                return
+            value = state["choices"][index]
+            if step == "instances":
+                await doprax_show_details(message, state, token, value)
+            elif step == "plan":
+                row, label = value
+                state.update(form={"plan": row["plan"]}, plan_label=label)
+                await doprax_creation_picker(message, state, "location", [
+                    (item["code"], item["name"]) for item in row["locations"]
+                ], "موقعیت سرور را انتخاب کن.")
+            elif step == "location":
+                code, label = value
+                state["form"]["location"] = code
+                state.update(step="name", location_label=label, nonce=None)
+                await message.reply_text("نام سرور را بفرست، مثلاً web-01.")
+        elif action == "refresh" and step == "detail":
+            await doprax_show_details(message, state, token, state["instance"])
+        elif action == "access" and step == "detail":
+            result = await doprax.access(token, state["vm_code"])
+            text = f"نام کاربری: {result.get('vmUsername') or '—'}"
+            password = result.get("tempPass")
+            if password:
+                text += f"\nرمز موقت: {password}"
+            else:
+                text += "\nبرای این سرور رمز موقت ارائه نشده."
+            await message.reply_text(text, protect_content=True)
+        elif action in doprax.OPERATIONS and step == "detail":
+            state.update(step="confirm_operation", operation=action, request_id=secrets.token_hex(16))
+            await message.reply_text(
+                f"{doprax.OPERATIONS[action]} سرور «{state['name']}»؟\nشناسه: {state['instance']}",
+                reply_markup=nonce_keyboard(state, [[("تأیید", "confirm"), ("لغو", f"list:{state['page']}")]], "dp"),
+            )
+        elif action == "confirm" and step in {"confirm_create", "confirm_operation"}:
+            if step == "confirm_create":
+                result = await doprax.create(token, state["form"], state["request_id"])
+                instance = doprax.service_id(result["service_id"])
+            else:
+                instance = state["instance"]
+                await doprax.operation(token, instance, state["operation"], state["request_id"])
+            clear(context)
+            await message.reply_text(f"✅ درخواست در صف Doprax ثبت شد.\nشناسهٔ سرور: {instance}")
+            await doprax_menu(message)
+    except doprax.APIError as error:
+        await message.reply_text(str(error))
+        await doprax_menu(message)
+    except (InvalidToken, KeyError, TypeError, AttributeError):
+        await message.reply_text("اطلاعات ذخیره‌شده یا پاسخ Doprax قابل خواندن نبود.")
+        await doprax_menu(message)
+
+
+async def doprax_text(update, context):
+    message = update.message
+    state = context.user_data["doprax"]
+    value = message.text.strip()
+    if state["step"] == "key":
+        await delete_secret_message(message)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", value) or len(value) > 512:
+            await message.reply_text("کلید API دوپراکس را در قالب prefix.secret بفرست.")
+            return
+        try:
+            await doprax.balance(value)
+        except doprax.APIError as error:
+            await message.reply_text(str(error))
+            return
+        with ADMIN_DB:
+            ADMIN_DB.execute("""
+                INSERT INTO doprax_accounts VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
+            """, (update.effective_user.id, SERVER_CIPHER.encrypt(value.encode())))
+        clear(context)
+        await message.reply_text("✅ اتصال Doprax تأیید شد و کلید رمزگذاری و ذخیره شد.")
+        await doprax_menu(message)
+        return
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", value):
+        await message.reply_text("نامی حداکثر ۶۳ کاراکتری با حروف انگلیسی، عدد یا خط تیره بفرست.")
+        return
+    state["form"]["name"] = value
+    state.update(step="confirm_create", request_id=secrets.token_hex(16))
+    await message.reply_text(
+        f"VPS هزینه‌دار ساخته شود؟\nنام: {value}\nپلن: {state['plan_label']}"
+        f"\nموقعیت: {state['location_label']}\nسیستم‌عامل: Ubuntu 24.04",
+        reply_markup=nonce_keyboard(state, [[("✅ تأیید ساخت", "confirm"), ("لغو", "menu")]], "dp"),
+    )
 
 
 async def navigation_button(update, context):
@@ -4410,7 +4606,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -6084,6 +6280,9 @@ async def handle_text(update, context):
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
+    if state.get("doprax", {}).get("step") in {"key", "name"}:
+        await doprax_text(update, context)
+        return
     if state.get("mizbanertebat_key"):
         await mizbanertebat_text(update, context)
         return
@@ -6292,6 +6491,10 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(
         totp_button,
         pattern=r"^(?:twofa(?::(?:mine|shared|add|bulk))?|tfa:[a-f0-9]{16}:(?:menu|mine|shared|refresh|sharing|grant|rename|delete|confirm|bulk_next|(?:pick|page|toggle|bulk_page):[0-9]{1,8}))$",
+    ))
+    add(CallbackQueryHandler(
+        doprax_button,
+        pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
