@@ -51,6 +51,7 @@ import license_codes
 import navigation
 import node_quality
 import pasarguard
+import port_tunnel
 import panel_install
 import replacement
 import resource_watch
@@ -399,6 +400,7 @@ def menu(owner):
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
+    rows.append([colored_button("🔀 پورت تانل", "port_tunnel")])
     if owner:
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
@@ -681,6 +683,188 @@ async def doprax_text(update, context):
         f"\nموقعیت: {state['location_label']}\nسیستم‌عامل: Ubuntu 24.04",
         reply_markup=nonce_keyboard(state, [[("✅ تأیید ساخت", "confirm"), ("لغو", "menu")]], "dp"),
     )
+
+
+async def port_tunnel_sources(message, state, user_id, page=0):
+    rows = ADMIN_DB.execute("""
+        SELECT s.id, s.host, s.port, s.username, n.name FROM servers s
+        LEFT JOIN cloud_saved_names n ON n.server_id = s.id
+        WHERE s.user_id = ? ORDER BY s.id DESC
+    """, (user_id,)).fetchall()
+    state.update(step="source", choices=[
+        (server_id, f"{name} · {host}" if name else server_label(host, port, username))
+        for server_id, host, port, username, name in rows
+    ])
+    await show_cloud_picker(
+        message, state, page, "🔀 پورت تانل · سرور A را انتخاب کن.", "pt",
+        "🏠 منوی اصلی", navigation.MAIN,
+        empty_prompt="ابتدا یک سرور A را در «سرورهای من» ذخیره کن.",
+    )
+
+
+def port_tunnel_source(user_id, server_id):
+    return ADMIN_DB.execute("""
+        SELECT host, port, username, secret FROM servers WHERE user_id = ? AND id = ?
+    """, (user_id, server_id)).fetchone()
+
+
+async def port_tunnel_source_menu(message, state, row):
+    state["step"] = "source_menu"
+    await message.reply_text(
+        f"سرور A · {server_label(*row[:3])}",
+        reply_markup=nonce_keyboard(state, [
+            [("➕ ساخت پورت تانل", "new"), ("📋 تانل‌های این سرور", "list")],
+            [("⬅️ انتخاب سرور دیگر", "sources")],
+        ], "pt"),
+    )
+
+
+def run_port_tunnel(row, draft=None):
+    host, ssh_port, username, secret = row
+    password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+    client = connect(host, ssh_port, username, password, pkey)
+    try:
+        if draft is None:
+            return run(client, port_tunnel.LIST, timeout=20)
+        peer = ip_address(client.get_transport().sock.getpeername()[0].split("%", 1)[0])
+        if str(peer) == draft["target"] and draft["listen_port"] == draft["target_port"]:
+            return 78, ""
+        sudo = "" if username == "root" else "sudo -n "
+        command = port_tunnel.install_command(
+            sudo, draft["listen_port"], draft["target"], draft["target_port"], peer.version,
+        )
+        status, _ = run(client, command, timeout=40)
+        return status, port_tunnel.endpoint(str(peer) if peer.is_global else host, draft["listen_port"])
+    finally:
+        client.close()
+
+
+async def port_tunnel_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    message = query.message
+    user_id = update.effective_user.id
+    if query.data == "port_tunnel":
+        clear(context)
+        state = context.user_data["port_tunnel"] = {}
+        await port_tunnel_sources(message, state, user_id)
+        return
+    _, nonce, action = query.data.split(":", 2)
+    state = context.user_data.get("port_tunnel", {})
+    if nonce != state.get("nonce"):
+        await message.reply_text("این دکمه قدیمی است. دوباره منوی پورت تانل را باز کن.")
+        return
+    step = state["step"]
+    if action == "sources":
+        await port_tunnel_sources(message, state, user_id)
+        return
+    if step == "source" and action.startswith(("pick:", "page:")):
+        verb, value = action.split(":")
+        index = int(value)
+        if verb == "page":
+            if index * 8 < len(state["choices"]):
+                await port_tunnel_sources(message, state, user_id, index)
+            return
+        if index >= len(state["choices"]):
+            return
+        state["server_id"] = state["choices"][index][0]
+        row = port_tunnel_source(user_id, state["server_id"])
+        if row:
+            await port_tunnel_source_menu(message, state, row)
+        else:
+            await port_tunnel_sources(message, state, user_id)
+        return
+    row = port_tunnel_source(user_id, state.get("server_id"))
+    if not row:
+        await port_tunnel_sources(message, state, user_id)
+        return
+    if action == "source_menu":
+        await port_tunnel_source_menu(message, state, row)
+        return
+    if row[3] is None and not (private_owner(update) and os.getenv("SSH_KEY_PATH")):
+        await message.reply_text("ابتدا از «سرورهای من» یک بار با رمز یا کلید SSH به سرور A وصل شو.")
+        return
+    if action == "new" and step == "source_menu":
+        state.update(step="target", nonce=None, source=row[:3])
+        await message.reply_text("IP عمومی سرور B را بفرست. اطلاعات ورود SSH سرور B لازم نیست.")
+        return
+    if action == "same_port" and step == "input_choice":
+        state["listen_port"] = state["target_port"]
+        await port_tunnel_review(message, state)
+        return
+    if action == "custom_port" and step == "input_choice":
+        state.update(step="listen_port", nonce=None)
+        await message.reply_text("شمارهٔ پورت ورودی روی سرور A را بفرست.")
+        return
+    if action != "list" and (action != "confirm" or step != "confirm_create"):
+        return
+    if action == "confirm" and tuple(state["source"]) != row[:3]:
+        await message.reply_text("مشخصات سرور A عوض شده است. دوباره سرور را انتخاب کن.")
+        await port_tunnel_sources(message, state, user_id)
+        return
+    state.pop("nonce", None)
+    try:
+        status, output = await asyncio.to_thread(run_port_tunnel, row, state if action == "confirm" else None)
+        if status:
+            error = port_tunnel.INSTALL_ERRORS.get(status, "عملیات پورت تانل روی سرور A کامل نشد.")
+            if status == 78:
+                error = "آدرس و پورت مبدأ و مقصد یکسان است."
+            await message.reply_text(error)
+        elif action == "confirm":
+            await message.reply_text("✅ تانل TCP فعال شد. این آدرس را در کانفیگ قرار بده. پورت ورودی باید در فایروال A مجاز باشد.")
+            await send_code(message, output, copy=True)
+        else:
+            lines = ["تانل‌های TCP روی سرور A"]
+            for line in output.splitlines():
+                fields = line.split()
+                if len(fields) == 3 and re.fullmatch(r"[0-9]{1,5}", fields[0]):
+                    port, target, status = fields
+                    lines.append(f"{port} → {target} · {status}")
+            if len(lines) == 1:
+                lines.append("تانلی روی این سرور پیدا نشد.")
+            await send_monitor_report(context.bot, user_id, "\n".join(lines))
+    except (OSError, EOFError, InvalidToken, UnsupportedAlgorithm, paramiko.SSHException, ValueError, TypeError):
+        await message.reply_text("ارتباط SSH با سرور A کامل نشد. برای اطمینان، فهرست تانل‌های همین سرور را بررسی کن.")
+    await port_tunnel_source_menu(message, state, row)
+
+
+async def port_tunnel_review(message, state):
+    target = port_tunnel.endpoint(state["target"], state["target_port"])
+    source = port_tunnel.endpoint(state["source"][0], state["listen_port"])
+    state["step"] = "confirm_create"
+    await message.reply_text(
+        f"تانل TCP زیر ساخته شود؟\nورودی روی A: {source}\nمقصد روی B: {target}",
+        reply_markup=nonce_keyboard(state, [[("✅ تأیید ساخت تانل", "confirm"), ("لغو", "source_menu")]], "pt"),
+    )
+
+
+async def port_tunnel_text(update, context):
+    message = update.message
+    state = context.user_data["port_tunnel"]
+    value = message.text.strip()
+    step = state["step"]
+    try:
+        if step == "target":
+            state.update(target=port_tunnel.destination(value), step="target_port")
+            await message.reply_text("پورت سرویس روی سرور B را بفرست، مثلاً 443.")
+            return
+        if step == "target_port":
+            target_port = port_tunnel.port(value)
+            state.update(target_port=target_port, step="input_choice")
+            await message.reply_text(
+                "کدام پورت روی سرور A ورودی تانل باشد؟",
+                reply_markup=nonce_keyboard(state, [[(f"همان پورت {target_port}", "same_port"),
+                                                      ("پورت دیگر", "custom_port")]], "pt"),
+            )
+            return
+        state["listen_port"] = port_tunnel.port(value)
+    except ValueError:
+        await message.reply_text("یک IPv4 یا IPv6 عمومی و بدون پورت بفرست." if step == "target"
+                                 else "شمارهٔ پورت باید بین ۱ و ۶۵۵۳۵ باشد.")
+        return
+    await port_tunnel_review(message, state)
 
 
 async def navigation_button(update, context):
@@ -6385,6 +6569,9 @@ async def handle_text(update, context):
     if state.get("doprax", {}).get("step") in {"key", "name"}:
         await doprax_text(update, context)
         return
+    if state.get("port_tunnel", {}).get("step") in {"target", "target_port", "listen_port"}:
+        await port_tunnel_text(update, context)
+        return
     if state.get("mizbanertebat_key"):
         await mizbanertebat_text(update, context)
         return
@@ -6599,6 +6786,10 @@ if __name__ == "__main__":
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
+    add(CallbackQueryHandler(
+        port_tunnel_button,
+        pattern=r"^(?:port_tunnel|pt:[a-f0-9]{16}:(?:sources|source_menu|new|list|same_port|custom_port|confirm|(?:pick|page):[0-9]{1,8}))$",
+    ))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
