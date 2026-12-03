@@ -45,6 +45,7 @@ import host_checks
 import host_monitor
 import kamatera
 import linode
+import mizbanertebat
 import license_codes
 import navigation
 import node_quality
@@ -283,6 +284,8 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS cherry_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS aws_accounts (user_id INTEGER PRIMARY KEY, credentials BLOB NOT NULL)")
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS mizbanertebat_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     cloud_saved.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -303,6 +306,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM vultr_accounts
         UNION ALL SELECT 1 FROM cherry_accounts
         UNION ALL SELECT 1 FROM aws_accounts
+        UNION ALL SELECT 1 FROM mizbanertebat_accounts
         UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
         UNION ALL SELECT 1 FROM pasarguard_installs
@@ -409,7 +413,78 @@ async def datacenters_button(update, context):
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
+        [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat")],
     ]))
+
+
+def mizbanertebat_token(user_id):
+    row = ADMIN_DB.execute(
+        "SELECT token FROM mizbanertebat_accounts WHERE user_id = ?", (user_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+async def mizbanertebat_menu(message, user_id):
+    saved = mizbanertebat_token(user_id) is not None
+    rows = [[InlineKeyboardButton("🔑 تعویض کلید API" if saved else "🔑 ثبت کلید API", callback_data="miz:key")]]
+    if saved:
+        rows.append([InlineKeyboardButton("🔄 آزمایش اتصال", callback_data="miz:test")])
+    rows.append([InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")])
+    await message.reply_text("🇮🇷 میزبان ارتباط", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def mizbanertebat_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    user_id = update.effective_user.id
+    message = query.message
+    if query.data == "miz:key":
+        context.user_data["mizbanertebat_key"] = True
+        await message.reply_text(
+            "کلید API میزبان ارتباط را در یک خط بفرست. می‌توانی کلید را از مدیریت کلیدها در پنل ابری بگیری.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("مدیریت کلیدها", url="https://cloud.mizbanertebat.com/account#api"),
+            ]]),
+        )
+        return
+    if query.data == "miz:test":
+        encrypted = mizbanertebat_token(user_id)
+        if encrypted:
+            try:
+                await mizbanertebat.check_token(SERVER_CIPHER.decrypt(encrypted).decode())
+            except mizbanertebat.APIError as error:
+                await message.reply_text(str(error))
+            except InvalidToken:
+                await message.reply_text("کلید ذخیره‌شده خوانده نشد. دوباره آن را ثبت کن.")
+            else:
+                await message.reply_text("✅ اتصال API میزبان ارتباط برقرار است.")
+    await mizbanertebat_menu(message, user_id)
+
+
+async def mizbanertebat_text(update, context):
+    message = update.message
+    token = message.text.strip()
+    await delete_secret_message(message)
+    if not re.fullmatch(r"[!-~]{8,512}", token):
+        await message.reply_text("کلید API را بدون عنوان و در یک خط بفرست.")
+        return
+    try:
+        await mizbanertebat.check_token(token)
+    except mizbanertebat.APIError as error:
+        await message.reply_text(str(error))
+        return
+    user_id = update.effective_user.id
+    with ADMIN_DB:
+        ADMIN_DB.execute("""
+            INSERT INTO mizbanertebat_accounts VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
+        """, (user_id, SERVER_CIPHER.encrypt(token.encode())))
+    clear(context)
+    await message.reply_text("✅ کلید API تأیید شد و به‌صورت رمزگذاری‌شده ذخیره شد.")
+    await mizbanertebat_menu(message, user_id)
 
 
 async def navigation_button(update, context):
@@ -4335,7 +4410,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -6009,6 +6084,9 @@ async def handle_text(update, context):
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
+    if state.get("mizbanertebat_key"):
+        await mizbanertebat_text(update, context)
+        return
     if state.get("aws", {}).get("step") in {"credentials", "name"}:
         await aws_text(update, context)
         return
@@ -6215,6 +6293,7 @@ if __name__ == "__main__":
         totp_button,
         pattern=r"^(?:twofa(?::(?:mine|shared|add|bulk))?|tfa:[a-f0-9]{16}:(?:menu|mine|shared|refresh|sharing|grant|rename|delete|confirm|bulk_next|(?:pick|page|toggle|bulk_page):[0-9]{1,8}))$",
     ))
+    add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
