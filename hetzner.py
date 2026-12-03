@@ -106,3 +106,25 @@ async def action_status(token, action_id):
     if not isinstance(action, dict) or action.get("id") != action_id:
         raise APIError()
     return action
+
+
+async def floating_ip_details(token, ip_id):
+    data = await request("GET", f"/floating_ips/{int(ip_id)}", token)
+    result = data.get("floating_ip")
+    if not isinstance(result, dict) or result.get("id") != ip_id:
+        raise APIError()
+    return result
+
+
+async def create_floating_ip(token, ip_type, location):
+    data = await request("POST", "/floating_ips", token, payload={
+        "type": ip_type, "home_location": location,
+    })
+    result = data.get("floating_ip")
+    if not isinstance(result, dict) or not result.get("ip"):
+        raise APIError()
+    return result
+
+
+async def delete_floating_ip(token, ip_id):
+    await request("DELETE", f"/floating_ips/{int(ip_id)}", token)

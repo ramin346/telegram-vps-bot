@@ -3485,6 +3485,8 @@ HETZNER_PROMPTS = {
     "type": "پلن را انتخاب کن.",
     "image": "سیستم‌عامل را انتخاب کن.",
     "ssh": "کلید SSH پروژه را انتخاب کن. برای دریافت رمز اولیهٔ root، گزینهٔ بدون کلید را بزن.",
+    "floating_location": "موقعیت IP شناور را انتخاب کن.",
+    "floating_list": "یک IP شناور را انتخاب کن.",
     "servers": "یک VPS هتزنر را انتخاب کن.",
 }
 HETZNER_OPERATIONS = {
@@ -3518,6 +3520,7 @@ async def show_hetzner_account(message, state):
         f"حساب هتزنر: {state['account_name']}",
         reply_markup=hetzner_keyboard(state, [
             [("ساخت VPS", "new"), ("سرورهای موجود", "list")],
+            [("🌐 IP شناور", "floating")],
             [("تعویض توکن همین حساب", "replace"), ("تغییر حساب", "accounts")],
         ]),
     )
@@ -3541,6 +3544,97 @@ async def show_hetzner_server(message, state, token):
         + ("\nمحافظت در برابر حذف فعال است." if (server.get("protection") or {}).get("delete") else ""),
         reply_markup=hetzner_keyboard(state, rows),
     )
+
+
+async def hetzner_floating_menu(message, state):
+    state["step"] = "floating_menu"
+    await message.reply_text(
+        f"🌐 IP شناور · حساب {state['account_name']}",
+        reply_markup=hetzner_keyboard(state, [
+            [("➕ ساخت IP شناور", "float_new"), ("📋 IPهای شناور موجود", "float_list")],
+            [("⬅️ منوی پروژه", "project_menu")],
+        ]),
+    )
+
+
+def floating_ip_identity(row):
+    return row["id"], row["ip"], row.get("server")
+
+
+async def hetzner_floating_button(message, state, token, action):
+    step = state["step"]
+    if action == "floating":
+        await hetzner_floating_menu(message, state)
+    elif action == "float_new":
+        state["step"] = "floating_type"
+        await message.reply_text(
+            "نوع IP شناور را انتخاب کن.",
+            reply_markup=hetzner_keyboard(state, [[("IPv4", "float_ipv4"), ("IPv6", "float_ipv6")],
+                                                  [("بازگشت", "floating")]]),
+        )
+    elif action in {"float_ipv4", "float_ipv6"} and step == "floating_type":
+        locations = await hetzner.catalog(token, "locations")
+        state.update(step="floating_location", floating_type=action.removeprefix("float_"), choices=[
+            (row["name"], f"{row.get('city') or row['name']} · {row['name']}") for row in locations
+        ])
+        await show_hetzner_picker(message, state)
+    elif action == "float_list":
+        rows = await hetzner.catalog(token, "floating_ips")
+        state.update(step="floating_list", choices=[
+            (row["id"], f"{row['ip']} · {row['type']}") for row in rows
+        ])
+        await show_hetzner_picker(message, state)
+    elif action.startswith("pick:") and step in {"floating_location", "floating_list"}:
+        index = int(action.split(":")[1])
+        if index >= len(state["choices"]):
+            return
+        value, label = state["choices"][index]
+        if step == "floating_location":
+            state.update(step="floating_create_review", floating_location=value)
+            await message.reply_text(
+                f"یک IP شناور هزینه‌دار ساخته شود؟\nحساب: {state['account_name']}"
+                f"\nنوع: {state['floating_type']}\nموقعیت: {label}",
+                reply_markup=hetzner_keyboard(state, [[("✅ تأیید ساخت", "confirm"), ("لغو", "floating")]]),
+            )
+        else:
+            row = await hetzner.floating_ip_details(token, value)
+            state.update(step="floating_detail", floating_ip_id=value)
+            server = row.get("server")
+            attached = f"متصل به سرور {server}" if server is not None else "بدون سرور"
+            protected = (row.get("protection") or {}).get("delete")
+            buttons = [[("📋 IPهای موجود", "float_list")]]
+            if not protected:
+                buttons.insert(0, [("🗑 حذف IP شناور", "float_delete")])
+            await message.reply_text(
+                f"حساب: {state['account_name']}\nIP: {row['ip']} · {row['type']}\n{attached}"
+                + ("\nمحافظت در برابر حذف فعال است." if protected else ""),
+                reply_markup=hetzner_keyboard(state, buttons),
+            )
+    elif action == "float_delete" and step == "floating_detail":
+        row = await hetzner.floating_ip_details(token, state["floating_ip_id"])
+        if (row.get("protection") or {}).get("delete"):
+            await message.reply_text("محافظت در برابر حذف این IP فعال است.")
+            return
+        state.update(step="floating_delete_review", floating_identity=floating_ip_identity(row))
+        attached = f"\nاین IP به سرور {row['server']} متصل است." if row.get("server") is not None else ""
+        await message.reply_text(
+            f"IP شناور {row['ip']} از حساب {state['account_name']} برای همیشه حذف شود؟" + attached,
+            reply_markup=hetzner_keyboard(state, [[("🗑 تأیید حذف", "confirm"), ("لغو", "float_list")]]),
+        )
+    elif action == "confirm" and step in {"floating_create_review", "floating_delete_review"}:
+        state.pop("nonce", None)
+        if step == "floating_create_review":
+            row = await hetzner.create_floating_ip(token, state["floating_type"], state["floating_location"])
+            await message.reply_text(f"✅ IP شناور ساخته شد.\n{row['ip']}")
+        else:
+            ip_id = state["floating_ip_id"]
+            row = await hetzner.floating_ip_details(token, ip_id)
+            if floating_ip_identity(row) != state["floating_identity"] or (row.get("protection") or {}).get("delete"):
+                await message.reply_text("مشخصات یا محافظت IP تغییر کرده است. دوباره از فهرست انتخابش کن.")
+            else:
+                await hetzner.delete_floating_ip(token, ip_id)
+                await message.reply_text(f"✅ IP شناور {row['ip']} حذف شد.")
+        await hetzner_floating_menu(message, state)
 
 
 async def hetzner_button(update, context):
@@ -3602,6 +3696,14 @@ async def hetzner_button(update, context):
         await message.reply_text("اول توکن هتزنر را ثبت کن.")
         return
     try:
+        if action == "project_menu":
+            await show_hetzner_account(message, state)
+            return
+        if action == "floating" or action.startswith("float_") or (
+            state.get("step", "").startswith("floating_") and (action == "confirm" or action.startswith("pick:"))
+        ):
+            await hetzner_floating_button(message, state, token, action)
+            return
         if action == "new":
             locations, plans = await asyncio.gather(
                 hetzner.catalog(token, "locations"), hetzner.catalog(token, "server_types"),
@@ -6542,7 +6644,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         hetzner_button,
-        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
+        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
         linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
