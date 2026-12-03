@@ -28,7 +28,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
     CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
 )
-from telegram.error import TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
 )
@@ -206,6 +206,13 @@ def load_admins():
 
 def init_servers(db):
     key_path = Path.home() / ".local" / "share" / "telegram-vps-bot" / "servers.key"
+    with db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL,
+                username TEXT, seen_at INTEGER NOT NULL
+            )
+        """)
     with db:
         db.execute("PRAGMA secure_delete = ON")
         db.execute("""
@@ -423,6 +430,14 @@ async def navigation_button(update, context):
 
 
 async def start(update, context):
+    if update.effective_chat.type == "private":
+        user = update.effective_user
+        with ADMIN_DB:
+            ADMIN_DB.execute("""
+                INSERT INTO bot_users VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name,
+                    username = excluded.username, seen_at = excluded.seen_at
+            """, (user.id, user.full_name, user.username, int(time.time())))
     if private_admin(update):
         navigation.reset(update.effective_chat.id)
         clear(context)
@@ -1106,6 +1121,8 @@ async def license_panel(message):
     )
     await message.reply_text(f"👑 پنل مدیریت ربات\nحالت دسترسی: {mode}", reply_markup=InlineKeyboardMarkup([
         [toggle],
+        [InlineKeyboardButton("👥 فهرست کاربران", callback_data="operator:users"),
+         InlineKeyboardButton("✉️ ارسال پیام", callback_data="operator:compose")],
         [InlineKeyboardButton("🎟 ساخت کد لایسنس", callback_data="lic:create")],
         [InlineKeyboardButton("➕ فعال‌سازی با آیدی", callback_data="lic:add"),
          InlineKeyboardButton("📋 لایسنس‌های فعال", callback_data="lic:list")],
@@ -1113,6 +1130,105 @@ async def license_panel(message):
          InlineKeyboardButton(LABELS["update"], callback_data="update")],
         [InlineKeyboardButton("بازگشت", callback_data="cancel")],
     ]))
+
+
+async def operator_users_list(message, state, page=0):
+    offset = page * 8
+    rows = ADMIN_DB.execute("""
+        SELECT ids.user_id, u.display_name, u.username FROM (
+            SELECT user_id FROM bot_users UNION SELECT user_id FROM admins
+            UNION SELECT user_id FROM timed_licenses
+        ) ids LEFT JOIN bot_users u ON u.user_id = ids.user_id
+        ORDER BY u.seen_at DESC, ids.user_id LIMIT 9 OFFSET ?
+    """, (offset,)).fetchall()
+    state.update(step="list", choices=[row[0] for row in rows[:8]])
+    keyboard = []
+    for index, (user_id, name, username) in enumerate(rows[:8]):
+        label = ("@" + username) if username else name or "کاربر"
+        keyboard.append([(f"{label[:35]} · {user_id}", f"pick:{index}")])
+    pages = []
+    if page:
+        pages.append(("⬅️ قبلی", f"page:{page - 1}"))
+    if len(rows) > 8:
+        pages.append(("بعدی ➡️", f"page:{page + 1}"))
+    if pages:
+        keyboard.append(pages)
+    keyboard.append([("✉️ ارسال با آیدی عددی", "compose"), ("بازگشت به مدیریت", "back")])
+    await message.reply_text(
+        "👥 کاربران ربات\nبرای نوشتن پیام، کاربر را انتخاب کن." if rows else "هنوز کاربری در فهرست ثبت نشده.",
+        reply_markup=nonce_keyboard(state, keyboard, "op"),
+    )
+
+
+async def operator_users_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_operator(update):
+        return
+    message = query.message
+    action = query.data
+    if action.startswith("op:"):
+        _, nonce, action = action.split(":", 2)
+        state = context.user_data.get("operator_users", {})
+        if nonce != state.get("nonce"):
+            await message.reply_text("این دکمه قدیمی است. دوباره از پنل مدیریت وارد شو.")
+            return
+    else:
+        clear(context)
+        state = context.user_data["operator_users"] = {}
+        action = action.removeprefix("operator:")
+    if action == "users":
+        await operator_users_list(message, state)
+    elif action.startswith("page:") and state.get("step") == "list":
+        await operator_users_list(message, state, int(action.split(":")[1]))
+    elif action.startswith("pick:") and state.get("step") == "list":
+        index = int(action.split(":")[1])
+        if index < len(state["choices"]):
+            state.update(step="body", recipient=state["choices"][index], nonce=None)
+            await message.reply_text(f"متن پیام برای کاربر {state['recipient']} را بفرست.")
+    elif action == "compose":
+        state.update(step="recipient", nonce=None)
+        await message.reply_text("آیدی عددی تلگرام گیرنده را بفرست.")
+    elif action == "back":
+        clear(context)
+        await license_panel(message)
+    elif action == "confirm" and state.get("step") == "confirm":
+        recipient = state["recipient"]
+        body = state["body"]
+        clear(context)
+        try:
+            await context.bot.send_message(chat_id=recipient, text=body)
+        except (Forbidden, BadRequest):
+            await message.reply_text("ارسال انجام نشد. بررسی کن گیرنده قبلاً ربات را Start کرده باشد و ربات را بلاک نکرده باشد.")
+        except TelegramError:
+            await message.reply_text("تلگرام نتیجهٔ ارسال را تأیید نکرد.")
+        else:
+            await message.reply_text(f"✅ پیام به کاربر {recipient} ارسال شد.")
+        await license_panel(message)
+
+
+async def operator_users_text(update, context):
+    message = update.message
+    state = context.user_data["operator_users"]
+    if state["step"] == "recipient":
+        value = message.text.strip()
+        if not re.fullmatch(r"[0-9]{1,16}", value) or not 0 < int(value) < 2**52:
+            await message.reply_text("آیدی عددی معتبر تلگرام را بفرست.")
+            return
+        state.update(step="body", recipient=int(value))
+        await message.reply_text("متن پیامی که می‌خواهی ارسال شود را بفرست.")
+        return
+    body = message.text
+    if not body.strip() or len(body.encode("utf-16-le")) // 2 > 3500:
+        await message.reply_text("متن پیام باید بین ۱ تا ۳۵۰۰ کاراکتر باشد.")
+        return
+    state.update(step="confirm", body=body)
+    recipient = state["recipient"]
+    await message.reply_text(
+        f"پیش‌نمایش پیام برای {recipient}\n\n{body}",
+        protect_content=True,
+        reply_markup=nonce_keyboard(state, [[("✅ ارسال پیام", "confirm"), ("لغو", "back")]], "op"),
+    )
 
 
 async def list_licenses(message, state, page=0):
@@ -5887,6 +6003,9 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if private_operator(update) and state.get("operator_users", {}).get("step") in {"recipient", "body"}:
+        await operator_users_text(update, context)
+        return
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
@@ -6133,6 +6252,10 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(
         kamatera_server_button,
         pattern=r"^kms:[a-f0-9]{16}:(?:(?:page|detail):[0-9]+|power:(?:on|off|restart)|(?:confirm|status|delete):0|confirm:delete)$",
+    ))
+    add(CallbackQueryHandler(
+        operator_users_button,
+        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|back|confirm))$",
     ))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
     add(CallbackQueryHandler(my_servers, pattern=r"^my_servers$"))

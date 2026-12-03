@@ -17,6 +17,7 @@ MAX_SIZE = 8 * 1024 * 1024
 SUFFIX = ".tvps"
 # s = encrypted text at rest, i = integer, t = text, ? = nullable
 TABLES = {
+    "bot_users": (("user_id", "i"), ("display_name", "t"), ("username", "t?"), ("seen_at", "i")),
     "admins": (("user_id", "i"),),
     "license_codes": (("digest", "t"), ("days", "i"), ("redeemed_by", "i?")),
     "timed_licenses": (("user_id", "i"), ("expires_at", "i")),
@@ -99,7 +100,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         rotations = contents.get("dns_rotations", [])
