@@ -1,102 +1,128 @@
-"""Manage fixed TCP relays on a Linux source host using systemd."""
+"""Shared TCP gateway configuration and request records."""
 
+import base64
 from ipaddress import ip_address
+from pathlib import Path
 import re
+import secrets
 import shlex
 
+PORTS = range(20000, 21000)
+FIELDS = "id, user_id, target, target_port, status, gateway_id, listen_port, endpoint, marker"
 
-INSTALL = r"""
+REMOTE = r"""
 set -eu
 [ "$(id -u)" = 0 ] || exit 77
 command -v systemctl >/dev/null && [ -d /run/systemd/system ] || exit 69
-command -v flock >/dev/null && command -v ss >/dev/null && command -v timeout >/dev/null || exit 69
-proxy=/usr/lib/systemd/systemd-socket-proxyd
-[ -x "$proxy" ] || proxy=/lib/systemd/systemd-socket-proxyd
-[ -x "$proxy" ] || exit 69
-
-listen=$1
-destination=$2
-destination_port=$3
-target=$4
-family=$5
-unit="telegram-vps-tunnel-$listen"
+operation=$1
+listen=$2
+marker=$3
+unit="telegram-vps-shared-$listen"
 socket="/etc/systemd/system/$unit.socket"
 service="/etc/systemd/system/$unit.service"
-exec 9>/run/lock/telegram-vps-port-tunnel.lock
-flock -w 5 9 || exit 75
+counter="/var/lib/$unit/sent-bytes"
+matches() { [ -f "$service" ] && grep -Fxq "# Telegram relay $marker" "$service"; }
 
+if [ "$operation" = stats ]; then
+    matches || exit 79
+    if [ -f "$counter" ]; then cat "$counter"; else printf '0\n'; fi
+    exit 0
+fi
+
+command -v flock >/dev/null || exit 69
+exec 9>/run/lock/telegram-vps-port-tunnel.lock
+flock -w 8 9 || exit 75
+if [ "$operation" = disable ]; then
+    matches || exit 79
+    systemctl disable --now "$unit.socket"
+    systemctl stop "$unit.service"
+    exit 0
+fi
+[ "$operation" = install ] || exit 64
+destination=$4
+target_port=$5
+family=$6
+command -v ss >/dev/null && command -v timeout >/dev/null && [ -x /usr/bin/python3 ] || exit 69
+if matches && [ -f "$socket" ]; then
+    systemctl enable --now "$unit.socket"
+    systemctl is-active --quiet "$unit.socket"
+    exit 0
+fi
 if [ -e "$socket" ] || [ -L "$socket" ] || [ -e "$service" ] || [ -L "$service" ]; then
-    exit 73
+    exit 74
 fi
 listeners=$(ss -H -ltn "sport = :$listen")
 [ -z "$listeners" ] || exit 74
-timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' probe "$destination" "$destination_port" || exit 76
+timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' probe "$destination" "$target_port" || exit 76
 
+relay_dir=/usr/local/lib/telegram-vps-tunnel
+relay="$relay_dir/$unit.py"
 stage=$(mktemp -d)
 committed=0
 rollback() {
     if [ "$committed" = 0 ]; then
         systemctl disable --now "$unit.socket" >/dev/null 2>&1 || true
-        rm -f -- "$socket" "$service"
+        systemctl stop "$unit.service" >/dev/null 2>&1 || true
+        rm -f -- "$socket" "$service" "$relay"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     rm -rf -- "$stage"
 }
 trap rollback EXIT
-if [ "$family" = 6 ]; then
-    bind="[::]:$listen"
-else
-    bind="0.0.0.0:$listen"
-fi
-
-cat >"$stage/$unit.socket" <<EOF
-[Unit]
-Description=Telegram VPS TCP tunnel on port $listen
-
+if [ "$family" = 6 ]; then bind="[::]:$listen"; else bind="0.0.0.0:$listen"; fi
+cat >"$stage/socket" <<EOF
 [Socket]
 ListenStream=$bind
 
 [Install]
 WantedBy=sockets.target
 EOF
-cat >"$stage/$unit.service" <<EOF
-[Unit]
-Description=Telegram VPS TCP tunnel to $target
-
+cat >"$stage/service" <<EOF
+# Telegram relay $marker
 [Service]
-ExecStart=$proxy $target
+ExecStart=/usr/bin/python3 $relay $destination $target_port
 DynamicUser=yes
 NoNewPrivileges=yes
+StateDirectory=$unit
+UMask=0077
+TimeoutStopSec=15s
 EOF
-install -m 644 "$stage/$unit.service" "$service"
-install -m 644 "$stage/$unit.socket" "$socket"
+printf '%s' "$7" | base64 -d >"$stage/relay"
+install -d -m 755 "$relay_dir"
+install -m 644 "$stage/relay" "$relay"
+install -m 644 "$stage/service" "$service"
+install -m 644 "$stage/socket" "$socket"
 systemctl daemon-reload
 systemctl enable --now "$unit.socket"
 systemctl is-active --quiet "$unit.socket"
 committed=1
 """
 
-LIST = r"""
-for service in /etc/systemd/system/telegram-vps-tunnel-*.service; do
-    [ -f "$service" ] || continue
-    unit=${service##*/}
-    unit=${unit%.service}
-    port=${unit##*-}
-    target=$(sed -n 's|^ExecStart=/\(usr/\)\?lib/systemd/systemd-socket-proxyd ||p' "$service")
-    [ -n "$target" ] || continue
-    status=$(systemctl is-active "$unit.socket" 2>/dev/null || :)
-    printf '%s %s %s\n' "$port" "$target" "${status:-unknown}"
-done
-"""
-
-INSTALL_ERRORS = {
-    69: "این میزبان به systemd و systemd-socket-proxyd نیاز دارد.",
-    73: "برای این پورت قبلاً تانل ساخته شده است.",
-    74: "پورت ورودی روی سرور A اشغال است.",
-    75: "یک تغییر دیگر در تانل‌های سرور در حال اجراست. دوباره امتحان کن.",
-    76: "سرور A نتوانست به IP و پورت سرور B وصل شود.",
-    77: "برای ساخت تانل، نام کاربری SSH باید root یا دارای sudo بدون رمز باشد.",
+ERRORS = {
+    69: "سرور ورودی به Linux، systemd و Python 3 نیاز دارد.",
+    74: "پورت روی سرور ورودی اشغال است.",
+    75: "یک تغییر دیگر روی سرور ورودی در حال اجراست.",
+    76: "سرور ورودی نتوانست به IP و پورت مقصد وصل شود.",
+    77: "ساخت و مدیریت تانل به root یا sudo بدون رمز نیاز دارد.",
+    79: "سرویس این تانل روی سرور ورودی پیدا نشد.",
 }
+
+
+def init(db):
+    with db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS shared_tunnel_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1), gateway_id INTEGER NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS shared_tunnels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                target TEXT NOT NULL, target_port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                gateway_id INTEGER, listen_port INTEGER, endpoint TEXT, marker TEXT NOT NULL UNIQUE,
+                UNIQUE (gateway_id, listen_port)
+            )
+        """)
 
 
 def destination(value):
@@ -119,8 +145,42 @@ def endpoint(host, number):
     return f"[{host}]:{number}" if ":" in host else f"{host}:{number}"
 
 
-def install_command(sudo, listen, host, remote_port, family):
-    return sudo + shlex.join([
-        "bash", "-c", INSTALL, "port-tunnel", str(listen), host, str(remote_port),
-        endpoint(host, remote_port), str(family),
-    ])
+def gateway(db):
+    row = db.execute("SELECT gateway_id FROM shared_tunnel_settings WHERE id = 1").fetchone()
+    return row[0] if row else None
+
+
+def set_gateway(db, gateway_id):
+    with db:
+        db.execute("INSERT OR REPLACE INTO shared_tunnel_settings VALUES (1, ?)", (gateway_id,))
+
+
+def add(db, user_id, host, target_port):
+    with db:
+        return db.execute(
+            "INSERT INTO shared_tunnels(user_id, target, target_port, marker) VALUES (?, ?, ?, ?)",
+            (user_id, host, target_port, secrets.token_hex(16)),
+        ).lastrowid
+
+
+def get(db, tunnel_id):
+    return db.execute(f"SELECT {FIELDS} FROM shared_tunnels WHERE id = ?", (tunnel_id,)).fetchone()
+
+
+def reserve(db, tunnel_id, gateway_id, excluded):
+    used = {row[0] for row in db.execute("SELECT listen_port FROM shared_tunnels WHERE gateway_id = ?", (gateway_id,))}
+    listen = next((number for number in PORTS if number not in used and number not in excluded), None)
+    if listen is not None:
+        with db:
+            db.execute("""
+                UPDATE shared_tunnels SET gateway_id = ?, listen_port = ?, status = 'provisioning' WHERE id = ?
+            """, (gateway_id, listen, tunnel_id))
+    return listen
+
+
+def command(sudo, operation, listen, marker, target, target_port, family):
+    args = ["bash", "-c", REMOTE, "shared-tunnel", operation, str(listen), marker]
+    if operation == "install":
+        relay = Path(__file__).with_name("tunnel_relay.py").read_bytes()
+        args.extend([target, str(target_port), str(family), base64.b64encode(relay).decode("ascii")])
+    return sudo + shlex.join(args)
