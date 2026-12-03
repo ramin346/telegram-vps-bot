@@ -6121,8 +6121,29 @@ async def login_server(update, context, password, remember=True, *, pkey=None, k
     except paramiko.BadHostKeyException:
         await message.reply_text("کلید SSH این سرور تغییر کرده است. کلید جدید را روی میزبان ربات بررسی کن.")
         return False
-    except (OSError, paramiko.SSHException, ValueError):
-        await message.reply_text("اتصال برقرار نشد. دسترسی و اطلاعات ورود را بررسی کن. برای تغییر سرور /cancel را بزن.")
+    except paramiko.BadAuthenticationType as error:
+        if password is not None and set(error.allowed_types) == {"publickey"}:
+            await message.reply_text("سرور فقط ورود با کلید SSH را می‌پذیرد. از «آپلود فایل SSH» استفاده کن.")
+        else:
+            await message.reply_text("سرور این روش ورود SSH را نپذیرفت. روش دسترسی را در کنسول سرور بررسی کن.")
+        return False
+    except paramiko.AuthenticationException:
+        if password is not None:
+            await message.reply_text(
+                "اتصال به SSH رسید، اما ورود با رمز کامل نشد. نام کاربری و رمز فعلی را بررسی کن. "
+                "اگر هتزنر در ورود اول یا بعد از بازنشانی درخواست تغییر رمز می‌دهد، "
+                "آن مرحله را در Termux یا کنسول هتزنر کامل کن و بعد رمز جدید را به ربات بده."
+            )
+        else:
+            await message.reply_text("اتصال به SSH رسید، اما سرور کلید را نپذیرفت. نام کاربری و کلید را بررسی کن.")
+        return False
+    except OSError:
+        await message.reply_text(
+            "ربات به پورت SSH دسترسی پیدا نکرد. IP، پورت و دسترسی فایروال به IP میزبان ربات را بررسی کن."
+        )
+        return False
+    except (paramiko.SSHException, ValueError):
+        await message.reply_text("نشست SSH کامل نشد. همان IP و نام کاربری را در Termux یا کنسول سرور امتحان کن.")
         return False
     if remember:
         try:
