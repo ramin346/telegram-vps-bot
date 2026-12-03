@@ -340,8 +340,12 @@ def private_operator(update):
     return update.effective_chat.type == "private" and update.effective_user.id == MAIN_OWNER_ID
 
 
-def user_has_access(user_id):
+def user_has_license(user_id):
     return user_id in OWNER_IDS or user_id in ADDED_ADMINS or license_codes.active(ADMIN_DB, user_id)
+
+
+def user_has_access(user_id):
+    return user_has_license(user_id) or not license_codes.required(ADMIN_DB)
 
 
 def private_admin(update):
@@ -1094,7 +1098,14 @@ async def host_resources_button(update, context):
 
 
 async def license_panel(message):
-    await message.reply_text("👑 پنل مدیریت ربات", reply_markup=InlineKeyboardMarkup([
+    requires_license = license_codes.required(ADMIN_DB)
+    mode = "فقط کاربران دارای لایسنس" if requires_license else "عمومی"
+    toggle = (
+        colored_button("🔓 غیرفعال‌کردن الزام لایسنس", "lic:open")
+        if requires_license else colored_button("🔒 فعال‌کردن الزام لایسنس", "lic:restrict")
+    )
+    await message.reply_text(f"👑 پنل مدیریت ربات\nحالت دسترسی: {mode}", reply_markup=InlineKeyboardMarkup([
+        [toggle],
         [InlineKeyboardButton("🎟 ساخت کد لایسنس", callback_data="lic:create")],
         [InlineKeyboardButton("➕ فعال‌سازی با آیدی", callback_data="lic:add"),
          InlineKeyboardButton("📋 لایسنس‌های فعال", callback_data="lic:list")],
@@ -1130,6 +1141,15 @@ async def license_button(update, context):
         state = context.user_data["license"] = {}
     await query.answer()
     if action == "license_panel":
+        await license_panel(message)
+    elif action in {"lic:open", "lic:restrict"}:
+        requires_license = action == "lic:restrict"
+        license_codes.set_required(ADMIN_DB, requires_license)
+        if requires_license:
+            for user_id, user_state in list(context.application.user_data.items()):
+                if not user_has_license(user_id):
+                    clear_user_data(user_state)
+                    navigation.reset(user_id)
         await license_panel(message)
     elif action == "lic:add":
         state["enter_id"] = True
@@ -6122,7 +6142,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         license_button,
-        pattern=r"^(?:license_panel|lic:(?:add|list|create)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
+        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
     add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))

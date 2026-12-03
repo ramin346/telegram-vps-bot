@@ -23,6 +23,23 @@ def init(db):
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS license_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                required INTEGER NOT NULL CHECK(required IN (0, 1))
+            )
+        """)
+        db.execute("INSERT OR IGNORE INTO license_settings (id, required) VALUES (1, 1)")
+
+
+def required(db):
+    return bool(db.execute("SELECT required FROM license_settings WHERE id = 1").fetchone()[0])
+
+
+def set_required(db, value):
+    with db:
+        db.execute("UPDATE license_settings SET required = ? WHERE id = 1", (int(value),))
+
 
 def digest(code):
     return hashlib.sha256(code.encode("ascii")).hexdigest()
