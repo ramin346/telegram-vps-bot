@@ -700,7 +700,10 @@ async def port_tunnel_menu(message, state, user_id):
         row = port_tunnel_source(gateway_id)
         gateway = f"\nورودی مشترک: {server_label(*row[:3])}" if row else "\nهنوز سرور ورودی انتخاب نشده."
         text = "🔀 مدیریت پورت تانل اشتراکی" + gateway + "\nبازهٔ پورت‌های ورودی TCP: 20000–20999"
-        buttons = [[("🖥 تنظیم سرور ورودی", "gateway"), ("📋 همهٔ درخواست‌ها و تانل‌ها", "list")]]
+        buttons = [
+            [("➕ افزودن سرور جدید", "add_gateway"), ("🖥 انتخاب سرور ورودی", "gateway")],
+            [("📋 همهٔ درخواست‌ها و تانل‌ها", "list")],
+        ]
     else:
         text = "🔀 پورت تانل اشتراکی"
         buttons = [[("➕ درخواست تانل", "new"), ("📋 تانل‌های من و مصرف", "list")]]
@@ -711,6 +714,14 @@ def port_tunnel_source(gateway_id):
     return ADMIN_DB.execute("""
         SELECT host, port, username, secret FROM servers WHERE user_id = ? AND id = ?
     """, (MAIN_OWNER_ID, gateway_id)).fetchone()
+
+
+async def port_tunnel_gateway_picker(message, state):
+    rows = ADMIN_DB.execute(
+        "SELECT id, host, port, username FROM servers WHERE user_id = ? ORDER BY id DESC", (MAIN_OWNER_ID,),
+    ).fetchall()
+    state.update(step="gateway", choices=[(sid, server_label(host, port, username)) for sid, host, port, username in rows])
+    await port_tunnel_picker(message, state)
 
 
 async def port_tunnel_picker(message, state, page=0):
@@ -826,6 +837,11 @@ async def port_tunnel_button(update, context):
     admin = state["admin"] and private_operator(update)
     if state["admin"] and not admin:
         return
+    if action == "add_gateway" and admin:
+        clear(context)
+        context.user_data["action"] = "add_tunnel_gateway"
+        await ask_address(message)
+        return
     if action == "new" and not admin:
         if not port_tunnel_source(port_tunnel.gateway(ADMIN_DB)):
             await message.reply_text("مدیر هنوز سرور ورودی را تنظیم نکرده.")
@@ -833,22 +849,19 @@ async def port_tunnel_button(update, context):
         state.update(step="target", nonce=None)
         await message.reply_text("IP عمومی نود خودت را بفرست.")
         return
-    if action in {"list", "gateway"}:
-        if action == "gateway":
-            if not admin:
-                return
-            rows = ADMIN_DB.execute("SELECT id, host, port, username FROM servers WHERE user_id = ? ORDER BY id",
-                                    (MAIN_OWNER_ID,)).fetchall()
-            choices = [(sid, server_label(host, port, username)) for sid, host, port, username in rows]
-        else:
-            scope = "" if admin else " WHERE user_id = ?"
-            rows = ADMIN_DB.execute(
-                "SELECT id, user_id, target, target_port, status FROM shared_tunnels" + scope + " ORDER BY id DESC",
-                () if admin else (user_id,),
-            ).fetchall()
-            choices = [(tid, f"#{tid} · {port_tunnel.endpoint(host, port)} · {TUNNEL_STATUSES[status]}")
-                       for tid, _, host, port, status in rows]
-        state.update(step=action, choices=choices)
+    if action == "gateway":
+        if admin:
+            await port_tunnel_gateway_picker(message, state)
+        return
+    if action == "list":
+        scope = "" if admin else " WHERE user_id = ?"
+        rows = ADMIN_DB.execute(
+            "SELECT id, target, target_port, status FROM shared_tunnels" + scope + " ORDER BY id DESC",
+            () if admin else (user_id,),
+        ).fetchall()
+        choices = [(tid, f"#{tid} · {port_tunnel.endpoint(host, port)} · {TUNNEL_STATUSES[status]}")
+                   for tid, host, port, status in rows]
+        state.update(step="list", choices=choices)
         await port_tunnel_picker(message, state)
         return
     if action.startswith(("pick:", "page:")) and state["step"] in {"list", "gateway"}:
@@ -6791,6 +6804,19 @@ async def login_server(update, context, password, remember=True, *, pkey=None, k
     except (paramiko.SSHException, ValueError):
         await message.reply_text("نشست SSH کامل نشد. همان IP و نام کاربری را در Termux یا کنسول سرور امتحان کن.")
         return False
+    if state["action"] == "add_tunnel_gateway":
+        try:
+            save_server(update.effective_user.id, state["address"], state["username"], password, key_data)
+        except sqlite3.Error:
+            await message.reply_text("اتصال برقرار شد، اما ذخیرهٔ سرور ناموفق بود.")
+            return False
+        finally:
+            client.close()
+        clear(context)
+        tunnel_state = context.user_data["port_tunnel"] = {"admin": True}
+        await message.reply_text("✅ سرور ذخیره شد. برای استفاده به‌عنوان ورودی تانل، آن را از فهرست انتخاب کن.")
+        await port_tunnel_gateway_picker(message, tunnel_state)
+        return True
     if remember:
         try:
             save_server(update.effective_user.id, state["address"], state["username"], password, key_data)
@@ -6868,7 +6894,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
-        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|new|list|stats|approve|disable|reject|confirm|(?:pick|page):[0-9]{1,8}))$",
+        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|approve|disable|reject|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
