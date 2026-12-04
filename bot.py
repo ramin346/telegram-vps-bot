@@ -768,9 +768,9 @@ async def nocthost_details(message, state, server):
     if nat.get("ipv4") and nat.get("sshPort"):
         text += f"\nورودی SSH: {nat['ipv4']}:{nat['sshPort']}"
     buttons = [[("🔄 تازه‌سازی", "refresh")]]
+    if nocthost.can_change_root_password(server):
+        buttons.append([("🔑 تغییر رمز root", "root_password")])
     if str(server.get("status", "")).upper() == "ACTIVE":
-        if provider == "hetzner" and str(server.get("accessType", "")).lower() != "rdp":
-            buttons.append([("🔑 تغییر رمز root", "root_password")])
         buttons.append([("خاموش", "stop"), ("ری‌استارت", "reboot")])
         if str(server.get("accessType", "")).lower() == "rdp" and server.get("provider") == "vultr":
             buttons.append([("🔑 رمز ویندوز", "windows")])
@@ -890,11 +890,6 @@ async def nocthost_button(update, context):
             result = await nocthost.request(token, "GET", path + "/windows-password")
             await message.reply_text(f"نام کاربری: Administrator\nرمز: {result.get('password') or 'هنوز آماده نیست'}", protect_content=True)
         elif action == "root_password" and step == "detail":
-            path = nocthost.item_path("servers", state["instance"])
-            server = (await nocthost.request(token, "GET", path))["server"]
-            if str(server.get("provider", "")).lower() != "hetzner" or str(server.get("status", "")).upper() != "ACTIVE":
-                await message.reply_text("تغییر رمز از این بخش برای سرور روشن هتزنر در دسترس است.")
-                return
             state.update(step="confirm_password")
             await message.reply_text(
                 f"رمز root سرور «{state['label']}» تغییر کند؟ بعد از تأیید، رمز جدید در همین گفت‌وگو نمایش داده می‌شود.",
@@ -981,9 +976,21 @@ async def nocthost_confirm(message, state, token):
     elif step == "confirm_password":
         state.pop("nonce", None)
         path = nocthost.item_path("servers", state["instance"])
-        result = await nocthost.request(
-            token, "POST", path + "/root-password", body={"password": "Nh9!" + secrets.token_urlsafe(24)},
-        )
+        server = (await nocthost.request(token, "GET", path))["server"]
+        if not nocthost.can_change_root_password(server):
+            await message.reply_text("تغییر رمز root در وضعیت فعلی این سرور در دسترس نیست.")
+            await nocthost_details(message, state, server)
+            return
+        try:
+            result = await nocthost.request(
+                token, "POST", path + "/root-password", body={"password": "Nh9!" + secrets.token_urlsafe(24)},
+            )
+        except nocthost.APIError:
+            await message.reply_text(
+                "اگر گزینهٔ تغییر رمز در داشبورد NoctHost فعال نیست، دسترسی بازیابی این سرور را بررسی کن. "
+                "بعضی سرورهای Linode باید ابتدا خاموش شوند."
+            )
+            raise
         password = result.get("password")
         if not isinstance(password, str) or not password:
             raise nocthost.APIError("NoctHost رمز جدید را برنگرداند. وضعیت تغییر رمز را در داشبورد بررسی کن.")

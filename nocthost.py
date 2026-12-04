@@ -72,3 +72,12 @@ def images(provider, plan, offer):
     if provider == "vultr" and float(offer.get("ramGb") or 0) >= 4:
         rows.extend(WINDOWS.items())
     return rows
+
+
+
+def can_change_root_password(server):
+    if str(server.get("accessType") or "").lower() == "rdp":
+        return False
+    status = str(server.get("status") or "").upper()
+    provider = str(server.get("provider") or "").lower()
+    return status == "ACTIVE" or (provider == "linode" and status == "STOPPED")
