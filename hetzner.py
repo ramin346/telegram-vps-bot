@@ -159,3 +159,28 @@ def floating_ip_compatible(floating_ip, server, network_zones):
     public_net = server.get("public_net") or {}
     family = floating_ip["type"]
     return family not in public_net or bool(public_net[family])
+
+
+
+LOCATION_CITIES = {
+    "ash": "Ashburn",
+    "ash1": "Ashburn",
+    "fra": "Frankfurt",
+    "fsn": "Falkenstein",
+    "fsn1": "Falkenstein",
+    "hel": "Helsinki",
+    "hel1": "Helsinki",
+    "hil": "Hillsboro",
+    "hil1": "Hillsboro",
+    "nbg": "Nuremberg",
+    "nbg1": "Nuremberg",
+    "sin": "Singapore",
+    "sin1": "Singapore",
+}
+
+
+def location_label(code, city=None):
+    if not code:
+        return city or "—"
+    city = city or LOCATION_CITIES.get(str(code).lower())
+    return f"{city} · {code}" if city and city != code else str(code)

@@ -656,7 +656,7 @@ async def doprax_button(update, context):
                 state["form"]["location"] = code
                 state.update(step="name", location_label=label, nonce=None)
                 await message.reply_text("نام سرور را بفرست، مثلاً web-01.")
-        elif action == "refresh" and step == "detail":
+        elif action == "refresh" and step in {"detail", "confirm_password"}:
             await doprax_show_details(message, state, token, state["instance"])
         elif action == "access" and step == "detail":
             result = await doprax.access(token, state["vm_code"])
@@ -756,9 +756,12 @@ async def nocthost_details(message, state, server):
     label = str(server.get("label") or instance)
     state.update(step="detail", instance=instance, label=label)
     nat = server.get("nat") or {}
+    provider = str(server.get("provider") or "").lower()
+    region = server.get("region")
+    location = hetzner.location_label(region) if provider == "hetzner" else region or "—"
     text = (
         f"{label}\nشناسه: {instance}\nوضعیت: {server.get('status') or '—'}"
-        f"\nدیتاسنتر: {server.get('provider') or '—'} · {server.get('region') or '—'}"
+        f"\nدیتاسنتر: {server.get('provider') or '—'} · {location}"
         f"\nIPv4: {server.get('ipv4') or '—'}\nIPv6: {server.get('ipv6') or '—'}"
         f"\nهزینهٔ ساعتی: ${server.get('hourlyPrice', '—')}"
     )
@@ -766,6 +769,8 @@ async def nocthost_details(message, state, server):
         text += f"\nورودی SSH: {nat['ipv4']}:{nat['sshPort']}"
     buttons = [[("🔄 تازه‌سازی", "refresh")]]
     if str(server.get("status", "")).upper() == "ACTIVE":
+        if provider == "hetzner" and str(server.get("accessType", "")).lower() != "rdp":
+            buttons.append([("🔑 تغییر رمز root", "root_password")])
         buttons.append([("خاموش", "stop"), ("ری‌استارت", "reboot")])
         if str(server.get("accessType", "")).lower() == "rdp" and server.get("provider") == "vultr":
             buttons.append([("🔑 رمز ویندوز", "windows")])
@@ -884,6 +889,17 @@ async def nocthost_button(update, context):
             path = nocthost.item_path("servers", state["instance"])
             result = await nocthost.request(token, "GET", path + "/windows-password")
             await message.reply_text(f"نام کاربری: Administrator\nرمز: {result.get('password') or 'هنوز آماده نیست'}", protect_content=True)
+        elif action == "root_password" and step == "detail":
+            path = nocthost.item_path("servers", state["instance"])
+            server = (await nocthost.request(token, "GET", path))["server"]
+            if str(server.get("provider", "")).lower() != "hetzner" or str(server.get("status", "")).upper() != "ACTIVE":
+                await message.reply_text("تغییر رمز از این بخش برای سرور روشن هتزنر در دسترس است.")
+                return
+            state.update(step="confirm_password")
+            await message.reply_text(
+                f"رمز root سرور «{state['label']}» تغییر کند؟ بعد از تأیید، رمز جدید در همین گفت‌وگو نمایش داده می‌شود.",
+                reply_markup=nonce_keyboard(state, [[("تأیید تغییر رمز", "confirm"), ("انصراف", "refresh")]], "np"),
+            )
         elif action in nocthost.OPERATIONS and step == "detail":
             state.update(step="confirm_operation", operation=action)
             await message.reply_text(
@@ -906,7 +922,9 @@ async def nocthost_pick(message, state, token, choice, label):
         state["form"] = {"providerId": choice}
         pricing = await nocthost.request(token, "GET", "/pricing", params={"provider": choice})
         regions = sorted({offer["regionId"] for offer in pricing["offers"]})
-        await nocthost_picker(message, state, "region", [(region, region) for region in regions], "موقعیت سرور را انتخاب کن.")
+        await nocthost_picker(message, state, "region", [
+            (region, hetzner.location_label(region) if choice == "hetzner" else region) for region in regions
+        ], "موقعیت سرور را انتخاب کن.")
     elif step == "region":
         state["form"]["regionId"] = choice
         pricing = await nocthost.request(
@@ -960,6 +978,23 @@ async def nocthost_confirm(message, state, token):
             await message.reply_text("قبل از ثبت دوباره، «وضعیت پرداخت‌ها» را بررسی کن.")
             raise
         await nocthost_deposit(message, result["deposit"], network=state["payment"].get("network"))
+    elif step == "confirm_password":
+        state.pop("nonce", None)
+        path = nocthost.item_path("servers", state["instance"])
+        result = await nocthost.request(
+            token, "POST", path + "/root-password", body={"password": "Nh9!" + secrets.token_urlsafe(24)},
+        )
+        password = result.get("password")
+        if not isinstance(password, str) or not password:
+            raise nocthost.APIError("NoctHost رمز جدید را برنگرداند. وضعیت تغییر رمز را در داشبورد بررسی کن.")
+        await message.reply_text(
+            f"رمز جدید root سرور {state['label']}\n{password}",
+            protect_content=True,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("📋 کپی رمز", copy_text=CopyTextButton(password)),
+            ]]),
+        )
+        await nocthost_menu(message)
     elif step == "confirm_operation":
         state.pop("nonce", None)
         path = nocthost.item_path("servers", state["instance"])
@@ -4402,7 +4437,8 @@ async def show_hetzner_server(message, state, token):
     state.update(step="instance", name=str(server.get("name") or state["instance"])[:120])
     net = server.get("public_net") or {}
     addresses = [(net.get(key) or {}).get("ip") for key in ("ipv4", "ipv6")]
-    location = (server.get("location") or (server.get("datacenter") or {}).get("location") or {}).get("name")
+    loc = server.get("location") or (server.get("datacenter") or {}).get("location") or {}
+    location = hetzner.location_label(loc.get("name"), loc.get("city"))
     plan = (server.get("server_type") or {}).get("name")
     rows = [[(label, operation) for operation, label in hetzner.POWER.items()]]
     if not (server.get("protection") or {}).get("delete"):
@@ -4539,7 +4575,7 @@ async def hetzner_floating_button(message, state, token, action, update):
     elif action in {"float_ipv4", "float_ipv6"} and step == "floating_type":
         locations = await hetzner.catalog(token, "locations")
         state.update(step="floating_location", floating_type=action.removeprefix("float_"), choices=[
-            (row["name"], f"{row.get('city') or row['name']} · {row['name']}") for row in locations
+            (row["name"], hetzner.location_label(row["name"], row.get("city"))) for row in locations
         ])
         await show_hetzner_picker(message, state)
     elif action == "float_list":
@@ -4749,7 +4785,7 @@ async def hetzner_button(update, context):
                 hetzner.catalog(token, "locations"), hetzner.catalog(token, "server_types"),
             )
             state.update(step="location", form={}, plans=plans, choices=[
-                (loc["name"], f"{loc.get('city') or loc['name']} · {loc['name']}")
+                (loc["name"], hetzner.location_label(loc["name"], loc.get("city")))
                 for loc in locations if any(hetzner.regional_price(plan, loc["name"]) for plan in plans)
             ])
         elif action == "list":
@@ -7660,7 +7696,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|start|stop|reboot|delete|confirm))$"))
+    add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
