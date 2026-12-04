@@ -41,6 +41,51 @@ fi
 command -v flock >/dev/null || exit 69
 exec 9>/run/lock/telegram-vps-port-tunnel.lock
 flock -w 8 9 || exit 75
+if [ "$operation" = move ]; then
+    matches && [ -f "$socket" ] && [ ! -L "$socket" ] || exit 79
+    old=$4
+    next=$5
+    mode=$6
+    current=$(sed -n 's/^ListenStream=//p' "$socket")
+    case "$current" in
+        "0.0.0.0:$old"|"[::]:$old"|"0.0.0.0:$next"|"[::]:$next") ;;
+        *) exit 79 ;;
+    esac
+    bind="${current%:*}:$next"
+    if [ "$current" = "$bind" ]; then
+        if [ "$mode" = active ]; then
+            systemctl start "$unit.socket"
+            systemctl is-active --quiet "$unit.socket"
+        fi
+        exit 0
+    fi
+    command -v ss >/dev/null || exit 69
+    listeners=$(ss -H -ltn "sport = :$next")
+    [ -z "$listeners" ] || exit 74
+    stage=$(mktemp -d)
+    committed=0
+    cp -- "$socket" "$stage/original"
+    rollback_move() {
+        if [ "$committed" = 0 ]; then
+            install -m 644 "$stage/original" "$socket"
+            systemctl daemon-reload || true
+            if [ "$mode" = active ]; then systemctl start "$unit.socket" || true; fi
+        fi
+        rm -rf -- "$stage"
+    }
+    trap rollback_move EXIT
+    sed "s/^ListenStream=.*/ListenStream=$bind/" "$stage/original" >"$stage/new"
+    systemctl stop "$unit.socket"
+    systemctl stop "$unit.service"
+    install -m 644 "$stage/new" "$socket"
+    systemctl daemon-reload
+    if [ "$mode" = active ]; then
+        systemctl start "$unit.socket"
+        systemctl is-active --quiet "$unit.socket"
+    fi
+    committed=1
+    exit 0
+fi
 if [ "$operation" = disable ]; then
     matches || exit 79
     systemctl disable --now "$unit.socket"
@@ -127,6 +172,7 @@ ERRORS = {
     75: "یک تغییر دیگر روی سرور ورودی در حال اجراست.",
     76: "سرور ورودی نتوانست به IP و پورت مقصد وصل شود.",
     77: "ساخت و مدیریت تانل به root یا sudo بدون رمز نیاز دارد.",
+    78: "پورت ورودی و پورت مقصد روی یک آدرس یکسان‌اند و باعث حلقه می‌شوند.",
     79: "تنظیمات این تانل روی سرور ورودی قابل شناسایی نبود.",
     80: "سوکت ورودی تانل روی سرور فعال نیست.",
 }
@@ -151,10 +197,26 @@ def init(db):
         columns = {row[1] for row in db.execute("PRAGMA table_info(shared_tunnels)")}
         if "requested_port" not in columns:
             db.execute("ALTER TABLE shared_tunnels ADD COLUMN requested_port INTEGER")
+        if "unit_port" not in columns:
+            db.execute("ALTER TABLE shared_tunnels ADD COLUMN unit_port INTEGER")
+            db.execute("UPDATE shared_tunnels SET unit_port = listen_port")
+        if "move_port" not in columns:
+            db.execute("ALTER TABLE shared_tunnels ADD COLUMN move_port INTEGER")
 
 
 def requested_port(db, tunnel_id):
     return db.execute("SELECT requested_port FROM shared_tunnels WHERE id = ?", (tunnel_id,)).fetchone()[0]
+
+
+def port_settings(db, tunnel_id):
+    return db.execute("SELECT unit_port, move_port FROM shared_tunnels WHERE id = ?", (tunnel_id,)).fetchone()
+
+
+def occupied_ports(db, gateway_id, except_id=0):
+    return {port for row in db.execute(
+        "SELECT listen_port, unit_port FROM shared_tunnels WHERE gateway_id = ? AND id != ?",
+        (gateway_id, except_id),
+    ) for port in row if port is not None}
 
 
 def destination(value):
@@ -200,19 +262,22 @@ def get(db, tunnel_id):
 
 
 def reserve(db, tunnel_id, gateway_id, excluded, *, requested=None):
-    used = {row[0] for row in db.execute("SELECT listen_port FROM shared_tunnels WHERE gateway_id = ?", (gateway_id,))}
+    used = occupied_ports(db, gateway_id)
     options = (requested,) if requested is not None else PORTS
     listen = next((number for number in options if number not in used and number not in excluded), None)
     if listen is not None:
         with db:
             db.execute("""
-                UPDATE shared_tunnels SET gateway_id = ?, listen_port = ?, status = 'provisioning' WHERE id = ?
-            """, (gateway_id, listen, tunnel_id))
+                UPDATE shared_tunnels SET gateway_id = ?, listen_port = ?, unit_port = ?, status = 'provisioning' WHERE id = ?
+            """, (gateway_id, listen, listen, tunnel_id))
     return listen
 
 
-def command(sudo, operation, listen, marker, target, target_port, family):
+def command(sudo, operation, listen, marker, target, target_port, family, *, move=None):
     args = ["bash", "-c", REMOTE, "shared-tunnel", operation, str(listen), marker]
+    if operation == "move":
+        old, next_port, status = move
+        args.extend([str(old), str(next_port), status])
     if operation == "test":
         args.extend([target, str(target_port)])
     if operation == "install":
