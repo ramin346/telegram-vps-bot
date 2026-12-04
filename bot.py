@@ -827,7 +827,7 @@ async def port_tunnel_detail(message, state, row):
         text += f"\nپورت ورودی درخواستی: {requested}"
     _, new_port = port_tunnel.port_settings(ADMIN_DB, tunnel_id)
     if new_port is not None:
-        text += f"\nدرخواست تغییر پورت در انتظار تأیید: {new_port}"
+        text += f"\nآخرین پورت واردشده برای تغییر: {new_port}"
     buttons = [[("⬅️ فهرست", "list")]]
     if status in {"active", "disabled"}:
         buttons.insert(0, [("📊 حجم ارسالی", "stats")])
@@ -835,8 +835,6 @@ async def port_tunnel_detail(message, state, row):
         buttons[0].append(("🧪 تست اتصال", "test"))
     if status in {"active", "disabled"}:
         buttons.insert(-1, [("✏️ تغییر پورت", "other_port")])
-        if new_port is not None and state["admin"]:
-            buttons.insert(-1, [("✅ بررسی تغییر پورت", "approve_move")])
     buttons.insert(-1, [("🗑 حذف تانل", "delete")])
     if state["admin"]:
         if status in {"pending", "provisioning", "disabled"}:
@@ -913,13 +911,34 @@ def tunnel_move_error(row, new_port):
     return None
 
 
-async def port_tunnel_move_review(message, state, row, new_port):
-    state.update(step="confirm_operation", operation="move", expected_status=row[4], expected_move_port=new_port)
-    await message.reply_text(
-        f"پورت ورودی تانل #{row[0]} از {row[6]} به {new_port} تغییر کند؟"
-        "\nبعد از تغییر، شمارهٔ پورت را در کانفیگ به‌روز کن.",
-        reply_markup=nonce_keyboard(state, [[("تأیید", "confirm"), ("لغو", "list")]], "pt"),
-    )
+async def port_tunnel_request_action(update):
+    if not private_operator(update):
+        return
+    query = update.callback_query
+    _, tunnel_id, action = query.data.split(":")
+    row = port_tunnel.get(ADMIN_DB, int(tunnel_id))
+    if row and row[4] in {"pending", "provisioning"}:
+        if action == "approve":
+            try:
+                await provision_shared_tunnel(query.message, row)
+            except (OSError, EOFError, InvalidToken, UnsupportedAlgorithm, paramiko.SSHException, ValueError, TypeError):
+                await query.message.reply_text("دسترسی SSH به سرور ورودی کامل نشد. دوباره تلاش کن.")
+            row = port_tunnel.get(ADMIN_DB, row[0])
+            if row and row[4] in {"pending", "provisioning"}:
+                return
+        elif row[4] == "pending":
+            with ADMIN_DB:
+                ADMIN_DB.execute("UPDATE shared_tunnels SET status = 'rejected' WHERE id = ?", (row[0],))
+            await query.message.reply_text(f"درخواست تانل #{row[0]} رد شد.")
+        else:
+            await query.message.reply_text("فعال‌سازی قبلاً شروع شده. برای پاک‌کردن این تانل، از گزینهٔ حذف استفاده کن.")
+            return
+    else:
+        await query.message.reply_text("این درخواست دیگر در انتظار بررسی نیست.")
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
 
 
 async def port_tunnel_button(update, context):
@@ -929,6 +948,9 @@ async def port_tunnel_button(update, context):
         return
     message = query.message
     user_id = update.effective_user.id
+    if query.data.startswith("pt_request:"):
+        await port_tunnel_request_action(update)
+        return
     if query.data in {"port_tunnel", "pt_admin"}:
         admin = query.data == "pt_admin"
         if admin and not private_operator(update):
@@ -951,7 +973,7 @@ async def port_tunnel_button(update, context):
         await ask_address(message)
         return
     if action == "auto_port" and not admin and state.get("step") == "listen_port":
-        await submit_port_tunnel(message, state, user_id)
+        await submit_port_tunnel(context.bot, message, state, user_id)
         return
     if action == "new" and not admin:
         if not port_tunnel_source(port_tunnel.gateway(ADMIN_DB)):
@@ -1004,18 +1026,14 @@ async def port_tunnel_button(update, context):
     if not row or (not admin and row[1] != user_id):
         return
     tunnel_id, _, _, _, status, gateway_id, _, _, _ = row
-    unit_port, new_port = port_tunnel.port_settings(ADMIN_DB, tunnel_id)
-    if status in {"active", "disabled"} and state["step"] == "detail":
-        if action == "other_port":
-            state.update(step="move_port")
-            await message.reply_text(
-                "شمارهٔ پورت ورودی جدید را بفرست.",
-                reply_markup=nonce_keyboard(state, [[("⬅️ فهرست", "list")]], "pt"),
-            )
-            return
-        if action == "approve_move" and admin and new_port is not None:
-            await port_tunnel_move_review(message, state, row, new_port)
-            return
+    unit_port, _ = port_tunnel.port_settings(ADMIN_DB, tunnel_id)
+    if action == "other_port" and status in {"active", "disabled"} and state["step"] == "detail":
+        state.update(step="move_port")
+        await message.reply_text(
+            "شمارهٔ پورت ورودی جدید را بفرست.",
+            reply_markup=nonce_keyboard(state, [[("⬅️ فهرست", "list")]], "pt"),
+        )
+        return
     if state["step"] == "detail" and (action == "delete" or (
         admin and action in {"approve", "disable", "reject"}
     )):
@@ -1076,28 +1094,7 @@ async def port_tunnel_button(update, context):
                 await message.reply_text(f"✅ تانل #{tunnel_id} حذف شد.")
                 await port_tunnel_menu(message, state, user_id)
                 return
-            if operation == "move" and status in {"active", "disabled"}:
-                if new_port is None or new_port != state["expected_move_port"]:
-                    await message.reply_text("درخواست تغییر کرده است. شمارهٔ پورت جدید را دوباره بررسی کن.")
-                elif error := tunnel_move_error(row, new_port):
-                    await message.reply_text(error)
-                else:
-                    source = port_tunnel_source(gateway_id)
-                    code, output = await asyncio.to_thread(
-                        run_shared_tunnel, row, source, "move", unit_port=unit_port, new_port=new_port,
-                    )
-                    if code:
-                        await message.reply_text(port_tunnel.ERRORS.get(code, "تغییر پورت روی سرور تأیید نشد."))
-                    else:
-                        with ADMIN_DB:
-                            ADMIN_DB.execute(
-                                """UPDATE shared_tunnels
-                                   SET listen_port = ?, endpoint = ?, requested_port = ?, move_port = NULL
-                                   WHERE id = ?""",
-                                (new_port, output, new_port, tunnel_id),
-                            )
-                        await message.reply_text("✅ پورت ورودی همین تانل تغییر کرد.")
-            elif operation == "approve" and status in {"pending", "provisioning", "disabled"}:
+            if operation == "approve" and status in {"pending", "provisioning", "disabled"}:
                 await provision_shared_tunnel(message, row)
             elif operation == "disable" and status == "active":
                 source = port_tunnel_source(gateway_id)
@@ -1118,10 +1115,23 @@ async def port_tunnel_button(update, context):
     await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
 
 
-async def submit_port_tunnel(message, state, user_id, requested=None):
+async def submit_port_tunnel(bot, message, state, user_id, requested=None):
     tunnel_id = port_tunnel.add(
         ADMIN_DB, user_id, state["target"], state["target_port"], requested=requested, gateway_id=state.get("gateway_id"),
     )
+    target = port_tunnel.endpoint(state["target"], state["target_port"])
+    ingress = requested if requested is not None else "خودکار"
+    try:
+        await bot.send_message(
+            chat_id=MAIN_OWNER_ID,
+            text=f"🔀 درخواست جدید تانل #{tunnel_id}\nآیدی کاربر: {user_id}\nمقصد: {target}\nپورت ورودی: {ingress}",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ تأیید و فعال‌سازی", callback_data=f"pt_request:{tunnel_id}:approve"),
+                InlineKeyboardButton("❌ رد درخواست", callback_data=f"pt_request:{tunnel_id}:reject"),
+            ]]),
+        )
+    except TelegramError as exc:
+        logging.warning("Could not notify operator about shared tunnel %s (%s)", tunnel_id, type(exc).__name__)
     await message.reply_text("درخواست ثبت شد. بعد از تأیید مدیر، آدرس ورودی در «تانل‌های من» نمایش داده می‌شود.")
     await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
 
@@ -1163,13 +1173,28 @@ async def port_tunnel_text(update, context):
             return
         with ADMIN_DB:
             ADMIN_DB.execute("UPDATE shared_tunnels SET move_port = ? WHERE id = ?", (target_port, row[0]))
-        if admin:
-            await port_tunnel_move_review(message, state, row, target_port)
-        else:
-            await message.reply_text("درخواست تغییر پورت ثبت شد. بعد از تأیید مدیر، آدرس جدید در همین تانل نمایش داده می‌شود.")
-            await port_tunnel_detail(message, state, row)
+        unit_port, _ = port_tunnel.port_settings(ADMIN_DB, row[0])
+        try:
+            code, output = await asyncio.to_thread(
+                run_shared_tunnel, row, port_tunnel_source(row[5]), "move",
+                unit_port=unit_port, new_port=target_port,
+            )
+        except (OSError, EOFError, InvalidToken, UnsupportedAlgorithm, paramiko.SSHException, ValueError, TypeError):
+            await message.reply_text("دسترسی SSH به سرور ورودی کامل نشد. دوباره تلاش کن.")
+            return
+        if code:
+            await message.reply_text(port_tunnel.ERRORS.get(code, "تغییر پورت روی سرور تأیید نشد."))
+            return
+        with ADMIN_DB:
+            ADMIN_DB.execute(
+                """UPDATE shared_tunnels SET listen_port = ?, endpoint = ?, requested_port = ?, move_port = NULL
+                   WHERE id = ?""",
+                (target_port, output, target_port, row[0]),
+            )
+        await message.reply_text("✅ پورت ورودی تغییر کرد. شمارهٔ پورت را در کانفیگ هم به‌روز کن.")
+        await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, row[0]))
         return
-    await submit_port_tunnel(message, state, update.effective_user.id, target_port)
+    await submit_port_tunnel(context.bot, message, state, update.effective_user.id, target_port)
 
 
 async def config_rename_button(update, context):
@@ -7331,7 +7356,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
-        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve_move|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
+        pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
