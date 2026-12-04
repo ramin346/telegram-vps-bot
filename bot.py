@@ -42,6 +42,7 @@ import dns_rotation
 import dns_watch
 import doprax
 import hetzner
+import hetzner_floating_ssh
 import host_checks
 import host_monitor
 import kamatera
@@ -3839,11 +3840,63 @@ def floating_ip_identity(row):
     return row["id"], row["ip"], row.get("server")
 
 
-async def show_floating_assignment(message, state, result):
+def configure_floating_ip_ssh(row, floating_ip):
+    host, port, username, secret = row
+    password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+    client = connect(host, port, username, password, pkey)
+    try:
+        code, _ = run(client, hetzner_floating_ssh.command(username, floating_ip), timeout=30)
+        return code
+    finally:
+        client.close()
+
+
+async def configure_hetzner_floating_guest(message, state, token, update):
+    ip_id, target_id = state["floating_ip_id"], state["floating_server_id"]
+    floating_ip = await hetzner.floating_ip_details(token, ip_id)
+    if floating_ip.get("server") != target_id:
+        await message.reply_text("هتزنر هنوز انتساب IP به این VPS را تأیید نکرده است.")
+        return
+    server = await hetzner.server_details(token, target_id)
+    networks = hetzner_floating_ssh.primary_networks(server)
+    rows = ADMIN_DB.execute(
+        "SELECT host, port, username, secret FROM servers WHERE user_id = ? ORDER BY id DESC",
+        (update.effective_user.id,),
+    ).fetchall()
+    matching = False
+    for row in rows:
+        try:
+            address = ip_address(row[0])
+        except ValueError:
+            continue
+        if not any(address in network for network in networks) or (
+            row[3] is None and not (private_owner(update) and os.getenv("SSH_KEY_PATH"))
+        ):
+            continue
+        matching = True
+        try:
+            code = await asyncio.to_thread(configure_floating_ip_ssh, row, floating_ip)
+        except (OSError, EOFError, paramiko.SSHException, InvalidToken, UnsupportedAlgorithm, ValueError, TypeError):
+            continue
+        if code:
+            await message.reply_text(hetzner_floating_ssh.ERRORS.get(
+                code, "ثبت تنظیم IP داخل VPS کامل نشد. دسترسی sudo و تنظیمات شبکه را بررسی کن.",
+            ))
+            return
+        _, address = hetzner_floating_ssh.guest_address(floating_ip)
+        await message.reply_text(f"✅ IP شناور {address} داخل VPS تنظیم شد و بعد از ری‌استارت دوباره اعمال می‌شود.")
+        return
+    if matching:
+        await message.reply_text("اتصال SSH به VPS برقرار نشد. رمز یا کلید ذخیره‌شده را بررسی کن.")
+    else:
+        await message.reply_text("اتصال SSH ذخیره‌شده برای IP اصلی این VPS پیدا نشد. سرور را با IP اصلی‌اش در «سرورهای من» ذخیره کن.")
+
+
+async def show_floating_assignment(message, state, result, token, update):
     status = result.get("status")
     if status == "success":
         text = f"✅ IP شناور {state['floating_identity'][1]} به «{state['floating_server_name']}» متصل شد."
-        text += "\nبرای استفاده از IP، آن را داخل سیستم‌عامل سرور هم تنظیم کن."
+        text += "\nدر حال تنظیم IP داخل سیستم‌عامل VPS…"
     elif status == "error":
         text = "هتزنر گزارش داد اتصال IP شناور ناموفق بود."
     else:
@@ -3855,9 +3908,11 @@ async def show_floating_assignment(message, state, result):
     else:
         state["step"] = "floating_assignment_result"
     await message.reply_text(text, reply_markup=hetzner_keyboard(state, buttons))
+    if status == "success":
+        await configure_hetzner_floating_guest(message, state, token, update)
 
 
-async def hetzner_floating_button(message, state, token, action):
+async def hetzner_floating_button(message, state, token, action, update):
     step = state["step"]
     if action == "floating":
         await hetzner_floating_menu(message, state)
@@ -3925,6 +3980,8 @@ async def hetzner_floating_button(message, state, token, action):
             attached = f"متصل به سرور {server}" if server is not None else "بدون سرور"
             protected = (row.get("protection") or {}).get("delete")
             buttons = [[("🔗 اتصال به سرور", "float_assign")], [("📋 IPهای موجود", "float_list")]]
+            if server is not None:
+                buttons.insert(1, [("⚙️ تنظیم IP داخل VPS", "float_guest")])
             if not protected:
                 buttons[0].append(("🗑 حذف IP شناور", "float_delete"))
             await message.reply_text(
@@ -3943,8 +4000,16 @@ async def hetzner_floating_button(message, state, token, action):
             f"IP شناور {row['ip']} از حساب {state['account_name']} برای همیشه حذف شود؟" + attached,
             reply_markup=hetzner_keyboard(state, [[("🗑 تأیید حذف", "confirm"), ("لغو", "float_list")]]),
         )
+    elif action == "float_guest" and step == "floating_detail":
+        floating_ip = await hetzner.floating_ip_details(token, state["floating_ip_id"])
+        if floating_ip.get("server") is None:
+            await message.reply_text("ابتدا IP را به یک VPS متصل کن.")
+            return
+        state["floating_server_id"] = floating_ip["server"]
+        await configure_hetzner_floating_guest(message, state, token, update)
     elif action == "float_status" and step == "floating_assignment_pending":
-        await show_floating_assignment(message, state, await hetzner.action_status(token, state["floating_action_id"]))
+        result = await hetzner.action_status(token, state["floating_action_id"])
+        await show_floating_assignment(message, state, result, token, update)
     elif action == "confirm" and step == "floating_assign_review":
         state.pop("nonce", None)
         ip_id, _, _ = state["floating_identity"]
@@ -3958,7 +4023,15 @@ async def hetzner_floating_button(message, state, token, action):
             await hetzner_floating_menu(message, state)
             return
         result = await hetzner.assign_floating_ip(token, ip_id, server_id)
-        await show_floating_assignment(message, state, result)
+        for _ in range(5):
+            if result.get("status") in {"success", "error"}:
+                break
+            await asyncio.sleep(1)
+            try:
+                result = await hetzner.action_status(token, result["id"])
+            except hetzner.APIError:
+                break
+        await show_floating_assignment(message, state, result, token, update)
     elif action == "confirm" and step in {"floating_create_review", "floating_delete_review"}:
         state.pop("nonce", None)
         if step == "floating_create_review":
@@ -4040,7 +4113,7 @@ async def hetzner_button(update, context):
         if action == "floating" or action.startswith("float_") or (
             state.get("step", "").startswith("floating_") and (action == "confirm" or action.startswith("pick:"))
         ):
-            await hetzner_floating_button(message, state, token, action)
+            await hetzner_floating_button(message, state, token, action, update)
             return
         if action == "new":
             locations, plans = await asyncio.gather(
@@ -7002,7 +7075,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         hetzner_button,
-        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
+        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
         linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
