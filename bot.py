@@ -789,6 +789,24 @@ def run_shared_tunnel(row, source, operation):
         client.close()
 
 
+async def shared_tunnel_ingress(entry):
+    host, port = parse_address(entry)
+    try:
+        addresses = await host_checks.public_ips(host)
+    except host_checks.CheckError:
+        return False
+
+    async def probe(address):
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            return False
+        writer.close()
+        return True
+
+    return any(await asyncio.gather(*(probe(ip) for ip in addresses[:4])))
+
+
 async def port_tunnel_detail(message, state, row):
     tunnel_id, user_id, target, target_port, status, _, _, entry, _ = row
     state.update(step="detail", tunnel_id=tunnel_id)
@@ -800,6 +818,9 @@ async def port_tunnel_detail(message, state, row):
     buttons = [[("⬅️ فهرست", "list")]]
     if status in {"active", "disabled"}:
         buttons.insert(0, [("📊 حجم ارسالی", "stats")])
+    if status == "active":
+        buttons[0].append(("🧪 تست اتصال", "test"))
+    buttons.insert(-1, [("🗑 حذف تانل", "delete")])
     if state["admin"]:
         if status in {"pending", "provisioning", "disabled"}:
             buttons.insert(0, [("✅ تأیید و فعال‌سازی", "approve")])
@@ -928,15 +949,32 @@ async def port_tunnel_button(update, context):
     if not row or (not admin and row[1] != user_id):
         return
     tunnel_id, _, _, _, status, gateway_id, _, _, _ = row
-    if admin and action in {"approve", "disable", "reject"} and state["step"] == "detail":
+    if state["step"] == "detail" and (action == "delete" or (
+        admin and action in {"approve", "disable", "reject"}
+    )):
         state.update(step="confirm_operation", operation=action, expected_status=status)
-        await message.reply_text(
-            f"عملیات «{ {'approve': 'فعال‌سازی', 'disable': 'غیرفعال‌کردن', 'reject': 'رد درخواست'}[action] }» برای تانل #{tunnel_id} انجام شود؟",
-            reply_markup=nonce_keyboard(state, [[("تأیید", "confirm"), ("لغو", "list")]], "pt"),
-        )
+        label = {"approve": "فعال‌سازی", "disable": "غیرفعال‌کردن", "reject": "رد درخواست", "delete": "حذف"}[action]
+        text = f"عملیات «{label}» برای تانل #{tunnel_id} انجام شود؟"
+        if action == "delete":
+            text += "\nآدرس ورودی و آمار این تانل بعد از حذف از دسترس خارج می‌شوند."
+        await message.reply_text(text, reply_markup=nonce_keyboard(state, [[("تأیید", "confirm"), ("لغو", "list")]], "pt"))
         return
     try:
-        if action == "stats" and status in {"active", "disabled"}:
+        if action == "test" and status == "active":
+            source = port_tunnel_source(gateway_id)
+            if source and row[7]:
+                (code, _), ingress = await asyncio.gather(
+                    asyncio.to_thread(run_shared_tunnel, row, source, "test"),
+                    shared_tunnel_ingress(row[7]),
+                )
+                public = "✅ پورت ورودی از میزبان ربات در دسترس است." if ingress else "❌ پورت ورودی از میزبان ربات در دسترس نیست."
+                remote = "✅ سرویس ورودی فعال است و از سرور ورودی به مقصد اتصال TCP برقرار شد." if not code else (
+                    "❌ " + port_tunnel.ERRORS.get(code, "بررسی اتصال از سرور ورودی کامل نشد.")
+                )
+                await message.reply_text(f"{public}\n{remote}")
+            else:
+                await message.reply_text("سرور یا آدرس ورودی این تانل در دسترس نیست.")
+        elif action == "stats" and status in {"active", "disabled"}:
             source = port_tunnel_source(gateway_id)
             if source:
                 code, output = await asyncio.to_thread(run_shared_tunnel, row, source, "stats")
@@ -948,9 +986,29 @@ async def port_tunnel_button(update, context):
                     await message.reply_text(port_tunnel.ERRORS.get(code, "آمار مصرف در دسترس نیست."))
             else:
                 await message.reply_text("سرور ورودی این تانل در دسترس نیست.")
-        elif action == "confirm" and admin and state["step"] == "confirm_operation" and status == state["expected_status"]:
+        elif (
+            action == "confirm" and state["step"] == "confirm_operation" and status == state["expected_status"]
+            and (admin or state["operation"] == "delete")
+        ):
             state.pop("nonce", None)
             operation = state["operation"]
+            if operation == "delete":
+                if row[6] is not None:
+                    source = port_tunnel_source(gateway_id)
+                    if source is None:
+                        await message.reply_text("سرور ورودی در دسترس نیست. حذف تانل تأیید نشد.")
+                        await port_tunnel_detail(message, state, row)
+                        return
+                    code, _ = await asyncio.to_thread(run_shared_tunnel, row, source, "delete")
+                    if code:
+                        await message.reply_text(port_tunnel.ERRORS.get(code, "حذف تانل روی سرور تأیید نشد."))
+                        await port_tunnel_detail(message, state, row)
+                        return
+                with ADMIN_DB:
+                    ADMIN_DB.execute("DELETE FROM shared_tunnels WHERE id = ?", (tunnel_id,))
+                await message.reply_text(f"✅ تانل #{tunnel_id} حذف شد.")
+                await port_tunnel_menu(message, state, user_id)
+                return
             if operation == "approve" and status in {"pending", "provisioning", "disabled"}:
                 await provision_shared_tunnel(message, row)
             elif operation == "disable" and status == "active":
@@ -7154,7 +7212,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
-        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|approve|disable|reject|confirm|(?:pick|page):[0-9]{1,8}))$",
+        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))

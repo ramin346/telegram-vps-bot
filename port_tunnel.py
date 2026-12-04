@@ -21,11 +21,20 @@ unit="telegram-vps-shared-$listen"
 socket="/etc/systemd/system/$unit.socket"
 service="/etc/systemd/system/$unit.service"
 counter="/var/lib/$unit/sent-bytes"
+relay_dir=/usr/local/lib/telegram-vps-tunnel
+relay="$relay_dir/$unit.py"
 matches() { [ -f "$service" ] && grep -Fxq "# Telegram relay $marker" "$service"; }
 
 if [ "$operation" = stats ]; then
     matches || exit 79
     if [ -f "$counter" ]; then cat "$counter"; else printf '0\n'; fi
+    exit 0
+fi
+
+if [ "$operation" = test ]; then
+    matches || exit 79
+    systemctl is-active --quiet "$unit.socket" || exit 80
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' probe "$4" "$5" || exit 76
     exit 0
 fi
 
@@ -36,6 +45,22 @@ if [ "$operation" = disable ]; then
     matches || exit 79
     systemctl disable --now "$unit.socket"
     systemctl stop "$unit.service"
+    exit 0
+fi
+if [ "$operation" = delete ]; then
+    if ! matches; then
+        for item in "$service" "$socket" "$relay" "/var/lib/$unit" "/var/lib/private/$unit"; do
+            if [ -e "$item" ] || [ -L "$item" ]; then exit 79; fi
+        done
+        exit 0
+    fi
+    if [ -f "$socket" ]; then systemctl disable --now "$unit.socket"; fi
+    systemctl stop "$unit.service"
+    if [ -e "/var/lib/$unit" ] || [ -d "/var/lib/private/$unit" ]; then
+        systemctl clean --what=state "$unit.service"
+    fi
+    rm -f -- "$socket" "$relay" "$service"
+    systemctl daemon-reload
     exit 0
 fi
 [ "$operation" = install ] || exit 64
@@ -55,8 +80,6 @@ listeners=$(ss -H -ltn "sport = :$listen")
 [ -z "$listeners" ] || exit 74
 timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' probe "$destination" "$target_port" || exit 76
 
-relay_dir=/usr/local/lib/telegram-vps-tunnel
-relay="$relay_dir/$unit.py"
 stage=$(mktemp -d)
 committed=0
 rollback() {
@@ -104,7 +127,8 @@ ERRORS = {
     75: "یک تغییر دیگر روی سرور ورودی در حال اجراست.",
     76: "سرور ورودی نتوانست به IP و پورت مقصد وصل شود.",
     77: "ساخت و مدیریت تانل به root یا sudo بدون رمز نیاز دارد.",
-    79: "سرویس این تانل روی سرور ورودی پیدا نشد.",
+    79: "تنظیمات این تانل روی سرور ورودی قابل شناسایی نبود.",
+    80: "سوکت ورودی تانل روی سرور فعال نیست.",
 }
 
 
@@ -180,6 +204,8 @@ def reserve(db, tunnel_id, gateway_id, excluded):
 
 def command(sudo, operation, listen, marker, target, target_port, family):
     args = ["bash", "-c", REMOTE, "shared-tunnel", operation, str(listen), marker]
+    if operation == "test":
+        args.extend([target, str(target_port)])
     if operation == "install":
         relay = Path(__file__).with_name("tunnel_relay.py").read_bytes()
         args.extend([target, str(target_port), str(family), base64.b64encode(relay).decode("ascii")])
