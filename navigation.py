@@ -15,7 +15,7 @@ MAIN = "nav:main"
 NAV_ROW = (InlineKeyboardButton("⬅️ مرحلهٔ قبل", callback_data=BACK),
            InlineKeyboardButton("🏠 منوی اصلی", callback_data=MAIN))
 NONCE_KEYS = {"nonce", "token", "servers_token", "picker"}
-SENSITIVE_KEYS = {"client", "expiry_job", "password", "root_pass", "_ssh_key", "client_id", "document", "rows", "confirmation"}
+SENSITIVE_KEYS = {"client", "expiry_job", "password", "root_pass", "_ssh_key", "client_id", "document", "rows", "confirmation", "config_urls"}
 ACTION_NONCE = re.compile(r"(?<=:)[0-9a-f]{12,16}(?=:|$)")
 MAX_DEPTH = 16
 MAX_CHATS = 128

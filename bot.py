@@ -36,6 +36,7 @@ from telegram.ext import (
 import aws_ec2
 import cherry
 import cloudflare
+import config_rename
 import cloud_saved
 import database_backup
 import dns_rotation
@@ -436,7 +437,7 @@ def menu(owner):
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
-    rows.append([colored_button("🔀 پورت تانل", "port_tunnel")])
+    rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
@@ -992,6 +993,59 @@ async def port_tunnel_text(update, context):
     tunnel_id = port_tunnel.add(ADMIN_DB, user_id, state["target"], target_port)
     await message.reply_text("درخواست ثبت شد. بعد از تأیید مدیر، آدرس ورودی در «تانل‌های من» نمایش داده می‌شود.")
     await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
+
+
+async def config_rename_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    context.user_data["config_rename"] = {"step": "links"}
+    await query.message.reply_text(
+        "لینک‌های کانفیگ را در یک پیام بفرست. هر لینک روی یک خط باشد. "
+        "می‌توانی بین لینک‌ها سه خط خالی یا بیشتر بگذاری."
+    )
+
+
+async def config_rename_text(update, context):
+    message = update.message
+    state = context.user_data["config_rename"]
+    if state["step"] == "links":
+        links = [line.strip() for line in message.text.splitlines() if line.strip()]
+        if not links:
+            await message.reply_text("حداقل یک لینک کانفیگ بفرست.")
+            return
+        invalid = []
+        for index, link in enumerate(links, 1):
+            try:
+                config_rename.rename(link, "test")
+            except ValueError:
+                invalid.append(str(index))
+        if invalid:
+            await message.reply_text(
+                "این لینک‌ها معتبر نیستند یا قالبشان پشتیبانی نمی‌شود: "
+                + "، ".join(invalid) + "\nفهرست را دوباره بفرست."
+            )
+            return
+        state.update(step="name", config_urls=links)
+        await message.reply_text(f"{len(links)} کانفیگ شناسایی شد. اسم مشترک جدید را بفرست.")
+        return
+    name = message.text.strip()
+    if not 1 <= len(name) <= 128 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        await message.reply_text("اسم را در یک خط و حداکثر ۱۲۸ کاراکتر بفرست.")
+        return
+    links = [config_rename.rename(link, name) for link in state["config_urls"]]
+    result = "\n\n\n\n".join(links)
+    clear(context)
+    await message.reply_text(f"✅ اسم {len(links)} کانفیگ تغییر کرد.")
+    if len(result.encode("utf-16-le")) // 2 <= 3500:
+        keyboard = None
+        if len(result) <= 256:
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("کپی", copy_text=CopyTextButton(result))]])
+        await message.reply_text(f"<pre>{escape(result)}</pre>", parse_mode="HTML", reply_markup=keyboard)
+    else:
+        await message.reply_document(document=result.encode(), filename="renamed-configs.txt")
 
 
 async def navigation_button(update, context):
@@ -6868,6 +6922,9 @@ async def handle_text(update, context):
     if state.get("port_tunnel", {}).get("step") in {"target", "target_port"}:
         await port_tunnel_text(update, context)
         return
+    if "config_rename" in state:
+        await config_rename_text(update, context)
+        return
     if state.get("mizbanertebat_key"):
         await mizbanertebat_text(update, context)
         return
@@ -7099,6 +7156,7 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|approve|disable|reject|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
+    add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
