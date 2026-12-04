@@ -141,6 +141,14 @@ async def assign_floating_ip(token, ip_id, server_id):
     return action
 
 
+async def unassign_floating_ip(token, ip_id):
+    result = await request("POST", f"/floating_ips/{int(ip_id)}/actions/unassign", token)
+    action = result.get("action")
+    if not isinstance(action, dict) or type(action.get("id")) is not int:
+        raise APIError()
+    return action
+
+
 def floating_ip_compatible(floating_ip, server, network_zones):
     home = floating_ip.get("home_location") or {}
     location = server.get("location") or (server.get("datacenter") or {}).get("location") or {}

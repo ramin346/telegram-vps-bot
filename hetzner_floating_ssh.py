@@ -42,6 +42,31 @@ systemctl daemon-reload
 systemctl enable "$unit"
 """
 
+REMOVE = r"""
+set -eu
+[ "$(id -u)" = 0 ] || exit 77
+family=$1
+address=$2
+unit="telegram-vps-hetzner-fip-$3.service"
+path="/etc/systemd/system/$unit"
+[ ! -L "$path" ] || exit 75
+[ -f "$path" ] || exit 78
+grep -Fxq '# Managed by telegram-vps-bot (Hetzner Floating IP)' "$path" || exit 75
+device=$(awk -v family="-$family" -v ip="$address" '
+    /^ExecStart=/ && NF == 7 && $2 == family && $3 == "address" && $4 == "replace" &&
+    $5 == ip && $6 == "dev" {print $7}
+' "$path")
+case "$device" in ''|*[!a-zA-Z0-9_.:-]*) exit 75;; esac
+ip=$(command -v ip) || exit 69
+systemctl disable "$unit"
+if "$ip" "-$family" -o address show dev "$device" | awk -v ip="$address" '$4 == ip {found=1} END {exit !found}'; then
+    "$ip" "-$family" address del "$address" dev "$device"
+fi
+rm -- "$path"
+systemctl daemon-reload
+"""
+
+
 ERRORS = {
     69: "برای ذخیرهٔ تنظیم، VPS باید Linux با systemd و ابزار ip داشته باشد.",
     73: "کارت شبکهٔ مسیر پیش‌فرض به‌صورت یکتا پیدا نشد.",
@@ -74,7 +99,7 @@ def primary_networks(server):
     return networks
 
 
-def command(username, floating_ip):
+def command(username, floating_ip, *, remove=False):
     family, address = guest_address(floating_ip)
     sudo = "" if username == "root" else "sudo -n "
-    return sudo + shlex.join(["bash", "-c", SCRIPT, "hetzner-floating-ip", str(family), address, str(int(floating_ip["id"]))])
+    return sudo + shlex.join(["bash", "-c", REMOVE if remove else SCRIPT, "hetzner-floating-ip", str(family), address, str(int(floating_ip["id"]))])
