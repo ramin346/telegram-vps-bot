@@ -38,6 +38,7 @@ TABLES = {
     "pasarguard_accounts": (("user_id", "i"), ("url", "t"), ("credentials", "s"),
                            ("core_id", "i?"), ("inbound", "t?"), ("next_number", "i")),
     "mizbanertebat_accounts": (("user_id", "i"), ("token", "s")),
+    "nocthost_accounts": (("user_id", "i"), ("token", "s")),
     "doprax_accounts": (("user_id", "i"), ("token", "s")),
     "aws_accounts": (("user_id", "i"), ("credentials", "s")),
     "cherry_accounts": (("user_id", "i"), ("token", "s")),
@@ -102,7 +103,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         rotations = contents.get("dns_rotations", [])

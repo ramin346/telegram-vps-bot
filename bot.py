@@ -52,6 +52,7 @@ import mizbanertebat
 import license_codes
 import navigation
 import node_quality
+import nocthost
 import pasarguard
 import port_tunnel
 import panel_install
@@ -326,6 +327,7 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS mizbanertebat_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     cloud_saved.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -348,6 +350,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM cherry_accounts
         UNION ALL SELECT 1 FROM aws_accounts
         UNION ALL SELECT 1 FROM doprax_accounts
+        UNION ALL SELECT 1 FROM nocthost_accounts
         UNION ALL SELECT 1 FROM mizbanertebat_accounts
         UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
@@ -457,6 +460,7 @@ async def datacenters_button(update, context):
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
         [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat"), colored_button("Doprax", "doprax")],
+        [colored_button("nocthost", "nocthost")],
     ]))
 
 
@@ -720,6 +724,306 @@ async def doprax_text(update, context):
         f"\nموقعیت: {state['location_label']}\nسیستم‌عامل: Ubuntu 24.04",
         reply_markup=nonce_keyboard(state, [[("✅ تأیید ساخت", "confirm"), ("لغو", "menu")]], "dp"),
     )
+
+
+async def nocthost_menu(message):
+    rows = [
+        [("🔑 ثبت یا تعویض کلید API", "key")],
+        [("📋 سرورهای موجود", "list"), ("➕ ساخت سرور", "new")],
+        [("💰 موجودی حساب", "balance"), ("💳 شارژ حساب", "topup")],
+        [("🧾 وضعیت پرداخت‌ها", "deposits")],
+    ]
+    await message.reply_text("☁️ nocthost", reply_markup=InlineKeyboardMarkup([
+        *[[InlineKeyboardButton(label, callback_data=f"nh:{action}") for label, action in row] for row in rows],
+        [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")],
+    ]))
+
+
+def nocthost_token(user_id):
+    row = ADMIN_DB.execute("SELECT token FROM nocthost_accounts WHERE user_id = ?", (user_id,)).fetchone()
+    if not row:
+        raise nocthost.APIError("اول کلید API حساب NoctHost را ثبت کن.")
+    return SERVER_CIPHER.decrypt(row[0]).decode()
+
+
+async def nocthost_picker(message, state, step, choices, prompt, page=0):
+    state.update(step=step, choices=choices, prompt=prompt)
+    await show_cloud_picker(message, state, page, prompt, "np", "⬅️ منوی nocthost", "nocthost")
+
+
+async def nocthost_details(message, state, server):
+    instance = server["id"]
+    label = str(server.get("label") or instance)
+    state.update(step="detail", instance=instance, label=label)
+    nat = server.get("nat") or {}
+    text = (
+        f"{label}\nشناسه: {instance}\nوضعیت: {server.get('status') or '—'}"
+        f"\nدیتاسنتر: {server.get('provider') or '—'} · {server.get('region') or '—'}"
+        f"\nIPv4: {server.get('ipv4') or '—'}\nIPv6: {server.get('ipv6') or '—'}"
+        f"\nهزینهٔ ساعتی: ${server.get('hourlyPrice', '—')}"
+    )
+    if nat.get("ipv4") and nat.get("sshPort"):
+        text += f"\nورودی SSH: {nat['ipv4']}:{nat['sshPort']}"
+    buttons = [[("🔄 تازه‌سازی", "refresh")]]
+    if str(server.get("status", "")).upper() == "ACTIVE":
+        buttons.append([("خاموش", "stop"), ("ری‌استارت", "reboot")])
+        if str(server.get("accessType", "")).lower() == "rdp" and server.get("provider") == "vultr":
+            buttons.append([("🔑 رمز ویندوز", "windows")])
+    elif str(server.get("status", "")).upper() == "STOPPED":
+        buttons.append([("روشن", "start")])
+    buttons.append([("🗑 حذف", "delete")])
+    await message.reply_text(text, reply_markup=nonce_keyboard(
+        state, buttons + [[("⬅️ سرورها", "list")]], "np",
+    ))
+
+
+async def nocthost_deposit(message, deposit, *, network=None):
+    text = f"درخواست شارژ #{deposit['id']}\nوضعیت: {deposit.get('status', '—')}"
+    for label, value in (
+        ("مبلغ دلاری", deposit.get("amountUsd") or deposit.get("priceUsd")),
+        ("ارز", deposit.get("coin")),
+        ("شبکه", network),
+        ("مقدار دقیق پرداخت", deposit.get("amountCrypto")),
+        ("آدرس پرداخت", deposit.get("address")),
+        ("انقضا", deposit.get("expiresAt")),
+    ):
+        if value is not None:
+            text += f"\n{label}: {value}"
+    url = deposit.get("invoiceUrl")
+    rows = []
+    if isinstance(url, str) and url.startswith("https://"):
+        rows.append([InlineKeyboardButton("باز کردن صفحهٔ پرداخت", url=url)])
+    if deposit.get("address"):
+        rows.append([InlineKeyboardButton("📋 کپی آدرس پرداخت", copy_text=CopyTextButton(deposit["address"]))])
+    rows.append([InlineKeyboardButton("🔄 وضعیت پرداخت‌ها", callback_data="nh:deposits")])
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def nocthost_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    message = query.message
+    user_id = update.effective_user.id
+    action = query.data
+    if action.startswith("np:"):
+        _, nonce, action = action.split(":", 2)
+        state = context.user_data.get("nocthost", {})
+        if nonce != state.get("nonce"):
+            await message.reply_text("این دکمه قدیمی است. منوی nocthost را دوباره باز کن.")
+            return
+    else:
+        clear(context)
+        state = context.user_data["nocthost"] = {}
+        action = action.removeprefix("nh:")
+    if action == "nocthost":
+        await nocthost_menu(message)
+        return
+    if action == "key":
+        state["step"] = "key"
+        await message.reply_text("کلید nh_… را از Profile ← API Keys بفرست. دسترسی‌های read، deploy، destroy و billing قابلیت‌های مربوط را فعال می‌کنند.")
+        return
+    step = state.get("step")
+    try:
+        token = nocthost_token(user_id)
+        if action == "balance":
+            result = await nocthost.request(token, "GET", "/billing")
+            await message.reply_text(f"موجودی: ${result.get('balance', '—')}\nمصرف ساعتی: ${result.get('hourlySpend', '—')}")
+            await nocthost_menu(message)
+        elif action == "list":
+            servers = (await nocthost.request(token, "GET", "/servers"))["servers"]
+            await nocthost_picker(message, state, "instances", [
+                (vm["id"], f"{vm.get('label') or vm['id']} · {vm.get('status', '—')}") for vm in servers
+            ], "سرور NoctHost را انتخاب کن.")
+        elif action == "new":
+            pricing = await nocthost.request(token, "GET", "/pricing")
+            offers = pricing["offers"]
+            await nocthost_picker(message, state, "provider", [(p, p) for p in sorted({
+                offer["providerId"] for offer in offers
+            })], "ارائه‌دهنده را انتخاب کن.")
+        elif action == "topup":
+            catalog = await nocthost.request(token, "GET", "/billing/currencies")
+            if catalog.get("blocked") or not catalog.get("sanctionsAttestedAt"):
+                await message.reply_text("شرایط پرداخت و کشور صورتحساب را در داشبورد NoctHost بررسی و در صورت واجد شرایط بودن تأیید کن.")
+                await nocthost_menu(message)
+                return
+            minimums = catalog.get("coinMinUsd") or {}
+            choices = []
+            if catalog.get("cardEnabled"):
+                choices.append(({"body": {"method": "card"}, "minimum": catalog.get("cardMinUsd") or catalog["minUsd"]}, "💳 کارت بانکی"))
+            for coin in catalog["currencies"]:
+                label = " · ".join(filter(None, (coin.get("name") or coin["id"], coin.get("network"), coin["id"])))
+                choices.append(({
+                    "body": {"payCurrency": coin["id"]}, "minimum": minimums.get(coin["id"], catalog["minUsd"]),
+                    "network": coin.get("network"),
+                }, label))
+            await nocthost_picker(message, state, "payment", choices, "ارز و شبکهٔ پرداخت یا کارت را انتخاب کن.")
+        elif action == "deposits":
+            deposits = (await nocthost.request(token, "GET", "/billing/deposits"))["deposits"]
+            await nocthost_picker(message, state, "deposits", [
+                (d["id"], f"{d.get('coin') or 'Card'} · ${d.get('amountUsd') or d.get('priceUsd')} · {d.get('status')} · {d['id'][:8]}")
+                for d in deposits
+            ], "پرداخت را انتخاب کن.")
+        elif action.startswith("page:"):
+            page = int(action.split(":")[1])
+            if page * 8 < len(state.get("choices", [])):
+                await nocthost_picker(message, state, step, state["choices"], state["prompt"], page)
+        elif action.startswith("pick:"):
+            index = int(action.split(":")[1])
+            if index < len(state.get("choices", [])):
+                choice, label = state["choices"][index]
+                await nocthost_pick(message, state, token, choice, label)
+        elif action in {"ipv4", "nat"} and step == "network":
+            state["form"]["publicIpv4"] = action == "ipv4"
+            await nocthost_picker(message, state, "image", nocthost.images("nocthost", state["form"]["planId"], {}), "سیستم‌عامل را انتخاب کن.")
+        elif action == "refresh" and step == "detail":
+            path = nocthost.item_path("servers", state["instance"])
+            await nocthost_details(message, state, (await nocthost.request(token, "GET", path))["server"])
+        elif action == "windows" and step == "detail":
+            path = nocthost.item_path("servers", state["instance"])
+            result = await nocthost.request(token, "GET", path + "/windows-password")
+            await message.reply_text(f"نام کاربری: Administrator\nرمز: {result.get('password') or 'هنوز آماده نیست'}", protect_content=True)
+        elif action in nocthost.OPERATIONS and step == "detail":
+            state.update(step="confirm_operation", operation=action)
+            await message.reply_text(
+                f"{nocthost.OPERATIONS[action]} سرور «{state['label']}» انجام شود؟",
+                reply_markup=nonce_keyboard(state, [[("تأیید", "confirm")]], "np"),
+            )
+        elif action == "confirm":
+            await nocthost_confirm(message, state, token)
+    except (nocthost.APIError, InvalidToken, KeyError, TypeError, ValueError) as error:
+        await message.reply_text(str(error) if isinstance(error, nocthost.APIError) else "اطلاعات NoctHost قابل پردازش نبود.")
+        await nocthost_menu(message)
+
+
+async def nocthost_pick(message, state, token, choice, label):
+    step = state["step"]
+    if step == "instances":
+        path = nocthost.item_path("servers", choice)
+        await nocthost_details(message, state, (await nocthost.request(token, "GET", path))["server"])
+    elif step == "provider":
+        state["form"] = {"providerId": choice}
+        pricing = await nocthost.request(token, "GET", "/pricing", params={"provider": choice})
+        regions = sorted({offer["regionId"] for offer in pricing["offers"]})
+        await nocthost_picker(message, state, "region", [(region, region) for region in regions], "موقعیت سرور را انتخاب کن.")
+    elif step == "region":
+        state["form"]["regionId"] = choice
+        pricing = await nocthost.request(
+            token, "GET", "/pricing", params={"provider": state["form"]["providerId"], "region": choice},
+        )
+        offers = pricing["offers"]
+        await nocthost_picker(message, state, "plan", [
+            (offer, f"{offer['planId']} · {offer.get('vcpu', '—')} vCPU · {offer.get('ramGb', '—')} GB · ${offer.get('yourHourlyPrice', offer.get('hourlyPrice', '—'))}/h")
+            for offer in offers
+        ], "پلن سرور را انتخاب کن.")
+    elif step == "plan":
+        provider = state["form"]["providerId"]
+        state["form"]["planId"] = choice["planId"]
+        state.pop("choices", None)
+        if provider == "nocthost":
+            state["step"] = "network"
+            buttons = [[("IPv6 + پورت‌های IPv4", "nat")]]
+            if choice.get("withPublicIpv4") or choice.get("publicIpv4"):
+                buttons.append([("IPv4 عمومی اختصاصی", "ipv4")])
+            await message.reply_text("شبکهٔ سرور را انتخاب کن.", reply_markup=nonce_keyboard(state, buttons, "np"))
+        else:
+            await nocthost_picker(message, state, "image", nocthost.images(provider, choice["planId"], choice), "سیستم‌عامل را انتخاب کن.")
+    elif step == "image":
+        state["form"]["osId"] = choice
+        state.update(step="label", image_label=label)
+        await message.reply_text("اسم سرور را با حروف انگلیسی یا عدد بفرست.")
+    elif step == "payment":
+        state.update(step="amount", payment=choice, payment_label=label)
+        await message.reply_text(f"مبلغ دلاری شارژ را بفرست. حداقل این روش ${choice['minimum']} است.")
+    elif step == "deposits":
+        path = nocthost.item_path("billing/deposits", choice)
+        await nocthost_deposit(message, (await nocthost.request(token, "GET", path))["deposit"])
+
+
+async def nocthost_confirm(message, state, token):
+    step = state["step"]
+    if step == "confirm_create":
+        form = state["form"]
+        result = await nocthost.request(token, "POST", "/servers", body=form, request_id=state["request_id"])
+        state.pop("nonce", None)
+        password = form.pop("password", None)
+        state.pop("form", None)
+        if password:
+            await message.reply_text(f"رمز root سرور {form['label']}\n{password}", protect_content=True)
+        await nocthost_details(message, state, result["server"])
+    elif step == "confirm_topup":
+        state.pop("nonce", None)
+        try:
+            result = await nocthost.request(token, "POST", "/billing/deposit", body=state["payment_body"])
+        except nocthost.APIError:
+            await message.reply_text("قبل از ثبت دوباره، «وضعیت پرداخت‌ها» را بررسی کن.")
+            raise
+        await nocthost_deposit(message, result["deposit"], network=state["payment"].get("network"))
+    elif step == "confirm_operation":
+        state.pop("nonce", None)
+        path = nocthost.item_path("servers", state["instance"])
+        operation = state["operation"]
+        if operation == "delete":
+            await nocthost.request(token, "DELETE", path)
+            await message.reply_text("درخواست حذف سرور پذیرفته شد.")
+            await nocthost_menu(message)
+        else:
+            result = await nocthost.request(token, "POST", f"{path}/{operation}")
+            await nocthost_details(message, state, result["server"])
+
+
+async def nocthost_text(update, context):
+    message = update.message
+    state = context.user_data["nocthost"]
+    value = message.text.strip()
+    user_id = update.effective_user.id
+    try:
+        if state["step"] == "key":
+            await delete_secret_message(message)
+            if not re.fullmatch(r"nh_[A-Za-z0-9_-]{1,508}", value):
+                await message.reply_text("کلید API را با پیشوند nh_ بفرست.")
+                return
+            await nocthost.request(value, "GET", "/billing")
+            with ADMIN_DB:
+                ADMIN_DB.execute("""
+                    INSERT INTO nocthost_accounts VALUES (?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
+                """, (user_id, SERVER_CIPHER.encrypt(value.encode())))
+            clear(context)
+            await message.reply_text("✅ اتصال NoctHost تأیید شد.")
+            await nocthost_menu(message)
+        elif state["step"] == "label":
+            if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", value):
+                await message.reply_text("نام باید ۱ تا ۶۴ کاراکتر از حروف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد.")
+                return
+            form = state["form"]
+            form["label"] = value
+            quote = await nocthost.request(nocthost_token(user_id), "POST", "/servers/quote", body=form)
+            if quote.get("refusal") or quote.get("covers") is not True:
+                await message.reply_text("NoctHost ساخت این ترکیب را تأیید نکرد. موجودی، پلن و سیستم‌عامل را بررسی کن.")
+                await nocthost_menu(message)
+                return
+            if form["osId"] not in nocthost.WINDOWS:
+                form["password"] = "Nh9!" + secrets.token_urlsafe(24)
+            state.update(step="confirm_create", request_id=secrets.token_hex(16))
+            await message.reply_text(
+                f"سرور هزینه‌دار ساخته شود؟\n{value} · {form['providerId']} · {form['regionId']} · {form['planId']}"
+                f"\n{state['image_label']}\nساعتی: ${quote.get('hourlyPrice')}\nبرداشت اولیه: ${quote.get('firstChargeUsd')}",
+                reply_markup=nonce_keyboard(state, [[("✅ تأیید ساخت", "confirm")]], "np"),
+            )
+        elif state["step"] == "amount":
+            if not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", value) or Decimal(value) < Decimal(str(state["payment"]["minimum"])):
+                await message.reply_text(f"مبلغ معتبر دلاری وارد کن. حداقل ${state['payment']['minimum']}.")
+                return
+            # Copy the user-confirmed amount into the API's JSON number field.
+            state.update(step="confirm_topup", payment_body={**state["payment"]["body"], "amountUsd": float(value)})
+            await message.reply_text(
+                f"درخواست پرداخت ${value} با {state['payment_label']} ساخته شود؟",
+                reply_markup=nonce_keyboard(state, [[("✅ ساخت درخواست پرداخت", "confirm")]], "np"),
+            )
+    except (nocthost.APIError, InvalidToken, KeyError, TypeError, ValueError, InvalidOperation) as error:
+        await message.reply_text(str(error) if isinstance(error, nocthost.APIError) else "اطلاعات NoctHost قابل پردازش نبود.")
 
 
 TUNNEL_STATUSES = {
@@ -5444,7 +5748,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -7118,6 +7422,9 @@ async def handle_text(update, context):
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
+    if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
+        await nocthost_text(update, context)
+        return
     if state.get("doprax", {}).get("step") in {"key", "name"}:
         await doprax_text(update, context)
         return
@@ -7353,6 +7660,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
+    add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
