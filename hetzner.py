@@ -128,3 +128,26 @@ async def create_floating_ip(token, ip_type, location):
 
 async def delete_floating_ip(token, ip_id):
     await request("DELETE", f"/floating_ips/{int(ip_id)}", token)
+
+
+async def assign_floating_ip(token, ip_id, server_id):
+    result = await request(
+        "POST", f"/floating_ips/{int(ip_id)}/actions/assign", token,
+        payload={"server": int(server_id)},
+    )
+    action = result.get("action")
+    if not isinstance(action, dict) or type(action.get("id")) is not int:
+        raise APIError()
+    return action
+
+
+def floating_ip_compatible(floating_ip, server, network_zones):
+    home = floating_ip.get("home_location") or {}
+    location = server.get("location") or (server.get("datacenter") or {}).get("location") or {}
+    home_zone = home.get("network_zone") or network_zones.get(home.get("name"))
+    server_zone = location.get("network_zone") or network_zones.get(location.get("name"))
+    if home_zone and server_zone and home_zone != server_zone:
+        return False
+    public_net = server.get("public_net") or {}
+    family = floating_ip["type"]
+    return family not in public_net or bool(public_net[family])

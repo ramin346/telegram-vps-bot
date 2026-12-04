@@ -3764,6 +3764,7 @@ HETZNER_PROMPTS = {
     "ssh": "کلید SSH پروژه را انتخاب کن. برای دریافت رمز اولیهٔ root، گزینهٔ بدون کلید را بزن.",
     "floating_location": "موقعیت IP شناور را انتخاب کن.",
     "floating_list": "یک IP شناور را انتخاب کن.",
+    "floating_servers": "سرور مقصد را برای اتصال IP شناور انتخاب کن.",
     "servers": "یک VPS هتزنر را انتخاب کن.",
 }
 HETZNER_OPERATIONS = {
@@ -3838,6 +3839,24 @@ def floating_ip_identity(row):
     return row["id"], row["ip"], row.get("server")
 
 
+async def show_floating_assignment(message, state, result):
+    status = result.get("status")
+    if status == "success":
+        text = f"✅ IP شناور {state['floating_identity'][1]} به «{state['floating_server_name']}» متصل شد."
+        text += "\nبرای استفاده از IP، آن را داخل سیستم‌عامل سرور هم تنظیم کن."
+    elif status == "error":
+        text = "هتزنر گزارش داد اتصال IP شناور ناموفق بود."
+    else:
+        text = "درخواست اتصال ثبت شد. وضعیت را پس از تکمیل بررسی کن."
+    buttons = [[("📋 IPهای شناور موجود", "float_list")]]
+    if status not in {"success", "error"}:
+        state.update(step="floating_assignment_pending", floating_action_id=result["id"])
+        buttons.insert(0, [("🔄 وضعیت اتصال", "float_status")])
+    else:
+        state["step"] = "floating_assignment_result"
+    await message.reply_text(text, reply_markup=hetzner_keyboard(state, buttons))
+
+
 async def hetzner_floating_button(message, state, token, action):
     step = state["step"]
     if action == "floating":
@@ -3861,12 +3880,38 @@ async def hetzner_floating_button(message, state, token, action):
             (row["id"], f"{row['ip']} · {row['type']}") for row in rows
         ])
         await show_hetzner_picker(message, state)
-    elif action.startswith("pick:") and step in {"floating_location", "floating_list"}:
+    elif action == "float_assign" and step == "floating_detail":
+        floating_ip, servers, locations = await asyncio.gather(
+            hetzner.floating_ip_details(token, state["floating_ip_id"]),
+            hetzner.catalog(token, "servers"),
+            hetzner.catalog(token, "locations"),
+        )
+        zones = {row["name"]: row.get("network_zone") for row in locations}
+        state.update(step="floating_servers", floating_identity=floating_ip_identity(floating_ip),
+                     floating_network_zones=zones, choices=[
+            (server["id"], f"{server.get('name') or server['id']} · {server['id']}")
+            for server in servers if server["id"] != floating_ip.get("server")
+            and hetzner.floating_ip_compatible(floating_ip, server, zones)
+        ])
+        if not state["choices"]:
+            await message.reply_text("سرور سازگار دیگری در این پروژه پیدا نشد.")
+            await hetzner_floating_menu(message, state)
+            return
+        await show_hetzner_picker(message, state)
+    elif action.startswith("pick:") and step in {"floating_location", "floating_list", "floating_servers"}:
         index = int(action.split(":")[1])
         if index >= len(state["choices"]):
             return
         value, label = state["choices"][index]
-        if step == "floating_location":
+        if step == "floating_servers":
+            current = state["floating_identity"][2]
+            state.update(step="floating_assign_review", floating_server_id=value, floating_server_name=label)
+            note = f"\nIP از سرور {current} به مقصد جدید منتقل می‌شود." if current is not None else ""
+            await message.reply_text(
+                f"IP شناور {state['floating_identity'][1]} به «{label}» در حساب {state['account_name']} متصل شود؟" + note,
+                reply_markup=hetzner_keyboard(state, [[("✅ تأیید اتصال", "confirm"), ("لغو", "float_list")]]),
+            )
+        elif step == "floating_location":
             state.update(step="floating_create_review", floating_location=value)
             await message.reply_text(
                 f"یک IP شناور هزینه‌دار ساخته شود؟\nحساب: {state['account_name']}"
@@ -3879,9 +3924,9 @@ async def hetzner_floating_button(message, state, token, action):
             server = row.get("server")
             attached = f"متصل به سرور {server}" if server is not None else "بدون سرور"
             protected = (row.get("protection") or {}).get("delete")
-            buttons = [[("📋 IPهای موجود", "float_list")]]
+            buttons = [[("🔗 اتصال به سرور", "float_assign")], [("📋 IPهای موجود", "float_list")]]
             if not protected:
-                buttons.insert(0, [("🗑 حذف IP شناور", "float_delete")])
+                buttons[0].append(("🗑 حذف IP شناور", "float_delete"))
             await message.reply_text(
                 f"حساب: {state['account_name']}\nIP: {row['ip']} · {row['type']}\n{attached}"
                 + ("\nمحافظت در برابر حذف فعال است." if protected else ""),
@@ -3898,6 +3943,22 @@ async def hetzner_floating_button(message, state, token, action):
             f"IP شناور {row['ip']} از حساب {state['account_name']} برای همیشه حذف شود؟" + attached,
             reply_markup=hetzner_keyboard(state, [[("🗑 تأیید حذف", "confirm"), ("لغو", "float_list")]]),
         )
+    elif action == "float_status" and step == "floating_assignment_pending":
+        await show_floating_assignment(message, state, await hetzner.action_status(token, state["floating_action_id"]))
+    elif action == "confirm" and step == "floating_assign_review":
+        state.pop("nonce", None)
+        ip_id, _, _ = state["floating_identity"]
+        server_id = state["floating_server_id"]
+        row, server = await asyncio.gather(
+            hetzner.floating_ip_details(token, ip_id), hetzner.server_details(token, server_id),
+        )
+        if (floating_ip_identity(row) != state["floating_identity"]
+                or not hetzner.floating_ip_compatible(row, server, state["floating_network_zones"])):
+            await message.reply_text("مشخصات IP یا سرور تغییر کرده است. دوباره از فهرست انتخاب کن.")
+            await hetzner_floating_menu(message, state)
+            return
+        result = await hetzner.assign_floating_ip(token, ip_id, server_id)
+        await show_floating_assignment(message, state, result)
     elif action == "confirm" and step in {"floating_create_review", "floating_delete_review"}:
         state.pop("nonce", None)
         if step == "floating_create_review":
@@ -6941,7 +7002,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         hetzner_button,
-        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
+        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
         linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
