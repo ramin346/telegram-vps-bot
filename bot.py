@@ -61,7 +61,7 @@ import totp_accounts
 import vultr
 
 ROOT = Path(__file__).resolve().parent
-SCRIPT = "https://github.com/PasarGuard/scripts/raw/main/pg-node.sh"
+NODE_INSTALL_SOURCE = "https://raw.githubusercontent.com/PasarGuard/scripts/95845c7638dd02f59cbc88443424cf56f428c071"
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CERTIFICATE = re.compile(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
 UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
@@ -73,10 +73,16 @@ if [ -e /opt/pg-node ] || [ -e /var/lib/pg-node ]; then
     exit 73
 fi
 export TERM=xterm DEBIAN_FRONTEND=noninteractive APP_DIR=/opt/pg-node DATA_DIR=/var/lib/pg-node
-script=$(curl -fsSL --connect-timeout 15 --max-time 90 SCRIPT_URL)
-test -n "$script"
-bash -c "$script" @ install -y < /dev/null
-""".replace("SCRIPT_URL", shlex.quote(SCRIPT))
+command -v curl >/dev/null || exit 74
+bundle=$(mktemp -d)
+trap 'rm -rf -- "$bundle"' EXIT
+mkdir "$bundle/lib"
+for path in pg-node.sh lib/common.sh lib/system.sh lib/docker.sh lib/github.sh; do
+    curl -fsSL --connect-timeout 15 --max-time 90 SOURCE_URL/"$path" -o "$bundle/$path" || exit 75
+    test -s "$bundle/$path" || exit 75
+done
+bash "$bundle/pg-node.sh" install -y < /dev/null
+""".replace("SOURCE_URL", shlex.quote(NODE_INSTALL_SOURCE))
 
 READ_NODE = r"""
 set -eu
@@ -163,19 +169,47 @@ def run(client, command, timeout=90, input_data=None):
         raise TimeoutError
 
 
+def node_install_error(status, output):
+    if status == 73:
+        return "پوشهٔ نصب یا دادهٔ قبلی پاسارگارد وجود دارد. نصب انجام نشد."
+    if status == 74:
+        return "curl روی VPS نصب نیست؛ فایل نصب دریافت نشد."
+    if status == 75:
+        return "دریافت فایل‌های نصب از GitHub روی VPS ناموفق بود. دسترسی خروجی سرور به raw.githubusercontent.com را بررسی کن."
+    diagnostics = (
+        (r"port (62050|62051) is already in use", "یکی از پورت‌های پیش‌فرض نود (۶۲۰۵۰ یا ۶۲۰۵۱) روی VPS اشغال است."),
+        (r"unsupported (?:os|distribution)|does not support", "سیستم‌عامل یا معماری VPS با نصب‌کننده سازگار نبود."),
+        (r"sudo: ", "ربات نتوانست دستور نصب را با sudo بدون رمز اجرا کند."),
+        (r"no space left on device", "فضای خالی دیسک VPS کافی نیست."),
+        (r"temporary failure resolving|could not resolve|connection timed out|failed to connect",
+         "یکی از دانلودهای نصب به‌دلیل خطای DNS یا اتصال خروجی VPS کامل نشد."),
+        (r"docker.*(?:failed|denied)|failed to (?:install|start) docker|cannot connect to the docker daemon",
+         "آماده‌سازی Docker یا اجرای کانتینر نود ناموفق بود."),
+        (r"(?:unable to locate package|failed to fetch|dpkg: error)", "نصب یکی از بسته‌های لازم روی VPS خطا داد."),
+    )
+    for pattern, reason in diagnostics:
+        if re.search(pattern, output, re.I):
+            return reason
+    return f"نصب‌کنندهٔ پاسارگارد با کد {status} متوقف شد. مرحلهٔ خواندن کلید و گواهی هنوز شروع نشده بود."
+
+
 def install_node(client, sudo):
-    status, _ = run(
-        client, sudo + "flock -n /run/lock/telegram-pg-node.lock bash -c " + shlex.quote(INSTALL),
+    status, output = run(
+        client, sudo + "flock -n -E 76 /run/lock/telegram-pg-node.lock bash -c " + shlex.quote(INSTALL),
         timeout=1800,
     )
+    if status == 76:
+        return status, None, "یک نصب نود دیگر روی VPS در حال اجراست."
     if status:
-        return status, None
+        return status, None, node_install_error(status, output)
     status, output = run(client, sudo + "bash -c " + shlex.quote(READ_NODE))
     if status:
-        return status, None
+        return status, None, f"نصب‌کننده تمام شد، اما خواندن کلید یا گواهی با کد {status} ناموفق بود."
     key = next((line.strip() for line in output.splitlines() if UUID.fullmatch(line.strip())), "")
     cert = CERTIFICATE.search(output)
-    return 0, (key, cert.group() if cert else "")
+    if not key or not cert:
+        return 1, None, "نصب‌کننده تمام شد، اما کلید API یا گواهی معتبر نود پیدا نشد."
+    return 0, (key, cert.group()), None
 
 
 def update_checkout():
@@ -2187,11 +2221,9 @@ async def operate(message, state, client, command=None):
         return
     if action == "node":
         await message.reply_text("نصب شروع شد. این مرحله ممکن است چند دقیقه طول بکشد.")
-        status, data = await asyncio.to_thread(install_node, client, sudo)
-        if status == 73:
-            await message.reply_text("پوشهٔ نصب یا دادهٔ قبلی پاسارگارد وجود دارد. نصب انجام نشد.")
-        elif status:
-            await message.reply_text(f"نصب یا خواندن اطلاعات نود با کد {status} ناموفق بود.")
+        status, data, error = await asyncio.to_thread(install_node, client, sudo)
+        if status:
+            await message.reply_text(error)
         else:
             for label, value in zip(("کلید API", "گواهی TLS (PEM)"), data):
                 await message.reply_text(label if value else f"{label} در خروجی پیدا نشد.")
@@ -6682,9 +6714,9 @@ async def replacement_install(bot, rule, recipe, now):
             claim = replacement.update(ADMIN_DB, rule, state="installing", next_at=now + 1900)
         if not claim:
             return
-        status, node = await asyncio.to_thread(install_node, client, "")
-        if status or not node or not all(node):
-            await replacement_fail(bot, claim, "نصب یا استخراج اطلاعات نود ناموفق بود. سرور قبلی حفظ شد.")
+        status, node, error = await asyncio.to_thread(install_node, client, "")
+        if status:
+            await replacement_fail(bot, claim, f"{error} سرور قبلی حفظ شد.")
             return
         if key:
             marker = f"telegram-vps-replacement-{rule.id}"
