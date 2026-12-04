@@ -148,6 +148,14 @@ def init(db):
             )
         """)
 
+        columns = {row[1] for row in db.execute("PRAGMA table_info(shared_tunnels)")}
+        if "requested_port" not in columns:
+            db.execute("ALTER TABLE shared_tunnels ADD COLUMN requested_port INTEGER")
+
+
+def requested_port(db, tunnel_id):
+    return db.execute("SELECT requested_port FROM shared_tunnels WHERE id = ?", (tunnel_id,)).fetchone()[0]
+
 
 def destination(value):
     if "%" in value:
@@ -179,11 +187,11 @@ def set_gateway(db, gateway_id):
         db.execute("INSERT OR REPLACE INTO shared_tunnel_settings VALUES (1, ?)", (gateway_id,))
 
 
-def add(db, user_id, host, target_port):
+def add(db, user_id, host, target_port, *, requested=None, gateway_id=None):
     with db:
         return db.execute(
-            "INSERT INTO shared_tunnels(user_id, target, target_port, marker) VALUES (?, ?, ?, ?)",
-            (user_id, host, target_port, secrets.token_hex(16)),
+            "INSERT INTO shared_tunnels(user_id, target, target_port, marker, requested_port, gateway_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, host, target_port, secrets.token_hex(16), requested, gateway_id),
         ).lastrowid
 
 
@@ -191,9 +199,10 @@ def get(db, tunnel_id):
     return db.execute(f"SELECT {FIELDS} FROM shared_tunnels WHERE id = ?", (tunnel_id,)).fetchone()
 
 
-def reserve(db, tunnel_id, gateway_id, excluded):
+def reserve(db, tunnel_id, gateway_id, excluded, *, requested=None):
     used = {row[0] for row in db.execute("SELECT listen_port FROM shared_tunnels WHERE gateway_id = ?", (gateway_id,))}
-    listen = next((number for number in PORTS if number not in used and number not in excluded), None)
+    options = (requested,) if requested is not None else PORTS
+    listen = next((number for number in options if number not in used and number not in excluded), None)
     if listen is not None:
         with db:
             db.execute("""

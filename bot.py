@@ -735,7 +735,7 @@ async def port_tunnel_menu(message, state, user_id):
         gateway_id = port_tunnel.gateway(ADMIN_DB)
         row = port_tunnel_source(gateway_id)
         gateway = f"\nورودی مشترک: {server_label(*row[:3])}" if row else "\nهنوز سرور ورودی انتخاب نشده."
-        text = "🔀 مدیریت پورت تانل اشتراکی" + gateway + "\nبازهٔ پورت‌های ورودی TCP: 20000–20999"
+        text = "🔀 مدیریت پورت تانل اشتراکی" + gateway + "\nبازهٔ انتخاب خودکار TCP: 20000–20999"
         buttons = [
             [("➕ افزودن سرور جدید", "add_gateway"), ("🖥 انتخاب سرور ورودی", "gateway")],
             [("📋 همهٔ درخواست‌ها و تانل‌ها", "list")],
@@ -813,13 +813,18 @@ async def port_tunnel_detail(message, state, row):
     text = f"تانل #{tunnel_id}\nمقصد: {port_tunnel.endpoint(target, target_port)}\nوضعیت: {TUNNEL_STATUSES[status]}"
     if state["admin"]:
         text += f"\nآیدی کاربر: {user_id}"
+    requested = port_tunnel.requested_port(ADMIN_DB, tunnel_id)
     if entry:
         text += f"\nورودی کانفیگ: {entry}"
+    elif requested is not None:
+        text += f"\nپورت ورودی درخواستی: {requested}"
     buttons = [[("⬅️ فهرست", "list")]]
     if status in {"active", "disabled"}:
         buttons.insert(0, [("📊 حجم ارسالی", "stats")])
     if status == "active":
         buttons[0].append(("🧪 تست اتصال", "test"))
+    if status in {"active", "disabled"} and not state["admin"]:
+        buttons.insert(-1, [("🔢 درخواست پورت دیگر", "other_port")])
     buttons.insert(-1, [("🗑 حذف تانل", "delete")])
     if state["admin"]:
         if status in {"pending", "provisioning", "disabled"}:
@@ -847,12 +852,19 @@ async def provision_shared_tunnel(message, row):
     if source[3] is None and not os.getenv("SSH_KEY_PATH"):
         await message.reply_text("اطلاعات ورود SSH سرور ورودی در دسترس نیست.")
         return
+    requested = port_tunnel.requested_port(ADMIN_DB, tunnel_id)
+    if requested == source[1]:
+        await message.reply_text("پورت درخواستی همان پورت SSH سرور ورودی است. یک پورت دیگر انتخاب کن.")
+        return
     excluded = set()
     for _ in range(5):
         if listen is None:
-            listen = port_tunnel.reserve(ADMIN_DB, tunnel_id, gateway_id, excluded)
+            listen = port_tunnel.reserve(ADMIN_DB, tunnel_id, gateway_id, excluded, requested=requested)
             if listen is None:
-                await message.reply_text("پورت آزادی در بازهٔ تانل اشتراکی باقی نمانده.")
+                await message.reply_text(
+                    "پورت درخواستی قبلاً به تانل دیگری اختصاص داده شده است."
+                    if requested is not None else "پورت آزادی در بازهٔ انتخاب خودکار باقی نمانده."
+                )
                 return
         row = port_tunnel.get(ADMIN_DB, tunnel_id)
         code, output = await asyncio.to_thread(run_shared_tunnel, row, source, "install")
@@ -868,6 +880,9 @@ async def provision_shared_tunnel(message, row):
         listen = None
         with ADMIN_DB:
             ADMIN_DB.execute("UPDATE shared_tunnels SET listen_port = NULL WHERE id = ?", (tunnel_id,))
+        if requested is not None:
+            await message.reply_text("پورت درخواستی روی سرور ورودی اشغال است. برای یک پورت دیگر درخواست بده.")
+            return
     await message.reply_text("پنج پورت بررسی‌شده روی سرور اشغال بودند. بازهٔ ورودی سرور را بررسی کن.")
 
 
@@ -899,10 +914,14 @@ async def port_tunnel_button(update, context):
         context.user_data["action"] = "add_tunnel_gateway"
         await ask_address(message)
         return
+    if action == "auto_port" and not admin and state.get("step") == "listen_port":
+        await submit_port_tunnel(message, state, user_id)
+        return
     if action == "new" and not admin:
         if not port_tunnel_source(port_tunnel.gateway(ADMIN_DB)):
             await message.reply_text("مدیر هنوز سرور ورودی را تنظیم نکرده.")
             return
+        state.pop("gateway_id", None)
         state.update(step="target", nonce=None)
         await message.reply_text("IP عمومی نود خودت را بفرست.")
         return
@@ -948,7 +967,11 @@ async def port_tunnel_button(update, context):
     row = port_tunnel.get(ADMIN_DB, state["tunnel_id"])
     if not row or (not admin and row[1] != user_id):
         return
-    tunnel_id, _, _, _, status, gateway_id, _, _, _ = row
+    tunnel_id, _, target, target_port, status, gateway_id, _, _, _ = row
+    if action == "other_port" and not admin and status in {"active", "disabled"} and state["step"] == "detail":
+        state.update(step="listen_port", target=target, target_port=target_port, gateway_id=gateway_id, nonce=None)
+        await message.reply_text("پورت ورودی جدید را بفرست. یک درخواست جدا برای همین مقصد ثبت می‌شود.")
+        return
     if state["step"] == "detail" and (action == "delete" or (
         admin and action in {"approve", "disable", "reject"}
     )):
@@ -1030,6 +1053,14 @@ async def port_tunnel_button(update, context):
     await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
 
 
+async def submit_port_tunnel(message, state, user_id, requested=None):
+    tunnel_id = port_tunnel.add(
+        ADMIN_DB, user_id, state["target"], state["target_port"], requested=requested, gateway_id=state.get("gateway_id"),
+    )
+    await message.reply_text("درخواست ثبت شد. بعد از تأیید مدیر، آدرس ورودی در «تانل‌های من» نمایش داده می‌شود.")
+    await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
+
+
 async def port_tunnel_text(update, context):
     message = update.message
     state = context.user_data["port_tunnel"]
@@ -1047,10 +1078,14 @@ async def port_tunnel_text(update, context):
     except ValueError:
         await message.reply_text("شمارهٔ پورت را از ۱ تا ۶۵۵۳۵ بفرست.")
         return
-    user_id = update.effective_user.id
-    tunnel_id = port_tunnel.add(ADMIN_DB, user_id, state["target"], target_port)
-    await message.reply_text("درخواست ثبت شد. بعد از تأیید مدیر، آدرس ورودی در «تانل‌های من» نمایش داده می‌شود.")
-    await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, tunnel_id))
+    if state["step"] == "target_port":
+        state.update(step="listen_port", target_port=target_port)
+        await message.reply_text(
+            "پورت ورودی کانفیگ روی سرور مشترک را بفرست، مثلاً 8443.",
+            reply_markup=nonce_keyboard(state, [[("انتخاب خودکار پورت", "auto_port")]], "pt"),
+        )
+        return
+    await submit_port_tunnel(message, state, update.effective_user.id, target_port)
 
 
 async def config_rename_button(update, context):
@@ -6977,7 +7012,7 @@ async def handle_text(update, context):
     if state.get("doprax", {}).get("step") in {"key", "name"}:
         await doprax_text(update, context)
         return
-    if state.get("port_tunnel", {}).get("step") in {"target", "target_port"}:
+    if state.get("port_tunnel", {}).get("step") in {"target", "target_port", "listen_port"}:
         await port_tunnel_text(update, context)
         return
     if "config_rename" in state:
@@ -7212,7 +7247,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
-        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
+        pattern=r"^(?:port_tunnel|pt_admin|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
