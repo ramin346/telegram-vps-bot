@@ -563,10 +563,20 @@ async def doprax_menu(message):
     ]))
 
 
+def datacenter_server_label(name, status, address):
+    if not address:
+        return f"{name} · {status}"[:64]
+    suffix = f" · {address}"
+    return (f"{str(name)[:min(24, 64 - len(suffix))]}{suffix} · {status}")[:64]
+
+
 async def doprax_show_list(message, state, token, page=1):
     rows, has_next = await doprax.instances(token, page)
     state.update(step="instances", choices=[row[0] for row in rows], page=page)
-    keyboard = [[(f"{name} · {status}"[:64], f"pick:{i}")] for i, (_, name, status) in enumerate(rows)]
+    keyboard = [
+        [(datacenter_server_label(name, status, address), f"pick:{i}")]
+        for i, (_, name, status, address) in enumerate(rows)
+    ]
     pages = []
     if page > 1:
         pages.append(("⬅️ قبلی", f"list:{page - 1}"))
@@ -851,7 +861,10 @@ async def nocthost_button(update, context):
         elif action == "list":
             servers = (await nocthost.request(token, "GET", "/servers"))["servers"]
             await nocthost_picker(message, state, "instances", [
-                (vm["id"], f"{vm.get('label') or vm['id']} · {vm.get('status', '—')}") for vm in servers
+                (vm["id"], datacenter_server_label(
+                    vm.get("label") or vm["id"], vm.get("status", "—"),
+                    cloud_saved.public_address([vm.get("ipv4"), (vm.get("nat") or {}).get("ipv4"), vm.get("ipv6")]),
+                )) for vm in servers
             ], "سرور NoctHost را انتخاب کن.")
         elif action == "new":
             pricing = await nocthost.request(token, "GET", "/pricing")
@@ -3070,7 +3083,7 @@ async def kamatera_button(update, context):
         if action == "km:servers":
             servers = await kamatera.list_servers(token)
             state["kamatera_servers"] = {"servers": servers}
-            await show_kamatera_servers(message, state["kamatera_servers"])
+            await show_kamatera_servers(message, state["kamatera_servers"], bearer=token)
             return
         if action == "km:status":
             if not account[1]:
@@ -3254,12 +3267,26 @@ def kamatera_controls(state, rows):
     ])
 
 
-async def show_kamatera_servers(message, state, page=0):
+async def show_kamatera_servers(message, state, page=0, *, bearer):
     servers = state["servers"]
     offset = page * 8
+    visible = servers[offset:offset + 8]
+
+    async def server_address(row):
+        address = cloud_saved.instance_address("kamatera", row)
+        if address:
+            return address
+        try:
+            detail = await kamatera.server_details(bearer, row["id"])
+        except kamatera.APIError:
+            return None
+        return cloud_saved.instance_address("kamatera", detail)
+
+    addresses = await asyncio.gather(*(server_address(row) for row in visible))
     rows = [
-        [(f"{row.get('name') or row['id']} · {POWER_STATUS.get(row.get('power'), 'نامشخص')}"[:64], f"detail:{index}")]
-        for index, row in enumerate(servers[offset:offset + 8], offset)
+        [(datacenter_server_label(row.get("name") or row["id"],
+                                  POWER_STATUS.get(row.get("power"), "نامشخص"), address), f"detail:{index}")]
+        for index, (row, address) in enumerate(zip(visible, addresses), offset)
     ]
     navigation = []
     if page:
@@ -3306,7 +3333,11 @@ async def kamatera_server_button(update, context):
     await query.answer()
     message = query.message
     if action == "page":
-        await show_kamatera_servers(message, state, int(value))
+        try:
+            bearer = await kamatera_token(update.effective_user.id)
+            await show_kamatera_servers(message, state, int(value), bearer=bearer)
+        except (kamatera.APIError, InvalidToken):
+            await message.reply_text("دریافت فهرست سرورهای کاماترا ناموفق بود.")
         return
     index = int(value) if action == "detail" else state["selected"]
     server = state["servers"][index]
@@ -3575,7 +3606,13 @@ async def aws_show_instance(message, state, instance):
 async def aws_list(message, state, call):
     rows = await call(aws_ec2.instances)
     await aws_picker(message, state, "instances", [
-        (row["InstanceId"], f"{aws_ec2.name(row)} · {row['State']['Name']} · {row.get('PublicIpAddress', '—')}")
+        (row["InstanceId"], datacenter_server_label(
+            aws_ec2.name(row), row["State"]["Name"], cloud_saved.public_address([
+                row.get("PublicIpAddress"), row.get("Ipv6Address"),
+                *(item.get("Ipv6Address") for interface in row.get("NetworkInterfaces", [])
+                  for item in interface.get("Ipv6Addresses", [])),
+            ]),
+        ))
         for row in rows
     ], f"سرورهای EC2 در {state['region']}")
 
@@ -4368,7 +4405,10 @@ async def linode_button(update, context):
             else:
                 rows = await linode.catalog("/linode/instances", token)
                 state.update(step="servers", choices=[
-                    (row["id"], f"{row.get('label') or row['id']} · {row.get('status', '—')}") for row in rows
+                    (row["id"], datacenter_server_label(
+                        row.get("label") or row["id"], row.get("status", "—"),
+                        cloud_saved.instance_address("linode", row),
+                    )) for row in rows
                 ])
             context.user_data["linode"] = state
             await show_linode_picker(message, state)
@@ -4943,7 +4983,10 @@ async def hetzner_button(update, context):
         elif action == "list":
             servers = await hetzner.catalog(token, "servers")
             state.update(step="servers", choices=[
-                (row["id"], f"{row.get('name') or row['id']} · {row.get('status', '—')}") for row in servers
+                (row["id"], datacenter_server_label(
+                    row.get("name") or row["id"], row.get("status", "—"),
+                    cloud_saved.instance_address("hetzner", row),
+                )) for row in servers
             ])
         elif action.startswith("pick:"):
             await hetzner_pick(message, state, token, int(action.split(":")[1]))
@@ -6044,8 +6087,10 @@ async def vultr_button(update, context):
         elif action in {"vu:list", "list"}:
             rows = await vultr.catalog("/instances", "instances", token)
             state.update(step="servers", choices=[
-                (row["id"], f"{row.get('label') or row['id']} · {row.get('power_status') or row.get('status', '—')}")
-                for row in rows
+                (row["id"], datacenter_server_label(
+                    row.get("label") or row["id"], row.get("power_status") or row.get("status", "—"),
+                    cloud_saved.instance_address("vultr", row),
+                )) for row in rows
             ])
             await vultr_picker(message, state)
         elif action.startswith(("page:", "pick:")):
@@ -6899,7 +6944,10 @@ async def cherry_button(update, context):
 async def cherry_list_servers(message, state, token):
     rows = await cherry.catalog(f"/projects/{state['project']}/servers", token)
     state.update(step="servers", choices=[
-        (row["id"], f"{row.get('hostname') or row.get('name') or row['id']} · {row.get('status', '—')}") for row in rows
+        (row["id"], datacenter_server_label(
+            row.get("hostname") or row.get("name") or row["id"], row.get("status", "—"),
+            cloud_saved.instance_address("cherry", row),
+        )) for row in rows
     ])
     await cherry_picker(message, state)
 

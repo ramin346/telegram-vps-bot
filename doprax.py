@@ -1,8 +1,11 @@
 """Doprax API adapter."""
 
+import asyncio
 from uuid import UUID
 
 import httpx
+
+from cloud_saved import public_address
 
 BASE = "https://www.doprax.com"
 OPERATIONS = {"start": "روشن‌کردن", "stop": "خاموش‌کردن", "reboot": "راه‌اندازی مجدد", "delete": "حذف دائمی"}
@@ -67,11 +70,21 @@ async def instances(token, page):
                         if isinstance(entries.get(key), list)), None)
     if not isinstance(entries, list):
         raise APIError("فهرست سرورهای Doprax قابل خواندن نبود.")
-    rows = []
-    for entry in entries:
+    async def summarize(entry):
         item = entry.get("service", entry)
-        rows.append((service_id(item.get("service_id")), str(item.get("name") or item["service_id"]),
-                     str(item.get("status") or "—")))
+        instance = service_id(item.get("service_id"))
+        net = entry.get("access") or item.get("access") or {}
+        address = public_address([net.get("public_ipv4"), net.get("public_ipv6"),
+                                  item.get("public_ipv4"), item.get("public_ipv6")])
+        if not address:
+            try:
+                net = (await details(token, instance)).get("access") or {}
+            except APIError:
+                net = {}
+            address = public_address([net.get("public_ipv4"), net.get("public_ipv6")])
+        return (instance, str(item.get("name") or instance), str(item.get("status") or "—"), address)
+
+    rows = await asyncio.gather(*(summarize(entry) for entry in entries))
     meta = result.get("meta") or {}
     return rows, bool(meta.get("has_next") or (meta.get("pagination") or {}).get("next")
                       or (result.get("pagination") or {}).get("next"))
