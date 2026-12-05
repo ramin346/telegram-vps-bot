@@ -1650,7 +1650,7 @@ async def start(update, context):
     if private_admin(update):
         navigation.reset(update.effective_chat.id)
         clear(context)
-        await update.message.reply_text("عملیات سرور را انتخاب کن.", reply_markup=menu(private_operator(update)))
+        await update.message.reply_text("Hermes Agent | هرمس ایجنت\nعملیات سرور را انتخاب کن.", reply_markup=menu(private_operator(update)))
     elif update.effective_chat.type == "private":
         clear(context)
         user_id = update.effective_user.id
