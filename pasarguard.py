@@ -157,6 +157,16 @@ class Panel:
     async def hosts(self):
         return await self.request("GET", "hosts")
 
+    async def replace_host_address(self, host_id, old, new):
+        path = f"host/{host_id}"
+        host = await self.request("GET", path)
+        addresses = host.get("address") or []
+        if old not in addresses:
+            return False
+        updated = list(dict.fromkeys(new if address == old else address for address in addresses))
+        await self.request("PUT", path, json={**host, "address": updated})
+        return True
+
     @staticmethod
     def host_exists(remark, ip, inbound, hosts):
         for host in hosts:

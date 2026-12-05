@@ -3912,6 +3912,8 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     page = min(page, max(0, (len(nodes) - 1) // size))
     offset = page * size
     nonce = secrets.token_hex(8)
+    for key in ("replace_source", "replace_choices", "replace_target", "replace_ids", "confirm_id"):
+        state.pop(key, None)
     state.update(nonce=nonce, page=page, visible={
         node["id"]: (node["name"], node["address"]) for node in nodes[offset:offset + size]
     })
@@ -3923,7 +3925,7 @@ async def show_disconnected_nodes(message, state, panel, page=0):
             reply_markup=InlineKeyboardMarkup([[
                 colored_button("🔄 اتصال مجدد", f"pn:{nonce}:reconnect:{node_id}"),
                 colored_button("🗑 حذف نود", f"pn:{nonce}:delete:{node_id}", "danger"),
-            ]]),
+            ], [colored_button("🔁 جایگزینی هاست", f"pn:{nonce}:replace:{node_id}")]]),
         )
     controls = []
     if page:
@@ -3935,6 +3937,85 @@ async def show_disconnected_nodes(message, state, panel, page=0):
                  InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")])
     text = f"نودهای قطع یا غیرفعال: {len(nodes)}" if nodes else "نود قطع یا غیرفعالی پیدا نشد."
     await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_host_replacement_nodes(message, state, panel, page=0):
+    source_id = state["replace_source"]
+    old = state["visible"][source_id][1]
+    nodes = sorted(
+        (node for node in await panel.nodes()
+         if node["status"] == "connected" and node["address"] and node["address"] != old),
+        key=lambda node: (node["name"].casefold(), node["id"]),
+    )
+    size = 8
+    page = min(page, max(0, (len(nodes) - 1) // size))
+    choices = nodes[page * size:(page + 1) * size]
+    nonce = state["nonce"] = secrets.token_hex(8)
+    state["replace_choices"] = {node["id"]: node["address"] for node in choices}
+    rows = [[InlineKeyboardButton(
+        f"{node['name']} · {node['address']}"[:64], callback_data=f"pn:{nonce}:target:{node['id']}",
+    )] for node in choices]
+    controls = []
+    if page:
+        controls.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"pn:{nonce}:targets:{page - 1}"))
+    if (page + 1) * size < len(nodes):
+        controls.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"pn:{nonce}:targets:{page + 1}"))
+    if controls:
+        rows.append(controls)
+    rows.append([InlineKeyboardButton("⬅️ نودهای قطع", callback_data=f"pn:{nonce}:page:{state['page']}")])
+    await message.reply_text(
+        f"نود وصل را برای جایگزینی آدرس {old} انتخاب کن." if choices else "نود وصل با آدرس متفاوت پیدا نشد.",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def handle_host_replacement(message, state, panel, action, value):
+    if action == "targets":
+        await show_host_replacement_nodes(message, state, panel, value)
+        return
+    if action == "target":
+        expected = state.get("replace_choices", {}).get(value)
+    else:
+        selected = state.get("replace_target")
+        expected = selected[1] if selected and selected[0] == value else None
+    if not expected:
+        return
+    source_id = state["replace_source"]
+    source = await panel.request("GET", f"node/{source_id}")
+    target = await panel.request("GET", f"node/{value}")
+    old = state["visible"][source_id][1]
+    if (source["status"] not in PANEL_DISCONNECTED_STATES or source["address"] != old
+            or target["status"] != "connected" or target["address"] != expected or old == expected):
+        raise pasarguard.PanelError("آدرس یا وضعیت نودها تغییر کرده است. فهرست را تازه‌سازی کن.")
+    hosts = [host for host in await panel.hosts() if old in (host.get("address") or [])]
+    ids = {host["id"] for host in hosts}
+    if not ids:
+        raise pasarguard.PanelError("هاستی با آدرس این نود قطع پیدا نشد.")
+    if action == "target":
+        nonce = state["nonce"] = secrets.token_hex(8)
+        state.update(replace_target=(value, expected), replace_ids=sorted(ids), replace_choices={})
+        await message.reply_text(
+            f"آدرس {old} در {len(ids)} هاست با {expected} جایگزین شود؟"
+            f"\nنود مقصد: {target['name'][:120]}",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ تأیید جایگزینی", callback_data=f"pn:{nonce}:apply:{value}"),
+                InlineKeyboardButton("انصراف", callback_data=f"pn:{nonce}:targets:0"),
+            ]]),
+        )
+        return
+    state.pop("nonce", None)
+    if ids != set(state["replace_ids"]):
+        raise pasarguard.PanelError("فهرست هاست‌های منطبق تغییر کرده است. دوباره جایگزینی را بررسی کن.")
+    updated = 0
+    for host_id in sorted(ids):
+        try:
+            updated += await panel.replace_host_address(host_id, old, expected)
+        except pasarguard.PanelError as error:
+            await message.reply_text(f"تغییر {updated} از {len(ids)} هاست تأیید شد. {error}")
+            break
+    else:
+        await message.reply_text(f"✅ آدرس {expected} در {updated} از {len(ids)} هاست جایگزین شد.")
+    await show_disconnected_nodes(message, state, panel, state["page"])
 
 
 async def disconnected_nodes_button(update, context):
@@ -3961,11 +4042,19 @@ async def disconnected_nodes_button(update, context):
             if action == "page":
                 await show_disconnected_nodes(message, state, panel, value)
                 return
+            if action in {"targets", "target", "apply"}:
+                if "replace_source" in state:
+                    await handle_host_replacement(message, state, panel, action, value)
+                return
             if value not in state["visible"] or (action == "confirm" and value != state.get("confirm_id")):
                 return
             node = await panel.request("GET", f"node/{value}")
             if (node["name"], node["address"]) != state["visible"][value] or node["status"] not in PANEL_DISCONNECTED_STATES:
                 raise pasarguard.PanelError("وضعیت یا مشخصات نود تغییر کرده است. فهرست را تازه‌سازی کن.")
+            if action == "replace":
+                state["replace_source"] = value
+                await show_host_replacement_nodes(message, state, panel)
+                return
             if action == "delete":
                 nonce = state["nonce"] = secrets.token_hex(8)
                 state["confirm_id"] = value
@@ -7730,7 +7819,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
     add(CallbackQueryHandler(
         disconnected_nodes_button,
-        pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm):[0-9]{1,19})$",
+        pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm|replace|targets|target|apply):[0-9]{1,19})$",
     ))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
