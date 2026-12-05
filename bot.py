@@ -214,24 +214,30 @@ def install_node(client, sudo):
     return 0, (key, cert.group()), None
 
 
-def update_checkout():
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=ROOT, check=True, capture_output=True, text=True,
+async def update_checkout(progress):
+    async def git(*args):
+        result = await asyncio.to_thread(
+            subprocess.run, ["git", *args], cwd=ROOT, check=True, capture_output=True, text=True,
             timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        ).stdout.strip()
+        )
+        return result.stdout.strip()
 
-    if git("status", "--porcelain"):
+    if await git("status", "--porcelain"):
         raise ValueError("Checkout is dirty")
-    old = git("rev-parse", "HEAD")
-    tracking = git("rev-parse", "--symbolic-full-name", "@{upstream}")
+    old = await git("rev-parse", "HEAD")
+    tracking = await git("rev-parse", "--symbolic-full-name", "@{upstream}")
     if not tracking.startswith("refs/remotes/origin/"):
         raise ValueError("The current branch must track origin")
-    git("fetch", "--", "origin")
-    upstream = git("rev-parse", tracking)
-    compile(git("show", f"{upstream}:bot.py"), "bot.py", "exec")
-    git("merge", "--ff-only", upstream)
-    return old != git("rev-parse", "HEAD")
+    await progress(25, "در حال دریافت نسخه از گیت‌هاب")
+    await git("fetch", "--", "origin")
+    upstream = await git("rev-parse", tracking)
+    await progress(50, "در حال بررسی نسخهٔ دریافت‌شده")
+    compile(await git("show", f"{upstream}:bot.py"), "bot.py", "exec")
+    if old != upstream:
+        await progress(75, "در حال اعمال نسخهٔ جدید")
+    await git("merge", "--ff-only", upstream)
+    current = await git("rev-parse", "HEAD")
+    return current if old != current else None
 
 
 def load_admins():
@@ -241,6 +247,12 @@ def load_admins():
     db.execute("PRAGMA foreign_keys = ON")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS bot_update_progress (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, revision TEXT NOT NULL
+            )
+        """)
     return db, {row[0] for row in db.execute("SELECT user_id FROM admins")}
 
 
@@ -1928,21 +1940,65 @@ async def totp_text(update, context):
         await totp_sharing_menu(message, state, account_id, row[2])
 
 
+def update_progress_text(percent, stage):
+    filled = percent // 10
+    return f"🔄 آپدیت ربات · {percent}٪\n{'█' * filled}{'░' * (10 - filled)}\n{stage}"
+
+
+async def finish_bot_update(context):
+    chat_id, message_id, expected = context.job.data
+    text = update_progress_text(100, "✅ نسخهٔ جدید ربات اجرا شد.")
+    if context.bot_data["update_startup_revision"] != expected:
+        text = "⚠️ راه‌اندازی نسخهٔ مورد انتظار تأیید نشد."
+    try:
+        try:
+            await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+        except BadRequest as error:
+            if "message is not modified" not in str(error).lower():
+                await context.bot.send_message(chat_id=chat_id, text=text)
+    except Forbidden:
+        pass
+    except TelegramError:
+        return
+    with ADMIN_DB:
+        ADMIN_DB.execute(
+            "DELETE FROM bot_update_progress WHERE id = 1 AND chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+    context.job.schedule_removal()
+
+
 async def update_bot(message, context):
     clear(context)
     if os.getenv("ENABLE_UPDATE") != "1":
         await message.reply_text("آپدیت در تنظیمات سرویس فعال نشده است.")
         return
+    progress_message = await message.reply_text(update_progress_text(0, "در حال بررسی وضعیت ربات"))
+    percent = 0
+
+    async def progress(value, stage):
+        nonlocal percent
+        percent = value
+        try:
+            await progress_message.edit_text(update_progress_text(percent, stage))
+        except TelegramError:
+            pass
+
     try:
-        changed = await asyncio.to_thread(update_checkout)
+        revision = await update_checkout(progress)
     except (ValueError, SyntaxError, OSError, subprocess.SubprocessError):
-        await message.reply_text("آپدیت انجام نشد. وضعیت Git، دسترسی origin و شاخهٔ پیگیری‌شده را بررسی کن.")
+        await progress(percent, "❌ آپدیت ناموفق بود. وضعیت Git، دسترسی origin و شاخه را بررسی کن.")
         return
-    if not changed:
-        await message.reply_text("ربات به‌روز است.")
+    if not revision:
+        await progress(100, "✅ ربات از قبل به‌روز است.")
         return
+    with ADMIN_DB:
+        ADMIN_DB.execute(
+            "INSERT OR REPLACE INTO bot_update_progress VALUES (1, ?, ?, ?)",
+            (progress_message.chat_id, progress_message.message_id, revision),
+        )
     try:
-        await message.reply_text("نسخهٔ جدید دریافت شد. سرویس دوباره راه‌اندازی می‌شود.")
+        await progress(90, "نسخهٔ جدید اعمال شد. منتظر راه‌اندازی دوبارهٔ ربات…")
     finally:
         context.application.stop_running()
 
@@ -7883,4 +7939,17 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(resource_watch_job, interval=60, first=25)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
+    pending_update = ADMIN_DB.execute(
+        "SELECT chat_id, message_id, revision FROM bot_update_progress WHERE id = 1",
+    ).fetchone()
+    if pending_update:
+        try:
+            startup_revision = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            startup_revision = None
+        application.bot_data["update_startup_revision"] = startup_revision
+        application.job_queue.run_repeating(finish_bot_update, interval=20, first=1, data=pending_update)
     application.run_polling(drop_pending_updates=True, allowed_updates=["message", "callback_query"])
