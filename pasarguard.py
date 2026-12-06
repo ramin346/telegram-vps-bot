@@ -127,24 +127,45 @@ class Panel:
             raise PanelError("نودی با همین آدرس یا نام و تنظیمات متفاوت در پنل وجود دارد.")
         await self.request("POST", "node", json=node)
 
-    async def recent_node_usage(self):
+    async def usage_window(self):
         end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         start = end - timedelta(hours=6)
         data = await self.request("GET", "node/usage", params={
             "start": start.isoformat(), "end": end.isoformat(), "period": "minute", "group_by_node": "true",
         })
-        stats = data["stats"]
+        return start, end, data["stats"]
+
+    @staticmethod
+    def usage_totals(stats, node_id):
+        buckets = stats.get(str(node_id))
+        if not buckets:
+            return None
+        return sum(bucket["uplink"] for bucket in buckets), sum(bucket["downlink"] for bucket in buckets)
+
+    async def recent_node_usage(self):
+        start, end, stats = await self.usage_window()
         rows = []
         missing = 0
         for node in await self.nodes():
-            buckets = stats.get(str(node["id"]))
-            if not buckets:
+            totals = self.usage_totals(stats, node["id"])
+            if totals is None:
                 missing += 1
                 continue
-            uplink = sum(bucket["uplink"] for bucket in buckets)
-            downlink = sum(bucket["downlink"] for bucket in buckets)
-            rows.append((node["name"], node["address"], uplink + downlink))
+            rows.append((node["name"], node["address"], sum(totals)))
         return start, end, rows, missing
+
+    async def recent_ip_usage(self, address):
+        nodes = []
+        for node in await self.nodes():
+            try:
+                if ip_address(node["address"]) == address:
+                    nodes.append(node)
+            except ValueError:
+                continue
+        if not nodes:
+            return None
+        start, end, stats = await self.usage_window()
+        return start, end, [(node, self.usage_totals(stats, node["id"])) for node in nodes]
 
     async def nodes(self):
         nodes = []
