@@ -5476,7 +5476,13 @@ def cf_keyboard(state, rows):
 
 async def cf_picker(message, state, page=0):
     prompt = f"حساب {state['account_name']} · دامنه را انتخاب کن." if state["step"] == "zones" else f"ساب‌دامنه‌های {state['zone']['name']} را انتخاب کن."
-    await show_cloud_picker(message, state, page, prompt, "cp", "منوی Cloudflare", "cloudflare")
+    address = state.get("record_search_ip") if state["step"] == "records" else None
+    if address:
+        prompt = f"ساب‌دامنه‌های {state['zone']['name']} با IP {address}"
+    await show_cloud_picker(
+        message, state, page, prompt, "cp", "منوی Cloudflare", "cloudflare",
+        empty_prompt=f"ساب‌دامنه‌ای با IP {address} در این دامنه پیدا نشد." if address else "گزینه‌ای برای نمایش پیدا نشد.",
+    )
 
 
 async def cf_dns_menu(message, state):
@@ -5485,17 +5491,19 @@ async def cf_dns_menu(message, state):
         f"مدیریت DNS · {state['zone']['name']}\nحساب: {state['account_name']}",
         reply_markup=cf_keyboard(state, [
             [("➕ افزودن ساب‌دامنه", "add"), ("✏️ تغییر ساب‌دامنه", "edit_list")],
-            [("🔍 جست‌وجوی ساب‌دامنه", "search"), ("📋 نمایش ساب‌دامنه‌ها", "list")],
+            [("🔍 جست‌وجوی نام", "search"), ("🔎 جست‌وجو با IP", "search_ip")],
+            [("📋 نمایش ساب‌دامنه‌ها", "list")],
             [("🕒 برنامه‌های تعویض IP", "rot_list"), ("تغییر دامنه", "zones")],
             [("تغییر حساب", "accounts")],
         ]),
     )
 
 
-async def cf_list_records(message, state, token, search="", *, editable=False):
+async def cf_list_records(message, state, token, search="", *, editable=False, address=None):
     zone = state["zone"]
-    records = await cloudflare.records(token, zone["id"], search)
-    state.update(step="records", choices=[
+    records = (await cloudflare.records_by_ip(token, zone["id"], address) if address is not None
+               else await cloudflare.records(token, zone["id"], search))
+    state.update(step="records", record_search_ip=str(address) if address is not None else None, choices=[
         (row["id"], f"{row['name']} · {row['type']}")
         for row in records if cloudflare.is_subdomain(row["name"], zone["name"])
         and (not editable or row["type"] in cloudflare.HOST_TYPES)
@@ -5701,10 +5709,12 @@ async def cloudflare_button(update, context):
                     await cf_record_menu(message, state, token, value)
         elif action in {"list", "edit_list"}:
             await cf_list_records(message, state, token, editable=action == "edit_list")
-        elif action == "search":
-            state["step"] = "search"
+        elif action in {"search", "search_ip"}:
+            state["step"] = action
             state.pop("nonce", None)
-            await message.reply_text("تمام یا بخشی از نام ساب‌دامنه را بفرست. برای لغو /cancel را بزن.")
+            prompt = ("یک IPv4 یا IPv6 بفرست تا در دامنهٔ انتخاب‌شده جست‌وجو کنم." if action == "search_ip"
+                      else "تمام یا بخشی از نام ساب‌دامنه را بفرست. برای لغو /cancel را بزن.")
+            await message.reply_text(prompt)
         elif action == "dns":
             await cf_dns_menu(message, state)
         elif action == "add":
@@ -5823,19 +5833,30 @@ async def cloudflare_text(update, context):
     if step in {"rotation_delay", "rotation_ip"}:
         await cf_rotation_text(message, state, value)
         return
-    if step == "search":
-        if not value or len(value) > 253 or not value.isprintable():
+    if step in {"search", "search_ip"}:
+        address = None
+        if step == "search_ip":
+            try:
+                if "%" in value:
+                    raise ValueError()
+                address = ip_address(value)
+            except ValueError:
+                await message.reply_text("یک IPv4 یا IPv6 معتبر و بدون پورت بفرست.")
+                return
+        elif not value or len(value) > 253 or not value.isprintable():
             await message.reply_text("بخشی از نام ساب‌دامنه را در یک خط بفرست.")
             return
         try:
             token = cf_token(user_id, state["account_id"])
             if not token:
                 raise cloudflare.APIError()
-            try:
-                search = cloudflare.domain(value, wildcard=True)
-            except ValueError:
-                search = value
-            await cf_list_records(message, state, token, search)
+            search = ""
+            if address is None:
+                try:
+                    search = cloudflare.domain(value, wildcard=True)
+                except ValueError:
+                    search = value
+            await cf_list_records(message, state, token, search, address=address)
         except InvalidToken:
             await message.reply_text("توکن خوانده نشد. دوباره آن را ثبت کن.")
         except cloudflare.APIError as exc:
@@ -7944,7 +7965,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         cloudflare_button,
-        pattern=r"^(?:cloudflare|cf:(?:key|zones|add)|cp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|accounts|replace|zones|add_zone|zone_confirm|account_menu|list|edit_list|search|dns|add|type:(?:A|AAAA|CNAME|NS)|field:(?:name|content|proxied|ttl)|proxy:(?:on|off)|ttl:(?:1|60|300|600|1800|3600)|delete|confirm|rotate|rot_(?:next|review|confirm|list|refresh|now|cancel|delete|remove|replace|page:[0-9]{1,8})))$",
+        pattern=r"^(?:cloudflare|cf:(?:key|zones|add)|cp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|accounts|replace|zones|add_zone|zone_confirm|account_menu|list|edit_list|search|search_ip|dns|add|type:(?:A|AAAA|CNAME|NS)|field:(?:name|content|proxied|ttl)|proxy:(?:on|off)|ttl:(?:1|60|300|600|1800|3600)|delete|confirm|rotate|rot_(?:next|review|confirm|list|refresh|now|cancel|delete|remove|replace|page:[0-9]{1,8})))$",
     ))
     add(CallbackQueryHandler(
         hetzner_button,
