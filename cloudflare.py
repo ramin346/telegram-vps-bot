@@ -74,6 +74,19 @@ async def records(token, zone_id, search=""):
     return await collection(records_path(zone_id), token, 100, **filters)
 
 
+async def records_by_ip(token, zone_id, address):
+    kind = "A" if address.version == 4 else "AAAA"
+    rows = await collection(records_path(zone_id), token, 100, type=kind)
+    matches = []
+    for row in rows:
+        try:
+            if row["type"] == kind and ip_address(row["content"]) == address:
+                matches.append(row)
+        except (KeyError, ValueError):
+            continue
+    return matches
+
+
 async def record(token, zone_id, record_id):
     result = (await request("GET", records_path(zone_id, record_id), token)).get("result")
     if not isinstance(result, dict) or result.get("id") != record_id:
