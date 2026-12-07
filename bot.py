@@ -3878,7 +3878,7 @@ def panel_menu():
         [InlineKeyboardButton("🔌 نودهای قطع", callback_data="pg:disconnected")],
         [InlineKeyboardButton("📉 کم‌مصرف‌ترین نودها", callback_data="pg:usage-low"),
          InlineKeyboardButton("📈 پرمصرف‌ترین نودها", callback_data="pg:usage-high")],
-        [InlineKeyboardButton("🔎 مصرف ۶ ساعته با IP", callback_data="pg:usage-ip")],
+        [InlineKeyboardButton("🔎 مصرف نود با IP", callback_data="pg:usage-ip")],
         [InlineKeyboardButton("🎯 اینباند پیش‌فرض Host نودها", callback_data="pg:default")],
         [InlineKeyboardButton("🔀 تغییر اینباند Host موجود", callback_data="pg:hosts")],
     ])
@@ -4059,6 +4059,18 @@ def panel_usage_size(total):
     return f"{total / 1024:.1f} KiB" if total >= 1024 else f"{total} B"
 
 
+PANEL_USAGE_HOURS = {3: "۳", 6: "۶", 24: "۲۴"}
+
+
+def panel_usage_period_keyboard(nonce):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{label} ساعت", callback_data=f"pg:usage-window:{nonce}:{hours}")
+         for hours, label in PANEL_USAGE_HOURS.items()],
+        [InlineKeyboardButton("🔎 IP دیگر", callback_data="pg:usage-ip"),
+         InlineKeyboardButton("⬅️ پاسارگارد", callback_data="pg")],
+    ])
+
+
 async def panel_ip_usage_text(update, context):
     message = update.message
     value = message.text.strip()
@@ -4069,19 +4081,26 @@ async def panel_ip_usage_text(update, context):
     except ValueError:
         await message.reply_text("یک IPv4 یا IPv6 معتبر و بدون پورت بفرست.")
         return
-    clear(context)
+    nonce = secrets.token_hex(8)
+    context.user_data["pasarguard"] = {"step": "usage_window", "usage_address": str(address), "usage_nonce": nonce}
+    await message.reply_text(f"بازهٔ مصرف {address} رو انتخاب کن.",
+                             reply_markup=panel_usage_period_keyboard(nonce))
+
+
+async def show_panel_ip_usage(message, user_id, address, hours, nonce):
+    markup = panel_usage_period_keyboard(nonce)
     try:
-        url, credentials, _, _ = pasarguard.account(ADMIN_DB, SERVER_CIPHER, update.effective_user.id)
+        url, credentials, _, _ = pasarguard.account(ADMIN_DB, SERVER_CIPHER, user_id)
         async with pasarguard.connect(url, credentials) as panel:
-            result = await panel.recent_ip_usage(address)
+            result = await panel.recent_ip_usage(address, hours)
         if result is None:
             await message.reply_text(f"نود وصل نیست. آدرس {address} در فهرست نودهای پنل پیدا نشد.",
-                                     reply_markup=panel_menu())
+                                     reply_markup=markup)
             return
         start, end, rows = result
         tehran = ZoneInfo("Asia/Tehran")
         period = " تا ".join(moment.astimezone(tehran).strftime("%m-%d %H:%M") for moment in (start, end))
-        heading = f"📊 مصرف ۶ ساعتهٔ {address}\n{period} به وقت تهران"
+        heading = f"📊 مصرف {PANEL_USAGE_HOURS[hours]} ساعتهٔ {address}\n{period} به وقت تهران"
         for index in range(0, len(rows), 8):
             lines = [heading]
             for node, totals in rows[index:index + 8]:
@@ -4095,10 +4114,10 @@ async def panel_ip_usage_text(update, context):
                     uplink, downlink = totals
                     lines.append(f"آپلود: {panel_usage_size(uplink)} · دانلود: {panel_usage_size(downlink)}"
                                  f"\nمجموع: {panel_usage_size(uplink + downlink)}")
-            await message.reply_text("\n".join(lines), reply_markup=panel_menu())
+            await message.reply_text("\n".join(lines), reply_markup=markup)
     except (pasarguard.PanelError, InvalidToken, KeyError, TypeError) as error:
         await message.reply_text(str(error) if isinstance(error, pasarguard.PanelError)
-                                 else "خواندن اطلاعات پنل ناموفق بود.", reply_markup=panel_menu())
+                                 else "خواندن اطلاعات پنل ناموفق بود.", reply_markup=markup)
 
 
 async def show_panel_node_usage(message, panel, *, highest):
@@ -4315,10 +4334,19 @@ async def panel_button(update, context):
     user_id = update.effective_user.id
     message = query.message
     action = query.data
+    if action.startswith("pg:usage-window:"):
+        _, _, nonce, raw_hours = action.split(":")
+        state = context.user_data.get("pasarguard", {})
+        hours = int(raw_hours)
+        if state.get("step") != "usage_window" or nonce != state.get("usage_nonce"):
+            await message.reply_text("این انتخاب منقضی شده. دوباره IP را بفرست.", reply_markup=panel_menu())
+            return
+        await show_panel_ip_usage(message, user_id, ip_address(state["usage_address"]), hours, nonce)
+        return
     if action == "pg:usage-ip":
         clear(context)
         context.user_data["pasarguard"] = {"step": "usage_ip"}
-        await message.reply_text("IP ثبت‌شدهٔ نود را بفرست تا مصرف ۶ ساعت گذشته را بررسی کنم.",
+        await message.reply_text("IP ثبت‌شدهٔ نود را بفرست تا بازهٔ مصرف را انتخاب کنی.",
                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ پاسارگارد", callback_data="pg")]]))
         return
     try:
@@ -8086,7 +8114,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
     add(CallbackQueryHandler(
         panel_button,
-        pattern=r"^(?:pg|pg:(?:key|default|hosts|usage-low|usage-high|usage-ip|(?:add|rename|address|nodeip):[a-f0-9]{24}|confirm:[a-f0-9]{24}(?::[a-f0-9]{16})?)|pgp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm))$",
+        pattern=r"^(?:pg|pg:(?:key|default|hosts|usage-low|usage-high|usage-ip|usage-window:[a-f0-9]{16}:(?:3|6|24)|(?:add|rename|address|nodeip):[a-f0-9]{24}|confirm:[a-f0-9]{24}(?::[a-f0-9]{16})?)|pgp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm))$",
     ))
     add(CallbackQueryHandler(
         cherry_button,

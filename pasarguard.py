@@ -127,9 +127,9 @@ class Panel:
             raise PanelError("نودی با همین آدرس یا نام و تنظیمات متفاوت در پنل وجود دارد.")
         await self.request("POST", "node", json=node)
 
-    async def usage_window(self):
+    async def usage_window(self, hours=6):
         end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-        start = end - timedelta(hours=6)
+        start = end - timedelta(hours=hours)
         data = await self.request("GET", "node/usage", params={
             "start": start.isoformat(), "end": end.isoformat(), "period": "minute", "group_by_node": "true",
         })
@@ -154,7 +154,7 @@ class Panel:
             rows.append((node["name"], node["address"], sum(totals)))
         return start, end, rows, missing
 
-    async def recent_ip_usage(self, address):
+    async def recent_ip_usage(self, address, hours=6):
         nodes = []
         for node in await self.nodes():
             try:
@@ -164,7 +164,7 @@ class Panel:
                 continue
         if not nodes:
             return None
-        start, end, stats = await self.usage_window()
+        start, end, stats = await self.usage_window(hours)
         return start, end, [(node, self.usage_totals(stats, node["id"])) for node in nodes]
 
     async def nodes(self):
