@@ -2320,9 +2320,7 @@ async def server_button(update, context):
         await login_saved_server(update, context, secret)
 
 
-async def show_sudoku_servers(update, context, page=0, *, expires):
-    query = update.callback_query
-    user_id = update.effective_user.id
+async def show_sudoku_servers(message, context, user_id, page=0, *, expires):
     rows = ADMIN_DB.execute(
         """
         SELECT s.id, s.host, s.port, s.username, n.name FROM servers s
@@ -2349,10 +2347,11 @@ async def show_sudoku_servers(update, context, page=0, *, expires):
         paging.append(InlineKeyboardButton("بعدی", callback_data=f"sd:{token}:page:{page + 1}"))
     if paging:
         keyboard.append(paging)
+    keyboard.append([InlineKeyboardButton("➕ افزودن سرور جدید", callback_data="sudoku_add_server")])
     keyboard.append([InlineKeyboardButton("بازگشت", callback_data="cancel")])
-    await query.message.reply_text(
+    await message.reply_text(
         "روی سرور آزمایشی بزن تا نصب شروع شود. پورت 8443/TCP، بدون WARP."
-        if rows else "سروری در این صفحه نیست. اگر فهرست خالی است، اول یک VPS را در ربات ذخیره کن.",
+        if rows else "سروری در این صفحه نیست. برای ثبت VPS از دکمهٔ افزودن سرور جدید استفاده کن.",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
@@ -2362,10 +2361,16 @@ async def sudoku_button(update, context):
     if not private_operator(update):
         await query.answer("فقط صاحب ربات به نصب Sudoku دسترسی دارد.")
         return
+    if query.data == "sudoku_add_server":
+        clear(context)
+        context.user_data["action"] = "add_sudoku_server"
+        await query.answer()
+        await ask_address(query.message)
+        return
     if query.data == "sudoku_install":
         clear(context)
         await query.answer()
-        await show_sudoku_servers(update, context, expires=time.monotonic() + sudoku_install.PICKER_TTL)
+        await show_sudoku_servers(query.message, context, update.effective_user.id, expires=time.monotonic() + sudoku_install.PICKER_TTL)
         return
 
     _, token, action, value = query.data.split(":")
@@ -2378,7 +2383,7 @@ async def sudoku_button(update, context):
     if action == "page":
         state.pop("sudoku_picker", None)
         await query.answer()
-        await show_sudoku_servers(update, context, number, expires=pending["expires"])
+        await show_sudoku_servers(query.message, context, update.effective_user.id, number, expires=pending["expires"])
         return
     user_id = update.effective_user.id
     row = ADMIN_DB.execute(
@@ -8370,6 +8375,19 @@ async def login_server(update, context, password, remember=True, *, pkey=None, k
     except (paramiko.SSHException, ValueError):
         await message.reply_text("نشست SSH کامل نشد. همان IP و نام کاربری را در Termux یا کنسول سرور امتحان کن.")
         return False
+    if state["action"] == "add_sudoku_server":
+        try:
+            save_server(update.effective_user.id, state["address"], state["username"], password, key_data)
+        except sqlite3.Error:
+            await message.reply_text("اتصال برقرار شد، اما ذخیرهٔ سرور ناموفق بود.")
+            return False
+        finally:
+            client.close()
+        clear(context)
+        await message.reply_text("✅ سرور ذخیره شد. برای نصب Sudoku، آن را از فهرست انتخاب کن.")
+        await show_sudoku_servers(message, context, update.effective_user.id,
+                                  expires=time.monotonic() + sudoku_install.PICKER_TTL)
+        return True
     if state["action"] == "add_tunnel_gateway":
         try:
             save_server(update.effective_user.id, state["address"], state["username"], password, key_data)

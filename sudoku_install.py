@@ -9,7 +9,7 @@ INSTALLER_URL = f"https://raw.githubusercontent.com/SUDOKU-ASCII/easy-install/{I
 KERNEL_VERSION = "v0.5.2-1"
 DEFAULT_PORT = 8443
 PICKER_TTL = 300
-CALLBACK_PATTERN = r"^(?:sudoku_install|sd:[a-f0-9]{16}:(?:pick:[0-9]{1,19}|page:[0-9]{1,8}))$"
+CALLBACK_PATTERN = r"^(?:sudoku_install|sudoku_add_server|sd:[a-f0-9]{16}:(?:pick:[0-9]{1,19}|page:[0-9]{1,8}))$"
 
 _ERRORS = {
     71: "این VPS باید Linux با systemd فعال، curl، ss، flock و sha256sum داشته باشد.",
