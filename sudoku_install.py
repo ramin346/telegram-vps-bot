@@ -7,14 +7,14 @@ INSTALLER_REV = "9bdb79327995816f55528a8bd96076c9014d29f7"
 INSTALLER_SHA256 = "34595ab0e688865a15ab5e1f9949c27b7ca32e42dabc54c134dca67f1b0a8154"
 INSTALLER_URL = f"https://raw.githubusercontent.com/SUDOKU-ASCII/easy-install/{INSTALLER_REV}/install.sh"
 KERNEL_VERSION = "v0.5.2"
-PORTS = (8443, 24443)
-CONFIRM_TTL = 300
-CALLBACK_PATTERN = r"^sd:[a-f0-9]{16}:(?:8443|24443|go)$"
+DEFAULT_PORT = 8443
+PICKER_TTL = 300
+CALLBACK_PATTERN = r"^(?:sudoku_install|sd:[a-f0-9]{16}:(?:pick:[0-9]{1,19}|page:[0-9]{1,8}))$"
 
 _ERRORS = {
     71: "این VPS باید Linux با systemd فعال، curl، ss، flock و sha256sum داشته باشد.",
     72: "روی VPS اثری از نصب قبلی Sudoku پیدا شد. چیزی بازنویسی نکردم.",
-    73: "پورت TCP انتخاب‌شده اشغال است. پورت دوم یا یک VPS آزمایشی دیگر را انتخاب کن.",
+    73: "پورت 8443/TCP اشغال است؛ سرویس فعلی را دست نزدم. یک VPS آزمایشی دیگر را انتخاب کن.",
     74: "دانلود نسخهٔ مشخص نصب‌کننده از GitHub یا بررسی هش آن ناموفق بود.",
     75: "نصب‌کننده کامل نشد. ممکن است بخشی از نصب انجام شده باشد؛ قبل از تلاش دوباره وضعیت سرویس را در کنسول بررسی کن.",
     76: "یک نصب Sudoku دیگر روی همین VPS در حال اجراست.",
@@ -26,7 +26,7 @@ _LINK = re.compile(r"sudoku://[A-Za-z0-9_.~:/?&=+@%#\-]{8,1700}")
 _SCRIPT = r"""
 set -eu
 port=$1
-case "$port" in 8443|24443) ;; *) exit 73;; esac
+case "$port" in 8443) ;; *) exit 73;; esac
 export LC_ALL=C
 [ "$(id -u)" -eq 0 ] || exit 78
 for prog in curl ss systemctl sha256sum grep timeout mktemp; do
@@ -60,7 +60,7 @@ class InstallError(Exception):
 
 
 def install(run, client, username, port):
-    if type(port) is not int or port not in PORTS:
+    if type(port) is not int or port != DEFAULT_PORT:
         raise ValueError("Invalid Sudoku port")
     # Quote all arguments and do not accept executable text from the chat.
     command = shlex.join([

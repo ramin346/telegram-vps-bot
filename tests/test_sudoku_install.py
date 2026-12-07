@@ -30,7 +30,7 @@ class InstallerTest(unittest.TestCase):
     def test_known_failure_does_not_expose_raw_output(self):
         run = Mock(return_value=(73, "sudoku://sensitive_test_only"))
         with self.assertRaisesRegex(sudoku_install.InstallError, "اشغال") as error:
-            sudoku_install.install(run, None, "debian", 24443)
+            sudoku_install.install(run, None, "debian", 8443)
         self.assertNotIn("sensitive_test_only", str(error.exception))
         self.assertTrue(run.call_args.args[1].startswith("sudo -n "))
 
@@ -46,13 +46,15 @@ class TelegramFlowTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.db.close)
         self.db.executescript(
             "CREATE TABLE servers (id, user_id, host, port, username, secret);"
+            "CREATE TABLE cloud_saved_names (server_id, name);"
             "INSERT INTO servers VALUES (7, 42, 'node.example', 22, 'root', NULL);"
+            "INSERT INTO servers VALUES (8, 99, 'other.example', 22, 'root', NULL);"
         )
         self.msg = SimpleNamespace(reply_text=AsyncMock())
-        self.query = SimpleNamespace(data="s:a1b2c3d4e5f6:sudoku:7", answer=AsyncMock(), message=self.msg)
+        self.query = SimpleNamespace(data="sudoku_install", answer=AsyncMock(), message=self.msg)
         self.update = SimpleNamespace(callback_query=self.query,
                                       effective_user=SimpleNamespace(id=42),
-                                      effective_chat=SimpleNamespace(type="private"))
+                                      effective_chat=SimpleNamespace(type="private"), effective_message=self.msg)
         self.app = SimpleNamespace(create_task=Mock(side_effect=lambda coro, **kw: coro.close()))
         self.context = SimpleNamespace(user_data={"servers_token": "a1b2c3d4e5f6"}, application=self.app)
         for kwargs in ({"ADMIN_DB": self.db, "MAIN_OWNER_ID": 42}, {"private_admin": Mock(return_value=True)}):
@@ -60,32 +62,40 @@ class TelegramFlowTest(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def advance(self, action):
-        nonce = self.context.user_data["sudoku_confirmation"]["nonce"]
-        self.query.data = f"sd:{nonce}:{action}"
-        assert re.fullmatch(sudoku_install.CALLBACK_PATTERN, self.query.data)
-
-    async def choose_server_and_port(self):
-        await bot.server_button(self.update, self.context)
-        self.advance("8443")
+    async def open_picker(self):
         await bot.sudoku_button(self.update, self.context)
-        self.advance("go")
+        buttons = self.msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
+        return [b.callback_data for row in buttons for b in row]
 
-    async def test_confirmation_is_single_use_and_starts_one_task(self):
-        await self.choose_server_and_port()
+    async def test_main_menu_button_only_for_owner(self):
+        for owner in (True, False):
+            callbacks = [b.callback_data for row in bot.menu(owner).inline_keyboard for b in row]
+            self.assertEqual("sudoku_install" in callbacks, owner)
+
+    async def test_pick_starts_install_once_without_more_questions(self):
+        callbacks = await self.open_picker()
+        self.assertEqual(len([s for s in callbacks if ":pick:" in s]), 1)
+        self.query.data = callbacks[0]
+        self.assertIsNotNone(re.fullmatch(sudoku_install.CALLBACK_PATTERN, self.query.data))
         self.app.create_task.assert_not_called()
         await bot.sudoku_button(self.update, self.context)
         await bot.sudoku_button(self.update, self.context)
         self.app.create_task.assert_called_once()
 
     async def test_changed_server_refused(self):
-        await self.choose_server_and_port()
-        self.db.execute("UPDATE servers SET host = 'different.example'")
+        self.query.data = (await self.open_picker())[0]
+        self.db.execute("UPDATE servers SET host = 'different.example' WHERE id = 7")
+        await bot.sudoku_button(self.update, self.context)
+        self.app.create_task.assert_not_called()
+
+    async def test_other_users_server_refused(self):
+        callback = (await self.open_picker())[0]
+        self.query.data = callback.rsplit(":", 1)[0] + ":8"
         await bot.sudoku_button(self.update, self.context)
         self.app.create_task.assert_not_called()
 
     async def test_non_owner_and_non_private_refused(self):
-        await self.choose_server_and_port()
+        self.query.data = (await self.open_picker())[0]
         self.update.effective_user.id = 99
         await bot.sudoku_button(self.update, self.context)
         self.update.effective_user.id = 42
@@ -93,9 +103,9 @@ class TelegramFlowTest(unittest.IsolatedAsyncioTestCase):
         await bot.sudoku_button(self.update, self.context)
         self.app.create_task.assert_not_called()
 
-    async def test_expired_confirmation_refused(self):
-        await self.choose_server_and_port()
-        self.context.user_data["sudoku_confirmation"]["expires"] = time.monotonic() - 1
+    async def test_expired_picker_refused(self):
+        self.query.data = (await self.open_picker())[0]
+        self.context.user_data["sudoku_picker"]["expires"] = time.monotonic() - 1
         await bot.sudoku_button(self.update, self.context)
         self.app.create_task.assert_not_called()
 

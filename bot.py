@@ -465,6 +465,7 @@ def menu(owner):
     ])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
+        rows.append([colored_button("🧩 نصب Sudoku", "sudoku_install")])
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
             colored_button("📊 منابع میزبان ربات", "host_resources"),
@@ -2294,33 +2295,13 @@ async def server_button(update, context):
             SELECT f.name FROM server_folder_members m JOIN server_folders f ON f.id = m.folder_id
             WHERE m.server_id = ? AND f.user_id = ?
         """, (server_id, user_id)).fetchone()
-        sudoku_rows = (
-            [[colored_button("🧩 نصب Sudoku", f"s:{token}:sudoku:{server_id}")]]
-            if private_operator(update) else []
-        )
         await query.message.reply_text(
             f"{server_label(host, port, username)}\nپوشه: {folder[0] if folder else 'بدون پوشه'}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("اتصال SSH", callback_data=f"s:{token}:connect:{server_id}")],
-                *sudoku_rows,
                 [InlineKeyboardButton("📂 افزودن به پوشه", callback_data=f"s:{token}:move:{server_id}")],
                 [InlineKeyboardButton("حذف سرور", callback_data=f"s:{token}:delete:{server_id}")],
                 [InlineKeyboardButton("بازگشت به فهرست", callback_data=f"s:{token}:page:0")],
-            ]),
-        )
-        return
-    if verb == "sudoku" and not action and private_operator(update):
-        nonce = secrets.token_hex(8)
-        state["sudoku_confirmation"] = {
-            "nonce": nonce, "server_id": server_id, "target": (host, port, username),
-            "expires": time.monotonic() + sudoku_install.CONFIRM_TTL,
-        }
-        await query.message.reply_text(
-            f"🧩 نصب آزمایشی Sudoku روی {server_label(host, port, username)}\n"
-            "پورت TCP سرویس را انتخاب کن. WARP خاموش می‌ماند.",
-            reply_markup=InlineKeyboardMarkup([
-                [colored_button(str(choice), f"sd:{nonce}:{choice}") for choice in sudoku_install.PORTS],
-                [InlineKeyboardButton("لغو", callback_data="cancel")],
             ]),
         )
         return
@@ -2339,50 +2320,79 @@ async def server_button(update, context):
         await login_saved_server(update, context, secret)
 
 
+async def show_sudoku_servers(update, context, page=0, *, expires):
+    query = update.callback_query
+    user_id = update.effective_user.id
+    rows = ADMIN_DB.execute(
+        """
+        SELECT s.id, s.host, s.port, s.username, n.name FROM servers s
+        LEFT JOIN cloud_saved_names n ON n.server_id = s.id
+        WHERE s.user_id = ? ORDER BY s.id DESC LIMIT 9 OFFSET ?
+        """,
+        (user_id, page * 8),
+    ).fetchall()
+    token = secrets.token_hex(8)
+    context.user_data["sudoku_picker"] = {
+        "token": token, "expires": expires, "targets": {row[0]: tuple(row[1:4]) for row in rows[:8]},
+    }
+    keyboard = [
+        [colored_button(
+            (f"{name} · {host}" if name else server_label(host, port, username))[:64],
+            f"sd:{token}:pick:{server_id}",
+        )]
+        for server_id, host, port, username, name in rows[:8]
+    ]
+    paging = []
+    if page:
+        paging.append(InlineKeyboardButton("قبلی", callback_data=f"sd:{token}:page:{page - 1}"))
+    if len(rows) > 8:
+        paging.append(InlineKeyboardButton("بعدی", callback_data=f"sd:{token}:page:{page + 1}"))
+    if paging:
+        keyboard.append(paging)
+    keyboard.append([InlineKeyboardButton("بازگشت", callback_data="cancel")])
+    await query.message.reply_text(
+        "روی سرور آزمایشی بزن تا نصب شروع شود. پورت 8443/TCP، بدون WARP."
+        if rows else "سروری در این صفحه نیست. اگر فهرست خالی است، اول یک VPS را در ربات ذخیره کن.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
 async def sudoku_button(update, context):
     query = update.callback_query
-    _, nonce, choice = query.data.split(":")
-    state = context.user_data
-    pending = state.get("sudoku_confirmation")
-    if (not private_operator(update) or not pending or pending["nonce"] != nonce
-            or time.monotonic() >= pending["expires"] or state.get("action")):
-        await query.answer("این گزینه منقضی شده یا در دسترس نیست.")
+    if not private_operator(update):
+        await query.answer("فقط صاحب ربات به نصب Sudoku دسترسی دارد.")
         return
-    if choice != "go":
-        port = int(choice)
-        if port not in sudoku_install.PORTS:
-            await query.answer("پورت نامعتبر است.")
-            return
-        nonce = secrets.token_hex(8)
-        pending.update(nonce=nonce, port=port)
+    if query.data == "sudoku_install":
+        clear(context)
         await query.answer()
-        await query.message.reply_text(
-            f"نصب روی {server_label(*pending['target'])} با پورت {port}/TCP؟\n"
-            "نصب‌کننده روی VPS بسته و سرویس اضافه می‌کند و ممکن است این پورت را در فایروال باز کند. "
-            "از VPS آزمایشی استفاده کن.",
-            reply_markup=InlineKeyboardMarkup([
-                [colored_button("تأیید نصب", f"sd:{nonce}:go", "success")],
-                [InlineKeyboardButton("لغو", callback_data="cancel")],
-            ]),
-        )
+        await show_sudoku_servers(update, context, expires=time.monotonic() + sudoku_install.PICKER_TTL)
         return
 
-    # Consume before the first await: stale or repeated button presses cannot rerun it.
-    state.pop("sudoku_confirmation", None)
-    if "port" not in pending:
-        await query.answer("ابتدا پورت را انتخاب کن.")
+    _, token, action, value = query.data.split(":")
+    state = context.user_data
+    pending = state.get("sudoku_picker")
+    if not pending or pending["token"] != token or time.monotonic() >= pending["expires"]:
+        await query.answer("فهرست منقضی شده. دوباره «نصب Sudoku» را بزن.")
+        return
+    number = int(value)
+    if action == "page":
+        state.pop("sudoku_picker", None)
+        await query.answer()
+        await show_sudoku_servers(update, context, number, expires=pending["expires"])
         return
     user_id = update.effective_user.id
     row = ADMIN_DB.execute(
         "SELECT host, port, username, secret FROM servers WHERE user_id = ? AND id = ?",
-        (user_id, pending["server_id"]),
+        (user_id, number),
     ).fetchone()
-    if row is None or tuple(row[:3]) != pending["target"]:
-        await query.answer("سرور تغییر کرده است. دوباره انتخابش کن.")
+    if row is None or tuple(row[:3]) != pending["targets"].get(number):
+        await query.answer("سرور در فهرست نیست یا تغییر کرده. دوباره انتخابش کن.")
         return
+    # Consume the picker before awaiting so a duplicate click cannot repeat installation.
+    state.pop("sudoku_picker", None)
     await query.answer()
-    await query.message.reply_text("نصب روی سرور تأییدشده شروع شد. نتیجه را همین‌جا می‌فرستم.")
-    context.application.create_task(run_sudoku_install(query.message, row, pending["port"]), update=update)
+    await query.message.reply_text(f"نصب Sudoku روی {server_label(*row[:3])} شروع شد.")
+    context.application.create_task(run_sudoku_install(query.message, row, sudoku_install.DEFAULT_PORT), update=update)
 
 
 async def run_sudoku_install(message, row, install_port):
@@ -8523,7 +8533,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(sudoku_button, pattern=sudoku_install.CALLBACK_PATTERN))
     add(CallbackQueryHandler(
         server_button,
-        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|folder|move|move_page|move_to|new_password|sudoku):[0-9]{1,19}$",
+        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
     ))
     add(CallbackQueryHandler(
         license_button,
