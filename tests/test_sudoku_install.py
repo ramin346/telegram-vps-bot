@@ -16,7 +16,7 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(sudoku_install.install(run, None, "root", 8443), "sudoku://abc123456_xyz")
         args = shlex.split(run.call_args.args[1])
         self.assertEqual(args[-4:], ["8443", sudoku_install.INSTALLER_URL,
-                                    sudoku_install.INSTALLER_SHA256, "v0.5.2"])
+                                    sudoku_install.INSTALLER_SHA256, "v0.5.2-1"])
         self.assertIn("SUDOKU_WARP=false", args[-6])
         self.assertIn("sha256sum -c", args[-6])
 

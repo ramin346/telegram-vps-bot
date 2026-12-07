@@ -6,7 +6,7 @@ import shlex
 INSTALLER_REV = "9bdb79327995816f55528a8bd96076c9014d29f7"
 INSTALLER_SHA256 = "34595ab0e688865a15ab5e1f9949c27b7ca32e42dabc54c134dca67f1b0a8154"
 INSTALLER_URL = f"https://raw.githubusercontent.com/SUDOKU-ASCII/easy-install/{INSTALLER_REV}/install.sh"
-KERNEL_VERSION = "v0.5.2"
+KERNEL_VERSION = "v0.5.2-1"
 DEFAULT_PORT = 8443
 PICKER_TTL = 300
 CALLBACK_PATTERN = r"^(?:sudoku_install|sd:[a-f0-9]{16}:(?:pick:[0-9]{1,19}|page:[0-9]{1,8}))$"
