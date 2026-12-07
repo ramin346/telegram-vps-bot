@@ -16,6 +16,7 @@ from shutil import disk_usage
 import sqlite3
 import subprocess
 import tempfile
+from threading import Lock
 import time
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -113,6 +114,39 @@ LABELS = {
 }
 
 
+HOST_KEYS_LOCK = Lock()
+
+
+def bot_host_keys_path():
+    return Path.home() / ".ssh" / "telegram-vps-known-hosts"
+
+
+def known_host_name(host, port):
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def update_known_host(host, port, expected, replacement):
+    hostname = known_host_name(host, port)
+    path = bot_host_keys_path()
+    with HOST_KEYS_LOCK:
+        system_path = Path.home() / ".ssh" / "known_hosts"
+        system_keys = paramiko.HostKeys(str(system_path)) if system_path.exists() else paramiko.HostKeys()
+        if system_keys.lookup(hostname):
+            raise ValueError("Host belongs to the system known_hosts file")
+        keys = paramiko.HostKeys(str(path)) if path.exists() else paramiko.HostKeys()
+        current = keys.lookup(hostname)
+        if not current or current.get(expected.get_name()) != expected:
+            raise ValueError("Host key changed since the confirmation was created")
+        updated = paramiko.HostKeys()
+        for name in keys.keys():
+            if name == hostname or (name.startswith("|1|") and keys.hash_host(hostname, name) == name):
+                continue
+            for kind, key in keys[name].items():
+                updated.add(name, kind, key)
+        updated.add(hostname, replacement.get_name(), replacement)
+        save_host_keys(updated, path)
+
+
 def save_host_keys(host_keys, path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
@@ -129,7 +163,7 @@ def connect(host, port, username, password=None, pkey=None, *, require_known_hos
     client = paramiko.SSHClient()
     if not require_known_host:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    path = Path.home() / ".ssh" / "telegram-vps-known-hosts"
+    path = bot_host_keys_path()
     host_keys = client.get_host_keys()
     try:
         client.load_system_host_keys()
@@ -143,7 +177,16 @@ def connect(host, port, username, password=None, pkey=None, *, require_known_hos
             banner_timeout=15, auth_timeout=15,
         )
         if len(host_keys) != known_count:
-            save_host_keys(host_keys, path)
+            hostname = known_host_name(host, port)
+            new_key = client.get_transport().get_remote_server_key()
+            with HOST_KEYS_LOCK:
+                latest = paramiko.HostKeys(str(path)) if path.exists() else paramiko.HostKeys()
+                previous = latest.lookup(hostname)
+                if previous is None:
+                    latest.add(hostname, new_key.get_name(), new_key)
+                    save_host_keys(latest, path)
+                elif previous.get(new_key.get_name()) != new_key:
+                    raise paramiko.BadHostKeyException(host, new_key, next(iter(previous.values())))
     except BaseException:
         client.close()
         raise
@@ -2397,10 +2440,72 @@ async def sudoku_button(update, context):
     state.pop("sudoku_picker", None)
     await query.answer()
     await query.message.reply_text(f"نصب Sudoku روی {server_label(*row[:3])} شروع شد.")
-    context.application.create_task(run_sudoku_install(query.message, row, sudoku_install.DEFAULT_PORT), update=update)
+    context.application.create_task(run_sudoku_install(query.message, row, sudoku_install.DEFAULT_PORT, state=state), update=update)
 
 
-async def run_sudoku_install(message, row, install_port):
+async def offer_host_key_update(message, state, host, port, error, *, sudoku=False):
+    nonce = secrets.token_hex(8)
+    state["ssh_host_change"] = {
+        "nonce": nonce, "expires": time.monotonic() + 300, "host": host, "port": port,
+        "expected": error.expected_key, "replacement": error.key, "sudoku": sudoku,
+    }
+    await message.reply_text(
+        f"کلید هویت SSH برای {known_host_name(host, port)} تغییر کرده.\n"
+        f"کلید ارائه‌شده ({error.key.get_name()})\n{error.key.fingerprint}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔑 تأیید کلید جدید", callback_data=f"ssh_host:{nonce}"),
+        ]]),
+    )
+
+
+async def ssh_host_key_button(update, context):
+    query = update.callback_query
+    if not private_operator(update):
+        await query.answer()
+        return
+    pending = context.user_data.get("ssh_host_change")
+    if (not pending or pending["nonce"] != query.data.split(":")[1]
+            or time.monotonic() >= pending["expires"]):
+        await query.answer("این درخواست منقضی شده. دوباره اتصال را امتحان کن.")
+        return
+    await query.answer()
+    pending["waiting"] = True
+    await query.message.reply_text(
+        "اثر انگشت SHA256 را از کنسول دیتاسنتر بگیر و همین‌جا بفرست. "
+        "نوع کلید در پیام قبلی نوشته شده. برای دیدن اثر انگشت همهٔ کلیدهای میزبان، در کنسول بزن:\n"
+        'for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$key"; done',
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="cancel")]]),
+    )
+
+
+async def ssh_host_key_text(update, context):
+    pending = context.user_data["ssh_host_change"]
+    message = update.message
+    if time.monotonic() >= pending["expires"]:
+        context.user_data.pop("ssh_host_change", None)
+        await message.reply_text("درخواست منقضی شده. دوباره اتصال را امتحان کن.")
+        return
+    fingerprints = re.findall(r"(?<!\S)SHA256:[A-Za-z0-9+/]{43}(?!\S)", message.text.strip())
+    if len(fingerprints) != 1 or not secrets.compare_digest(fingerprints[0], pending["replacement"].fingerprint):
+        await message.reply_text("اثر انگشت مطابقت ندارد. اثر انگشت همان نوع کلید را دوباره از کنسول بفرست.")
+        return
+    context.user_data.pop("ssh_host_change", None)
+    try:
+        await asyncio.to_thread(update_known_host, pending["host"], pending["port"],
+                                pending["expected"], pending["replacement"])
+    except (OSError, ValueError, paramiko.SSHException):
+        await message.reply_text("کلید ذخیره نشد. ممکن است کلید در known_hosts سیستم باشد یا از زمان بررسی تغییر کرده باشد.")
+        return
+    clear(context)
+    label, callback = ("نصب Sudoku", "sudoku_install") if pending["sudoku"] else ("اتصال SSH", "ssh")
+    await message.reply_text("✅ کلید هویت جدید ثبت شد. می‌تونی دوباره اتصال رو شروع کنی.",
+                             reply_markup=InlineKeyboardMarkup([
+                                 [InlineKeyboardButton(label, callback_data=callback)],
+                                 [InlineKeyboardButton("سرورهای من", callback_data="my_servers")],
+                             ]))
+
+
+async def run_sudoku_install(message, row, install_port, *, state=None):
     client = None
     host, ssh_port, username, secret = row
     try:
@@ -2419,8 +2524,11 @@ async def run_sudoku_install(message, row, install_port):
     except sudoku_install.InstallError as exc:
         await message.reply_text(str(exc))
         return
-    except paramiko.BadHostKeyException:
-        await message.reply_text("کلید میزبان SSH عوض شده است. هویت سرور را از کنسول بررسی کن.")
+    except paramiko.BadHostKeyException as error:
+        if state is not None:
+            await offer_host_key_update(message, state, host, ssh_port, error, sudoku=True)
+        else:
+            await message.reply_text("کلید میزبان SSH عوض شده است. هویت سرور را از کنسول بررسی کن.")
         return
     except paramiko.AuthenticationException:
         await message.reply_text("SSH در دسترس است، ولی ورود پذیرفته نشد. اطلاعات ذخیره‌شده را به‌روز کن.")
@@ -8212,6 +8320,9 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if private_operator(update) and state.get("ssh_host_change", {}).get("waiting"):
+        await ssh_host_key_text(update, context)
+        return
     if state.get("global_ip_input"):
         await global_ip_text(update, context)
         return
@@ -8348,8 +8459,12 @@ async def login_server(update, context, password, remember=True, *, pkey=None, k
         client = await asyncio.to_thread(
             connect, *state["address"], state["username"], password, pkey,
         )
-    except paramiko.BadHostKeyException:
-        await message.reply_text("کلید SSH این سرور تغییر کرده است. کلید جدید را روی میزبان ربات بررسی کن.")
+    except paramiko.BadHostKeyException as error:
+        if private_operator(update):
+            await offer_host_key_update(message, state, *state["address"], error,
+                                        sudoku=state.get("action") == "add_sudoku_server")
+        else:
+            await message.reply_text("کلید SSH این سرور تغییر کرده است. از صاحب ربات بخواه آن را بررسی کند.")
         return False
     except paramiko.BadAuthenticationType as error:
         if password is not None and set(error.allowed_types) == {"publickey"}:
@@ -8557,6 +8672,7 @@ if __name__ == "__main__":
         license_button,
         pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
+    add(CallbackQueryHandler(ssh_host_key_button, pattern=r"^ssh_host:[a-f0-9]{16}$"))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
     add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))
     add(MessageHandler(filters.TEXT, handle_text))
