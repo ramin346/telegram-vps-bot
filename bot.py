@@ -4059,15 +4059,15 @@ def panel_usage_size(total):
     return f"{total / 1024:.1f} KiB" if total >= 1024 else f"{total} B"
 
 
-PANEL_USAGE_HOURS = {3: "۳", 6: "۶", 24: "۲۴"}
+PANEL_USAGE_HOURS = {1: "۱", 3: "۳", 6: "۶", 24: "۲۴"}
 
 
-def panel_usage_period_keyboard(nonce):
+def panel_usage_period_keyboard(nonce, *, for_ip=True):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"{label} ساعت", callback_data=f"pg:usage-window:{nonce}:{hours}")
          for hours, label in PANEL_USAGE_HOURS.items()],
-        [InlineKeyboardButton("🔎 IP دیگر", callback_data="pg:usage-ip"),
-         InlineKeyboardButton("⬅️ پاسارگارد", callback_data="pg")],
+        ([InlineKeyboardButton("🔎 IP دیگر", callback_data="pg:usage-ip")] if for_ip else [])
+        + [InlineKeyboardButton("⬅️ پاسارگارد", callback_data="pg")],
     ])
 
 
@@ -4120,12 +4120,12 @@ async def show_panel_ip_usage(message, user_id, address, hours, nonce):
                                  else "خواندن اطلاعات پنل ناموفق بود.", reply_markup=markup)
 
 
-async def show_panel_node_usage(message, panel, *, highest):
-    start, end, rows, missing = await panel.recent_node_usage()
+async def show_panel_node_usage(message, panel, *, highest, hours, nonce):
+    start, end, rows, missing = await panel.recent_node_usage(hours)
     tehran = ZoneInfo("Asia/Tehran")
     title = "📈 پرمصرف‌ترین نودها" if highest else "📉 کم‌مصرف‌ترین نودها"
     period = " تا ".join(moment.astimezone(tehran).strftime("%m-%d %H:%M") for moment in (start, end))
-    lines = [f"{title} در ۶ ساعت گذشته", f"{period} به وقت تهران", ""]
+    lines = [f"{title} در {PANEL_USAGE_HOURS[hours]} ساعت گذشته", f"{period} به وقت تهران", ""]
     ordered = sorted(rows, key=lambda row: (-row[2] if highest else row[2], row[0].casefold(), row[1]))
     for index, (name, address, total) in enumerate(ordered[:5], 1):
         lines.append(f"{index}. {name[:120]} · {address[:253]}\n   {panel_usage_size(total)}")
@@ -4133,7 +4133,7 @@ async def show_panel_node_usage(message, panel, *, highest):
         lines.append("در این بازه آماری برای نودهای فعلی ثبت نشده است.")
     if missing:
         lines.append(f"نودهای بدون آمار در این بازه: {missing}")
-    await message.reply_text("\n".join(lines), reply_markup=panel_menu())
+    await message.reply_text("\n".join(lines), reply_markup=panel_usage_period_keyboard(nonce, for_ip=False))
 
 
 PANEL_DISCONNECTED_STATES = {
@@ -4339,9 +4339,29 @@ async def panel_button(update, context):
         state = context.user_data.get("pasarguard", {})
         hours = int(raw_hours)
         if state.get("step") != "usage_window" or nonce != state.get("usage_nonce"):
-            await message.reply_text("این انتخاب منقضی شده. دوباره IP را بفرست.", reply_markup=panel_menu())
+            await message.reply_text("این انتخاب منقضی شده. گزارش مصرف را دوباره از منوی پاسارگارد باز کن.", reply_markup=panel_menu())
             return
-        await show_panel_ip_usage(message, user_id, ip_address(state["usage_address"]), hours, nonce)
+        if "usage_address" in state:
+            await show_panel_ip_usage(message, user_id, ip_address(state["usage_address"]), hours, nonce)
+        else:
+            try:
+                url, credentials, _, _ = pasarguard.account(ADMIN_DB, SERVER_CIPHER, user_id)
+                async with pasarguard.connect(url, credentials) as panel:
+                    await show_panel_node_usage(message, panel, highest=state["usage_highest"], hours=hours, nonce=nonce)
+            except (pasarguard.PanelError, InvalidToken, KeyError, TypeError) as error:
+                await message.reply_text(
+                    str(error) if isinstance(error, pasarguard.PanelError) else "خواندن اطلاعات پنل ناموفق بود.",
+                    reply_markup=panel_usage_period_keyboard(nonce, for_ip=False),
+                )
+        return
+    if action in {"pg:usage-low", "pg:usage-high"}:
+        clear(context)
+        nonce = secrets.token_hex(8)
+        highest = action == "pg:usage-high"
+        context.user_data["pasarguard"] = {"step": "usage_window", "usage_nonce": nonce, "usage_highest": highest}
+        title = "پرمصرف‌ترین نودها" if highest else "کم‌مصرف‌ترین نودها"
+        await message.reply_text(f"بازهٔ گزارش {title} رو انتخاب کن.",
+                                 reply_markup=panel_usage_period_keyboard(nonce, for_ip=False))
         return
     if action == "pg:usage-ip":
         clear(context)
@@ -4430,9 +4450,6 @@ async def panel_button(update, context):
             await message.reply_text(f"✅ نود {node['name']} و Host {draft['remark']} روی اینباند {inbound} ثبت شدند.")
             return
         async with pasarguard.connect(url, credentials) as panel:
-            if action in {"pg:usage-low", "pg:usage-high"}:
-                await show_panel_node_usage(message, panel, highest=action == "pg:usage-high")
-                return
             if action == "pg:default":
                 await panel_picker(message, state, "core", [
                     (core["id"], f"{core['name']} · {core['id']}") for core in await panel.cores()
@@ -8114,7 +8131,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
     add(CallbackQueryHandler(
         panel_button,
-        pattern=r"^(?:pg|pg:(?:key|default|hosts|usage-low|usage-high|usage-ip|usage-window:[a-f0-9]{16}:(?:3|6|24)|(?:add|rename|address|nodeip):[a-f0-9]{24}|confirm:[a-f0-9]{24}(?::[a-f0-9]{16})?)|pgp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm))$",
+        pattern=r"^(?:pg|pg:(?:key|default|hosts|usage-low|usage-high|usage-ip|usage-window:[a-f0-9]{16}:(?:1|3|6|24)|(?:add|rename|address|nodeip):[a-f0-9]{24}|confirm:[a-f0-9]{24}(?::[a-f0-9]{16})?)|pgp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm))$",
     ))
     add(CallbackQueryHandler(
         cherry_button,

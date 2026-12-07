@@ -142,8 +142,8 @@ class Panel:
             return None
         return sum(bucket["uplink"] for bucket in buckets), sum(bucket["downlink"] for bucket in buckets)
 
-    async def recent_node_usage(self):
-        start, end, stats = await self.usage_window()
+    async def recent_node_usage(self, hours=6):
+        start, end, stats = await self.usage_window(hours)
         rows = []
         missing = 0
         for node in await self.nodes():
