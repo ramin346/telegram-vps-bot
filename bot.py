@@ -285,6 +285,13 @@ def init_servers(db):
             )
         """)
     with db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS kamatera_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                name TEXT NOT NULL, credentials BLOB NOT NULL, command_id TEXT, UNIQUE(user_id, name)
+            )
+        """)
+    with db:
         db.execute("CREATE TABLE IF NOT EXISTS linode_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     with db:
         db.execute("""
@@ -354,6 +361,7 @@ def init_servers(db):
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
         UNION ALL SELECT 1 FROM kamatera_accounts
+        UNION ALL SELECT 1 FROM kamatera_profiles
         UNION ALL SELECT 1 FROM linode_accounts
         UNION ALL SELECT 1 FROM hetzner_projects
         UNION ALL SELECT 1 FROM cloudflare_accounts
@@ -2913,18 +2921,55 @@ async def operate(message, state, client, command=None):
         await send_code(message, output.strip()[-6000:])
 
 
-def kamatera_account(user_id):
+def kamatera_account(user_id, account_id=None):
+    if account_id:
+        return ADMIN_DB.execute(
+            "SELECT credentials, command_id, name FROM kamatera_profiles WHERE user_id = ? AND id = ?",
+            (user_id, account_id),
+        ).fetchone()
     return ADMIN_DB.execute(
-        "SELECT credentials, command_id FROM kamatera_accounts WHERE user_id = ?", (user_id,),
+        "SELECT credentials, command_id, 'حساب قبلی' FROM kamatera_accounts WHERE user_id = ?", (user_id,),
     ).fetchone()
 
 
-async def kamatera_token(user_id):
-    account = kamatera_account(user_id)
+async def kamatera_token(user_id, account_id=None):
+    account = kamatera_account(user_id, account_id)
     if not account:
         raise kamatera.APIError()
     client_id, secret = SERVER_CIPHER.decrypt(account[0]).decode().split("\n", 1)
     return await kamatera.authenticate(client_id, secret)
+
+
+async def kamatera_accounts_menu(message, user_id, page=0, *, creating=False):
+    accounts = ADMIN_DB.execute(
+        "SELECT id, name FROM kamatera_profiles WHERE user_id = ? ORDER BY id", (user_id,),
+    ).fetchall()
+    if kamatera_account(user_id):
+        accounts.insert(0, (0, "حساب قبلی"))
+    verb = "new" if creating else "account"
+    visible = accounts[page * 8:(page + 1) * 8]
+    rows = [[InlineKeyboardButton(name, callback_data=f"km:{verb}:{aid}")] for aid, name in visible]
+    navigation = []
+    pages = "create_page" if creating else "accounts_page"
+    if page:
+        navigation.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"km:{pages}:{page - 1}"))
+    if (page + 1) * 8 < len(accounts):
+        navigation.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"km:{pages}:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton("➕ افزودن حساب کاماترا", callback_data="km:key")])
+    await message.reply_text("حساب کاماترا را انتخاب کن." if accounts else "برای شروع یک حساب کاماترا اضافه کن.",
+                             reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def kamatera_profile_menu(message, account_id, name):
+    await message.reply_text(f"مدیریت کاماترا · {name}", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("ساخت VPS", callback_data=f"km:new:{account_id}")],
+        [InlineKeyboardButton("سرورهای موجود", callback_data=f"km:servers:{account_id}")],
+        [InlineKeyboardButton("وضعیت آخرین درخواست", callback_data=f"km:status:{account_id}")],
+        [InlineKeyboardButton("تعویض کلید API این حساب", callback_data=f"km:key:{account_id}")],
+        [InlineKeyboardButton("⬅️ حساب‌ها", callback_data="kamatera")],
+    ]))
 
 
 def store_created_server(user_id, provider, remote_id, region, name, *, instance=None, password=None,
@@ -2944,7 +2989,7 @@ def store_created_server(user_id, provider, remote_id, region, name, *, instance
 
 
 async def kamatera_created_instance(pending):
-    token = await kamatera_token(pending.user_id)
+    token = await kamatera_token(pending.user_id, pending.account_id)
     command = await kamatera.command_status(token, pending.remote_id)
     if command["status"] != "complete":
         return None, command["status"] == "error"
@@ -3019,12 +3064,13 @@ async def kamatera_button(update, context):
             await message.reply_text("این تأیید قدیمی است. از منوی کاماترا دوباره شروع کن.")
             return
         form = draft["form"]
+        account_id = draft["account_id"]
         try:
-            token = await kamatera_token(user_id)
+            token = await kamatera_token(user_id, account_id)
         except (kamatera.APIError, InvalidToken):
             await message.reply_text("ورود به API ناموفق بود. کلید کاماترا را بررسی کن.")
             return
-        if await offer_replacement(message, context, user_id, "kamatera", form, token, image=draft["image"]):
+        if await offer_replacement(message, context, user_id, "kamatera", form, token, account=account_id or None, image=draft["image"]):
             draft.pop("confirmation", None)
             return
         clear(context)
@@ -3038,54 +3084,63 @@ async def kamatera_button(update, context):
             return
         try:
             with ADMIN_DB:
-                ADMIN_DB.execute(
-                    "UPDATE kamatera_accounts SET command_id = ? WHERE user_id = ?", (command_id, user_id),
-                )
+                if account_id:
+                    ADMIN_DB.execute("UPDATE kamatera_profiles SET command_id = ? WHERE user_id = ? AND id = ?",
+                                     (command_id, user_id, account_id))
+                else:
+                    ADMIN_DB.execute("UPDATE kamatera_accounts SET command_id = ? WHERE user_id = ?", (command_id, user_id))
         except sqlite3.Error:
             await message.reply_text(f"درخواست ساخت ثبت شد، اما ذخیرهٔ شناسه در ربات ناموفق بود. شناسه: {command_id}")
             return
         storage = store_created_server(
-            user_id, "kamatera", command_id, form["datacenter"], form["name"], password=form["password"],
+            user_id, "kamatera", command_id, form["datacenter"], form["name"], password=form["password"], account_id=account_id or None,
             username="Administrator" if "windows" in draft["image"].casefold() else "root",
         )
         await message.reply_text(
             f"درخواست ساخت ثبت شد. شناسهٔ عملیات: {command_id}\n{storage}",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بررسی وضعیت", callback_data="km:status")]]),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بررسی وضعیت", callback_data=f"km:status:{account_id}")]]),
         )
         return
 
-    if action == "km:new":
+    if action in {"kamatera", "km:new"} or action.startswith(("km:accounts_page:", "km:create_page:")):
+        creating = action == "km:new" or action.startswith("km:create_page:")
+        if creating:
+            clear_for_creation(context, "kamatera")
+        else:
+            clear(context)
+        page = int(action.rsplit(":", 1)[1]) if "_page:" in action else 0
+        await kamatera_accounts_menu(message, user_id, page, creating=creating)
+        return
+    if action == "km:key":
+        clear(context)
+        state["kamatera"] = {"step": "account_name"}
+        await message.reply_text("یک نام برای حساب جدید کاماترا بفرست.")
+        return
+    _, operation, raw_id = action.split(":")
+    account_id = int(raw_id)
+    if operation == "new":
         clear_for_creation(context, "kamatera")
     else:
         clear(context)
-    if action == "kamatera":
-        await message.reply_text("مدیریت کاماترا", reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("ثبت یا تعویض کلید API", callback_data="km:key")],
-            [InlineKeyboardButton("ساخت VPS", callback_data="km:new")],
-            [InlineKeyboardButton("سرورهای موجود", callback_data="km:servers")],
-            [InlineKeyboardButton("وضعیت آخرین درخواست", callback_data="km:status")],
-            [InlineKeyboardButton("بازگشت", callback_data="cancel")],
-        ]))
-        return
-    if action == "km:key":
-        state["kamatera"] = {"step": "key"}
-        await message.reply_text(
-            "Access Key مربوط به API سرور کاماترا را بفرست. بعد Secret Key را می‌پرسم. ربات تلاش می‌کند پیام‌ها را حذف کند. "
-            "چت ربات رمزنگاری سرتاسری ندارد."
-        )
-        return
-    account = kamatera_account(user_id)
+    account = kamatera_account(user_id, account_id)
     if not account:
-        await message.reply_text("اول کلید API کاماترا را در منوی کاماترا ثبت کن.")
+        await message.reply_text("این حساب کاماترا در دسترس نیست.")
+        return
+    if operation == "account":
+        await kamatera_profile_menu(message, account_id, account[2])
+        return
+    if operation == "key":
+        state["kamatera"] = {"step": "key", "account_id": account_id, "account_name": account[2]}
+        await message.reply_text(f"Access Key حساب «{account[2]}» را بفرست.")
         return
     try:
-        token = await kamatera_token(user_id)
-        if action == "km:servers":
+        token = await kamatera_token(user_id, account_id)
+        if operation == "servers":
             servers = await kamatera.list_servers(token)
-            state["kamatera_servers"] = {"servers": servers}
+            state["kamatera_servers"] = {"servers": servers, "account_id": account_id, "account_name": account[2]}
             await show_kamatera_servers(message, state["kamatera_servers"], bearer=token)
             return
-        if action == "km:status":
+        if operation == "status":
             if not account[1]:
                 await message.reply_text("هنوز درخواست ساختی ثبت نشده است.")
                 return
@@ -3109,7 +3164,7 @@ async def kamatera_button(update, context):
     if not locations:
         await message.reply_text("کاماترا دیتاسنتری برای این حساب برنگرداند.")
         return
-    state["kamatera"] = {"step": "location", "locations": locations, "form": {}}
+    state["kamatera"] = {"step": "location", "locations": locations, "form": {}, "account_id": account_id}
     await show_kamatera_create(message, state["kamatera"])
 
 
@@ -3196,7 +3251,7 @@ async def kamatera_create_button(update, context):
     form = draft["form"]
     if step in {"location", "image"}:
         try:
-            bearer = await kamatera_token(update.effective_user.id)
+            bearer = await kamatera_token(update.effective_user.id, draft["account_id"])
             if step == "location":
                 data = await kamatera.options(bearer, "images/" + quote(value, safe=""))
                 if not isinstance(data, list):
@@ -3298,11 +3353,11 @@ async def show_kamatera_servers(message, state, page=0, *, bearer):
     markup = kamatera_controls(state, rows) if rows else None
     keyboard = list(markup.inline_keyboard) if markup else []
     keyboard.append([
-        InlineKeyboardButton("به‌روزرسانی فهرست", callback_data="km:servers"),
+        InlineKeyboardButton("به‌روزرسانی فهرست", callback_data=f"km:servers:{state['account_id']}"),
         InlineKeyboardButton("منوی کاماترا", callback_data="kamatera"),
     ])
     await message.reply_text(
-        "سرور کاماترا را انتخاب کن." if servers else "برای این حساب سرور کاماترایی پیدا نشد.",
+        f"حساب {state['account_name']} · سرور را انتخاب کن." if servers else "برای این حساب سرور کاماترایی پیدا نشد.",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
@@ -3315,7 +3370,7 @@ def kamatera_operation_controls(state, index, status_label):
     if state["deleting"]:
         return InlineKeyboardMarkup([
             *markup.inline_keyboard,
-            [InlineKeyboardButton("به‌روزرسانی فهرست سرورها", callback_data="km:servers")],
+            [InlineKeyboardButton("به‌روزرسانی فهرست سرورها", callback_data=f"km:servers:{state['account_id']}")],
         ])
     return markup
 
@@ -3334,7 +3389,7 @@ async def kamatera_server_button(update, context):
     message = query.message
     if action == "page":
         try:
-            bearer = await kamatera_token(update.effective_user.id)
+            bearer = await kamatera_token(update.effective_user.id, state["account_id"])
             await show_kamatera_servers(message, state, int(value), bearer=bearer)
         except (kamatera.APIError, InvalidToken):
             await message.reply_text("دریافت فهرست سرورهای کاماترا ناموفق بود.")
@@ -3364,7 +3419,7 @@ async def kamatera_server_button(update, context):
     if action == "confirm":
         state["token"] = None
     try:
-        bearer = await kamatera_token(update.effective_user.id)
+        bearer = await kamatera_token(update.effective_user.id, state["account_id"])
         if action == "confirm":
             deleting = value == "delete"
             if deleting:
@@ -3434,6 +3489,16 @@ async def kamatera_text(update, context):
     step = draft["step"]
     value = message.text.strip()
     user_id = update.effective_user.id
+    if step == "account_name":
+        if not value.isprintable() or not 1 <= len(value) <= 48:
+            await message.reply_text("نام حساب باید ۱ تا ۴۸ کاراکتر باشد.")
+            return
+        if ADMIN_DB.execute("SELECT 1 FROM kamatera_profiles WHERE user_id=? AND name=?", (user_id, value)).fetchone():
+            await message.reply_text("این نام قبلاً ثبت شده. نام دیگری بفرست.")
+            return
+        draft.update(step="key", account_name=value)
+        await message.reply_text("Access Key مربوط به API سرور را بفرست. می‌توانی Access Key و Secret Key را در دو خط بفرستی.")
+        return
     if step in {"key", "key_secret"}:
         await delete_secret_message(message)
         fields = [field.strip() for field in value.splitlines()]
@@ -3456,14 +3521,28 @@ async def kamatera_text(update, context):
             draft["step"] = "key"
             await message.reply_text("احراز هویت ناموفق بود. Access Key مربوط به API سرور را دوباره بفرست. کلیدهای Object Storage برای این بخش نیستند.")
             return
-        with ADMIN_DB:
-            ADMIN_DB.execute(
-                """INSERT INTO kamatera_accounts VALUES (?, ?, NULL)
-                   ON CONFLICT(user_id) DO UPDATE SET credentials=excluded.credentials, command_id=NULL""",
-                (user_id, SERVER_CIPHER.encrypt("\n".join(fields).encode())),
-            )
+        account_id = draft.get("account_id")
+        name = draft["account_name"]
+        secret = SERVER_CIPHER.encrypt("\n".join(fields).encode())
+        try:
+            with ADMIN_DB:
+                if account_id is None:
+                    account_id = ADMIN_DB.execute(
+                        "INSERT INTO kamatera_profiles(user_id, name, credentials) VALUES (?, ?, ?)",
+                        (user_id, name, secret),
+                    ).lastrowid
+                elif account_id:
+                    ADMIN_DB.execute("UPDATE kamatera_profiles SET credentials=? WHERE user_id=? AND id=?",
+                                     (secret, user_id, account_id))
+                else:
+                    ADMIN_DB.execute("UPDATE kamatera_accounts SET credentials=? WHERE user_id=?", (secret, user_id))
+        except sqlite3.IntegrityError:
+            draft.update(step="account_name")
+            draft.pop("client_id", None)
+            await message.reply_text("این نام قبلاً ثبت شده. نام دیگری بفرست.")
+            return
         clear(context)
-        await message.reply_text("کلید API کاماترا تأیید و رمزگذاری شد.")
+        await kamatera_profile_menu(message, account_id, name)
         return
 
     form = draft["form"]
@@ -6054,7 +6133,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -7181,7 +7260,7 @@ def clear_for_creation(context, provider):
 
 async def replacement_token(rule):
     if rule.provider == "kamatera":
-        return await kamatera_token(rule.user_id)
+        return await kamatera_token(rule.user_id, rule.account_id)
     if rule.provider == "hetzner":
         return hetzner_token(rule.user_id, rule.account_id)
     return {"linode": linode_token, "vultr": vultr_token, "cherry": cherry_token}[rule.provider](rule.user_id)
@@ -7586,7 +7665,7 @@ async def replacement_watch(bot, rule, recipe, now, *, manual=None):
 async def replacement_instance(rule, token, recipe):
     if rule.provider != "kamatera":
         return await replacement_details(rule, token, rule.remote_id)
-    pending = SimpleNamespace(user_id=rule.user_id, remote_id=rule.remote_id,
+    pending = SimpleNamespace(user_id=rule.user_id, account_id=rule.account_id, remote_id=rule.remote_id,
                               region=recipe["datacenter"], name=recipe["_name"])
     instance, failed = await kamatera_created_instance(pending)
     if failed:
@@ -8031,7 +8110,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(
         linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(kamatera_button, pattern=r"^(kamatera|km:(key|new|servers|status|make:[a-f0-9]{16}))$"))
+    add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(
         kamatera_create_button,
         pattern=r"^kmc:[a-f0-9]{16}:(?:pick|page|back):[0-9]{1,8}$",
