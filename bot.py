@@ -26,6 +26,7 @@ import paramiko
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
+    LinkPreviewOptions,
     CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
 )
 from telegram.error import BadRequest, Forbidden, TelegramError
@@ -59,6 +60,7 @@ import panel_install
 import replacement
 import resource_watch
 import ssh_auth
+import sudoku_install
 import totp_accounts
 import vultr
 
@@ -123,9 +125,10 @@ def save_host_keys(host_keys, path):
 
 
 
-def connect(host, port, username, password=None, pkey=None):
+def connect(host, port, username, password=None, pkey=None, *, require_known_host=False):
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if not require_known_host:
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     path = Path.home() / ".ssh" / "telegram-vps-known-hosts"
     host_keys = client.get_host_keys()
     try:
@@ -2291,13 +2294,33 @@ async def server_button(update, context):
             SELECT f.name FROM server_folder_members m JOIN server_folders f ON f.id = m.folder_id
             WHERE m.server_id = ? AND f.user_id = ?
         """, (server_id, user_id)).fetchone()
+        sudoku_rows = (
+            [[colored_button("🧩 نصب Sudoku", f"s:{token}:sudoku:{server_id}")]]
+            if private_operator(update) else []
+        )
         await query.message.reply_text(
             f"{server_label(host, port, username)}\nپوشه: {folder[0] if folder else 'بدون پوشه'}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("اتصال SSH", callback_data=f"s:{token}:connect:{server_id}")],
+                *sudoku_rows,
                 [InlineKeyboardButton("📂 افزودن به پوشه", callback_data=f"s:{token}:move:{server_id}")],
                 [InlineKeyboardButton("حذف سرور", callback_data=f"s:{token}:delete:{server_id}")],
                 [InlineKeyboardButton("بازگشت به فهرست", callback_data=f"s:{token}:page:0")],
+            ]),
+        )
+        return
+    if verb == "sudoku" and not action and private_operator(update):
+        nonce = secrets.token_hex(8)
+        state["sudoku_confirmation"] = {
+            "nonce": nonce, "server_id": server_id, "target": (host, port, username),
+            "expires": time.monotonic() + sudoku_install.CONFIRM_TTL,
+        }
+        await query.message.reply_text(
+            f"🧩 نصب آزمایشی Sudoku روی {server_label(host, port, username)}\n"
+            "پورت TCP سرویس را انتخاب کن. WARP خاموش می‌ماند.",
+            reply_markup=InlineKeyboardMarkup([
+                [colored_button(str(choice), f"sd:{nonce}:{choice}") for choice in sudoku_install.PORTS],
+                [InlineKeyboardButton("لغو", callback_data="cancel")],
             ]),
         )
         return
@@ -2314,6 +2337,95 @@ async def server_button(update, context):
         state.pop("servers_token")
         state.update(action=action or "ssh", address=(host, port), username=username, saved_server_id=server_id)
         await login_saved_server(update, context, secret)
+
+
+async def sudoku_button(update, context):
+    query = update.callback_query
+    _, nonce, choice = query.data.split(":")
+    state = context.user_data
+    pending = state.get("sudoku_confirmation")
+    if (not private_operator(update) or not pending or pending["nonce"] != nonce
+            or time.monotonic() >= pending["expires"] or state.get("action")):
+        await query.answer("این گزینه منقضی شده یا در دسترس نیست.")
+        return
+    if choice != "go":
+        port = int(choice)
+        if port not in sudoku_install.PORTS:
+            await query.answer("پورت نامعتبر است.")
+            return
+        nonce = secrets.token_hex(8)
+        pending.update(nonce=nonce, port=port)
+        await query.answer()
+        await query.message.reply_text(
+            f"نصب روی {server_label(*pending['target'])} با پورت {port}/TCP؟\n"
+            "نصب‌کننده روی VPS بسته و سرویس اضافه می‌کند و ممکن است این پورت را در فایروال باز کند. "
+            "از VPS آزمایشی استفاده کن.",
+            reply_markup=InlineKeyboardMarkup([
+                [colored_button("تأیید نصب", f"sd:{nonce}:go", "success")],
+                [InlineKeyboardButton("لغو", callback_data="cancel")],
+            ]),
+        )
+        return
+
+    # Consume before the first await: stale or repeated button presses cannot rerun it.
+    state.pop("sudoku_confirmation", None)
+    if "port" not in pending:
+        await query.answer("ابتدا پورت را انتخاب کن.")
+        return
+    user_id = update.effective_user.id
+    row = ADMIN_DB.execute(
+        "SELECT host, port, username, secret FROM servers WHERE user_id = ? AND id = ?",
+        (user_id, pending["server_id"]),
+    ).fetchone()
+    if row is None or tuple(row[:3]) != pending["target"]:
+        await query.answer("سرور تغییر کرده است. دوباره انتخابش کن.")
+        return
+    await query.answer()
+    await query.message.reply_text("نصب روی سرور تأییدشده شروع شد. نتیجه را همین‌جا می‌فرستم.")
+    context.application.create_task(run_sudoku_install(query.message, row, pending["port"]), update=update)
+
+
+async def run_sudoku_install(message, row, install_port):
+    client = None
+    host, ssh_port, username, secret = row
+    try:
+        try:
+            if secret is None and not os.getenv("SSH_KEY_PATH"):
+                await message.reply_text("برای این سرور روش ورود ذخیره نشده است. ابتدا یک بار از منوی SSH متصل شو.")
+                return
+            password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+        except (InvalidToken, ValueError, TypeError, UnsupportedAlgorithm, paramiko.SSHException):
+            await message.reply_text("اطلاعات ورود ذخیره‌شده خوانده نشد. از منوی سرور به‌روزش کن.")
+            return
+        client = await asyncio.to_thread(
+            connect, host, ssh_port, username, password, pkey, require_known_host=True,
+        )
+        link = await asyncio.to_thread(sudoku_install.install, run, client, username, install_port)
+    except sudoku_install.InstallError as exc:
+        await message.reply_text(str(exc))
+        return
+    except paramiko.BadHostKeyException:
+        await message.reply_text("کلید میزبان SSH عوض شده است. هویت سرور را از کنسول بررسی کن.")
+        return
+    except paramiko.AuthenticationException:
+        await message.reply_text("SSH در دسترس است، ولی ورود پذیرفته نشد. اطلاعات ذخیره‌شده را به‌روز کن.")
+        return
+    except (OSError, paramiko.SSHException, ValueError):
+        await message.reply_text(
+            "اتصال برقرار نشد یا عملیات کامل تأیید نشد. قبل از تلاش دوباره، "
+            "پورت SSH، کلید شناخته‌شدهٔ میزبان و وضعیت Sudoku را روی VPS بررسی کن."
+        )
+        return
+    finally:
+        if client is not None:
+            client.close()
+    await message.reply_text(
+        f"✅ سرویس Sudoku فعاله و روی {install_port}/TCP گوش می‌ده. "
+        "دسترسی از اپراتور یا فایروال دیتاسنتر جداگانه تست بشه.\n"
+        f"<pre>{escape(link)}</pre>",
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
 
 def host_cpu_ticks():
@@ -8408,9 +8520,10 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
     add(CallbackQueryHandler(my_servers, pattern=r"^my_servers$"))
+    add(CallbackQueryHandler(sudoku_button, pattern=sudoku_install.CALLBACK_PATTERN))
     add(CallbackQueryHandler(
         server_button,
-        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
+        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|folder|move|move_page|move_to|new_password|sudoku):[0-9]{1,19}$",
     ))
     add(CallbackQueryHandler(
         license_button,
