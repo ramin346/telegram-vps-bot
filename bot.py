@@ -455,7 +455,7 @@ def menu(owner):
         colored_button("📡 پینگ و اطلاعات IP", "host_checks"),
     ])
     rows.extend([
-        [colored_button("☁️ دیتاسنترها", "datacenters")],
+        [colored_button("☁️ دیتاسنترها", "datacenters"), colored_button("🔎 جست‌وجوی IP", "global_ip")],
         [colored_button("🌐 Cloudflare", "cloudflare"),
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
@@ -7839,6 +7839,240 @@ async def replacement_job(context):
                 await asyncio.sleep(0)
 
 
+def inventory_ip_matches(address, values):
+    for value in values:
+        try:
+            if ip_address(str(value).removesuffix("/128").removesuffix("/32")) == address:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+async def inventory_scan(label, scan):
+    try:
+        return await asyncio.wait_for(scan(), timeout=70), []
+    except (TimeoutError, InvalidToken, KeyError, ValueError, TypeError, AttributeError,
+            kamatera.APIError, hetzner.APIError, linode.APIError, vultr.APIError, cherry.APIError,
+            aws_ec2.APIError, doprax.APIError, nocthost.APIError, cloudflare.APIError, pasarguard.PanelError):
+        return [], [label]
+
+
+async def inventory_children(items, scan):
+    semaphore = asyncio.Semaphore(5)
+
+    async def run(item, label):
+        async with semaphore:
+            return await inventory_scan(label, lambda: scan(item))
+
+    results = await asyncio.gather(*(run(item, label) for item, label in items))
+    return ([line for rows, _ in results for line in rows],
+            [label for _, errors in results for label in errors])
+
+
+def inventory_server_lines(label, rows, address, addresses):
+    return [f"{label} · {str(row.get('name') or row.get('label') or row.get('hostname') or row.get('id') or '—')[:100]}"
+            f" · {row.get('status') or row.get('power') or '—'}"
+            for row in rows if inventory_ip_matches(address, addresses(row))]
+
+
+async def inventory_datacenter(provider, account_id, label, user_id, address):
+    if provider == "aws":
+        credentials = json.loads(SERVER_CIPHER.decrypt(aws_credentials(user_id)))
+        regions = await asyncio.to_thread(aws_ec2.call, credentials, "us-east-1", aws_ec2.regions)
+
+        async def scan(region):
+            rows = await asyncio.to_thread(aws_ec2.call, credentials, region, aws_ec2.instances)
+            return inventory_server_lines(f"{label} · {region}", [
+                {**row, "name": aws_ec2.name(row), "status": row["State"]["Name"]} for row in rows
+            ], address, lambda row: [
+                row.get("PublicIpAddress"), row.get("PrivateIpAddress"),
+                *(item.get("Ipv6Address") for interface in row.get("NetworkInterfaces", [])
+                  for item in interface.get("Ipv6Addresses", [])),
+            ])
+
+        return await inventory_children([(region, f"{label} · {region}") for region in regions], scan)
+    if provider == "doprax":
+        token = doprax_token(user_id)
+        rows = []
+        page = 1
+        seen = set()
+        while True:
+            batch, more = await doprax.instances(token, page)
+            signature = tuple(row[0] for row in batch)
+            if signature in seen or not batch:
+                return rows, [label] if more else []
+            seen.add(signature)
+            rows.extend(f"{label} · {name[:100]} · {status}" for _, name, status, ip in batch
+                        if inventory_ip_matches(address, [ip]))
+            if not more:
+                return rows, []
+            page += 1
+    if provider == "nocthost":
+        rows = (await nocthost.request(nocthost_token(user_id), "GET", "/servers"))["servers"]
+        return inventory_server_lines(label, rows, address, lambda row: [
+            row.get("ipv4"), row.get("ipv6"), (row.get("nat") or {}).get("ipv4"),
+        ]), []
+    if provider == "cherry":
+        token = cherry_token(user_id)
+        teams = await cherry.catalog("/teams", token)
+        projects, errors = [], []
+        for team in teams:
+            try:
+                projects.extend(await cherry.catalog(f"/teams/{int(team['id'])}/projects", token))
+            except cherry.APIError:
+                errors.append(f"{label} · {str(team.get('name') or team['id'])[:60]}")
+
+        async def scan(project):
+            rows = await cherry.catalog(f"/projects/{int(project['id'])}/servers", token)
+            return inventory_server_lines(f"{label} · {str(project.get('name') or project['id'])[:60]}", rows, address,
+                                          lambda row: [item.get("address") for item in row.get("ip_addresses") or []])
+
+        matches, failed = await inventory_children([(row, f"{label} · {row['id']}") for row in projects], scan)
+        return matches, errors + failed
+    if provider == "kamatera":
+        token = await kamatera_token(user_id, account_id)
+        rows = await kamatera.list_servers(token)
+
+        async def scan(row):
+            detail = await kamatera.server_details(token, row["id"])
+            return inventory_server_lines(label, [{**row, **detail}], address, lambda server: [
+                ip for net in server.get("networks") or [] for ip in net.get("ips") or []
+            ])
+
+        return await inventory_children([(row, f"{label} · {str(row.get('name') or row['id'])[:60]}")
+                                         for row in rows], scan)
+    if provider == "hetzner":
+        token = hetzner_token(user_id, account_id)
+        rows = await hetzner.catalog(token, "servers")
+        matches = inventory_server_lines(label, rows, address, lambda row: [
+            ((row.get("public_net") or {}).get(key) or {}).get("ip") for key in ("ipv4", "ipv6")
+        ])
+        floating, errors = await inventory_scan(f"{label} · IP شناور", lambda: hetzner.catalog(token, "floating_ips"))
+        matches.extend(f"{label} · IP شناور · سرور {row.get('server') or '—'}" for row in floating
+                       if inventory_ip_matches(address, [row.get("ip")]))
+        return matches, errors
+    if provider == "linode":
+        rows = await linode.catalog("/linode/instances", linode_token(user_id))
+        return inventory_server_lines(label, rows, address, lambda row: [
+            *(row.get("ipv4") or []), row.get("ipv6"),
+        ]), []
+    rows = await vultr.catalog("/instances", "instances", vultr_token(user_id))
+    return inventory_server_lines(label, rows, address, lambda row: [row.get("main_ip"), row.get("v6_main_ip")]), []
+
+
+async def inventory_cloudflare(user_id, account_id, label, address):
+    token = cf_token(user_id, account_id)
+    zones = await cloudflare.zones(token)
+
+    async def scan(zone):
+        rows = await cloudflare.records_by_ip(token, zone["id"], address)
+        return [f"{label} · {row['name']} · {row['type']}" for row in rows]
+
+    return await inventory_children([(zone, f"{label} · {zone['name']}") for zone in zones], scan)
+
+
+async def inventory_panel(user_id, address):
+    url, credentials, _, _ = pasarguard.account(ADMIN_DB, SERVER_CIPHER, user_id)
+    async with pasarguard.connect(url, credentials) as panel:
+        nodes = [node for node in await panel.nodes() if inventory_ip_matches(address, [node["address"]])]
+        if not nodes:
+            return [], []
+        result, errors = await inventory_scan("آمار پاسارگارد", panel.usage_window)
+        stats = result[2] if not errors else {}
+        rows = []
+        for node in nodes:
+            totals = panel.usage_totals(stats, node["id"])
+            status = "وصل" if node.get("status") == "connected" else PANEL_DISCONNECTED_STATES.get(
+                node.get("status"), node.get("status") or "—",
+            )
+            usage = panel_usage_size(sum(totals)) if totals is not None else "آمار در دسترس نیست"
+            rows.append(f"{node['name'][:120]} · {status} · مصرف ۶ ساعت: {usage}")
+        return rows, errors
+
+
+async def global_ip_button(update, context):
+    await update.callback_query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    context.user_data["global_ip_input"] = True
+    await update.callback_query.message.reply_text("IPv4 یا IPv6 رو برای جست‌وجو در حساب‌های متصل بفرست.")
+
+
+async def global_ip_text(update, context):
+    message = update.message
+    value = message.text.strip()
+    try:
+        if "%" in value:
+            raise ValueError()
+        address = ip_address(value.removesuffix("/32").removesuffix("/128"))
+    except ValueError:
+        await message.reply_text("یک IP معتبر و بدون پورت بفرست.")
+        return
+    clear(context)
+    user_id = update.effective_user.id
+    await message.reply_text(f"🔎 دارم {address} رو در حساب‌های متصل جست‌وجو می‌کنم…")
+    db = ADMIN_DB
+    saved = [server_label(host, port, username) for host, port, username in db.execute(
+        "SELECT host, port, username FROM servers WHERE user_id = ?", (user_id,),
+    ) if inventory_ip_matches(address, [host])]
+    cloud_accounts = [(key, None, display) for key, display, table in (
+        ("linode", "Linode", "linode_accounts"), ("vultr", "Vultr", "vultr_accounts"),
+        ("cherry", "Cherry Servers", "cherry_accounts"), ("aws", "AWS", "aws_accounts"),
+        ("doprax", "Doprax", "doprax_accounts"), ("nocthost", "NoctHost", "nocthost_accounts"),
+        ("kamatera", "کاماترا · حساب قبلی", "kamatera_accounts"),
+    ) if db.execute(f"SELECT 1 FROM {table} WHERE user_id = ?", (user_id,)).fetchone()]
+    for key, display, table in (("hetzner", "هتزنر", "hetzner_projects"), ("kamatera", "کاماترا", "kamatera_profiles")):
+        cloud_accounts.extend((key, aid, f"{display} · {name[:60]}") for aid, name in db.execute(
+            f"SELECT id, name FROM {table} WHERE user_id = ?", (user_id,),
+        ))
+    dns_accounts = db.execute("SELECT id, name FROM cloudflare_profiles WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
+    if db.execute("SELECT 1 FROM cloudflare_accounts WHERE user_id = ?", (user_id,)).fetchone():
+        dns_accounts.insert(0, (None, "پیش‌فرض"))
+    has_panel = db.execute("SELECT 1 FROM pasarguard_accounts WHERE user_id = ?", (user_id,)).fetchone()
+
+    async def group(items, search):
+        limit = asyncio.Semaphore(5)
+
+        async def one(item, label):
+            async with limit:
+                result, failed = await inventory_scan(label, lambda: search(item))
+                if failed:
+                    return [], failed
+                return result
+
+        rows = await asyncio.gather(*(one(item, name) for item, name in items))
+        return [line for matches, _ in rows for line in matches], [name for _, errors in rows for name in errors]
+
+    (cloud, cloud_errors), (dns, dns_errors), (panel, panel_errors) = await asyncio.gather(
+        group([(item, item[2]) for item in cloud_accounts], lambda item: inventory_datacenter(*item, user_id, address)),
+        group([(item, item[1]) for item in dns_accounts], lambda item: inventory_cloudflare(
+            user_id, item[0], item[1][:60], address,
+        )),
+        group([(user_id, "پاسارگارد")] if has_panel else [], lambda uid: inventory_panel(uid, address)),
+    )
+    lines = [f"نتیجهٔ جست‌وجوی {address}"]
+    for title, matches in (("🖥 سرورهای من", saved), ("☁️ دیتاسنترها", cloud),
+                           ("🌐 Cloudflare", dns), ("🛡 پاسارگارد", panel)):
+        if matches:
+            lines.extend(("", title, *(f"• {line[:340]}" for line in matches)))
+    errors = cloud_errors + dns_errors + panel_errors
+    if len(lines) == 1:
+        lines.append("در بخش‌های بررسی‌شده مورد منطبقی پیدا نشد.")
+    if errors:
+        lines.extend(("", "بخش‌هایی که کامل بررسی نشدند", *(f"• {label[:120]}" for label in errors)))
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🖥 سرورهای من", callback_data="my_servers"),
+         InlineKeyboardButton("☁️ دیتاسنترها", callback_data="datacenters")],
+        [InlineKeyboardButton("🌐 Cloudflare", callback_data="cloudflare"),
+         InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")],
+        [InlineKeyboardButton("🔎 جست‌وجوی IP دیگر", callback_data="global_ip")],
+    ])
+    for index in range(0, len(lines), 10):
+        await message.reply_text("\n".join(lines[index:index + 10]), reply_markup=buttons)
+
+
 async def handle_text(update, context):
     state = context.user_data
     message = update.message
@@ -7850,6 +8084,9 @@ async def handle_text(update, context):
         await redeem_license(update, context, message.text)
         return
     if not private_admin(update):
+        return
+    if state.get("global_ip_input"):
+        await global_ip_text(update, context)
         return
     if private_operator(update) and state.get("operator_users", {}).get("step") in {"recipient", "body"}:
         await operator_users_text(update, context)
@@ -8168,6 +8405,7 @@ if __name__ == "__main__":
         operator_users_button,
         pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|back|confirm))$",
     ))
+    add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
     add(CallbackQueryHandler(my_servers, pattern=r"^my_servers$"))
     add(CallbackQueryHandler(
