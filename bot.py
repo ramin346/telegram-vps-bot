@@ -5326,7 +5326,11 @@ async def linode_text(update, context):
         await message.reply_text("از دکمه‌های همین مرحله استفاده کن یا /cancel را بزن.")
 
 
+HETZNER_CPU_TYPES = {"shared": "CPU اشتراکی (Shared)", "dedicated": "CPU اختصاصی (Dedicated)"}
+
+
 HETZNER_PROMPTS = {
+    "cpu_type": "نوع CPU سرور را انتخاب کن.",
     "accounts": "حساب یا پروژهٔ هتزنر را انتخاب کن.",
     "location": "لوکیشن را انتخاب کن.",
     "type": "پلن را انتخاب کن.",
@@ -5742,9 +5746,12 @@ async def hetzner_button(update, context):
             locations, plans = await asyncio.gather(
                 hetzner.catalog(token, "locations"), hetzner.catalog(token, "server_types"),
             )
-            state.update(step="location", form={}, plans=plans, choices=[
-                (loc["name"], hetzner.location_label(loc["name"], loc.get("city")))
-                for loc in locations if any(hetzner.regional_price(plan, loc["name"]) for plan in plans)
+            categories = {
+                plan.get("cpu_type") for plan in plans
+                if any(hetzner.regional_price(plan, loc["name"]) for loc in locations)
+            }
+            state.update(step="cpu_type", form={}, plans=plans, locations=locations, choices=[
+                (kind, label) for kind, label in HETZNER_CPU_TYPES.items() if kind in categories
             ])
         elif action == "list":
             servers = await hetzner.catalog(token, "servers")
@@ -5802,7 +5809,13 @@ async def hetzner_pick(message, state, token, index):
         await show_hetzner_server(message, state, token)
         return
     form = state["form"]
-    if step == "location":
+    if step == "cpu_type":
+        plans = [plan for plan in state["plans"] if plan.get("cpu_type") == value]
+        state.update(step="location", plans=plans, choices=[
+            (loc["name"], hetzner.location_label(loc["name"], loc.get("city")))
+            for loc in state["locations"] if any(hetzner.regional_price(plan, loc["name"]) for plan in plans)
+        ])
+    elif step == "location":
         form["location"] = value
         state.update(step="type", choices=[
             (plan, f"{plan['name']} · €{price[1]}/mo")
