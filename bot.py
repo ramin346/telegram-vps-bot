@@ -543,8 +543,43 @@ async def gcore_menu(message):
     await message.reply_text("☁️ Gcore CDN", reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("🔑 ثبت یا تعویض کلید API", callback_data="gc:key")],
         [InlineKeyboardButton("➕ ساخت هاست Gcore برای XHTTP", callback_data="gc:new")],
+        [InlineKeyboardButton("📊 مصرف CDN", callback_data="gc:usage")],
         [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")],
     ]))
+
+
+async def show_gcore_usage(message, token):
+    try:
+        start, usage = await gcore.monthly_usage(token)
+    except gcore.APIError as error:
+        await message.reply_text(str(error))
+        await gcore_menu(message)
+        return
+    try:
+        names = await gcore.resource_names(token)
+        names_error = False
+    except gcore.APIError:
+        names = {}
+        names_error = True
+
+    def traffic_size(value):
+        if 0 < value < 1_000_000_000:
+            return f"{value / 1_000_000:,.3f} MB"
+        return f"{value / 1_000_000_000:,.3f} GB"
+
+    total = sum(usage.values())
+    await message.reply_text(
+        f"📊 مصرف CDN ماه جاری\nاز {start:%Y-%m-%d} به وقت UTC"
+        f"\nمصرف کل گزارش‌شده: {traffic_size(total)}"
+        "\nآمار تجمیعی دو ساعت اخیر را پوشش نمی‌دهد."
+        + ("\nنام هاست‌ها دریافت نشد. شناسهٔ منابع نمایش داده می‌شود." if names_error else ""),
+    )
+    resource_ids = sorted(names.keys() | usage.keys(), key=lambda key: (-usage.get(key, 0), names.get(key, key)))
+    for offset in range(0, len(resource_ids), 10):
+        lines = [f"• {names.get(key, f'منبع #{key}')[:250]} · {traffic_size(usage.get(key, 0))}"
+                 for key in resource_ids[offset:offset + 10]]
+        await message.reply_text("\n".join(lines))
+    await gcore_menu(message)
 
 
 async def gcore_button(update, context):
@@ -555,7 +590,7 @@ async def gcore_button(update, context):
     message = query.message
     user_id = update.effective_user.id
     action = query.data
-    if action in {"gcore", "gc:key", "gc:new"}:
+    if action in {"gcore", "gc:key", "gc:new", "gc:usage"}:
         clear(context)
         if action == "gcore":
             await gcore_menu(message)
@@ -570,6 +605,9 @@ async def gcore_button(update, context):
             if token is None:
                 await message.reply_text("اول کلید API جیکور را ثبت کن.")
                 await gcore_menu(message)
+                return
+            if action == "gc:usage":
+                await show_gcore_usage(message, token)
                 return
             context.user_data["gcore"] = {"step": "origin", "token_marker": hashlib.sha256(token.encode()).digest()}
             await message.reply_text("IP عمومی یا نام دامنهٔ سرور مبدأ را بدون پورت بفرست. پورت مبدأ 2020 است.")
@@ -8716,7 +8754,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:key|new|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
+    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:key|new|usage|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
