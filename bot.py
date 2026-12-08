@@ -5368,7 +5368,7 @@ async def show_hetzner_account(message, state):
         f"حساب هتزنر: {state['account_name']}",
         reply_markup=hetzner_keyboard(state, [
             [("ساخت VPS", "new"), ("سرورهای موجود", "list")],
-            [("🌐 IP شناور", "floating")],
+            [("🌐 IP شناور", "floating"), ("💳 بیلینگ و مصرف", "billing")],
             [("تعویض توکن همین حساب", "replace"), ("تغییر حساب", "accounts")],
         ]),
     )
@@ -5705,6 +5705,22 @@ async def hetzner_button(update, context):
             state = {"account_id": account_id, "account_name": account_name}
             context.user_data["hetzner"] = state
             await show_hetzner_account(message, state)
+        return
+    if action == "billing":
+        state["step"] = "billing"
+        back = hetzner_keyboard(state, [[("⬅️ بازگشت به حساب", "project_menu")]])
+        await message.reply_text(
+            f"💳 بیلینگ هتزنر · {state['account_name']}\n"
+            "مبلغ واقعی مصرف و ارز صورتحساب را در حساب هتزنر ببین. API پروژه فقط تعرفهٔ منابع را ارائه می‌کند.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("کنسول هتزنر", url="https://console.hetzner.cloud/")],
+                [InlineKeyboardButton("صورتحساب‌های هتزنر", url="https://accounts.hetzner.com/invoice")],
+                *back.inline_keyboard,
+            ]),
+        )
+        return
+    if action == "project_menu" and state.get("step") == "billing":
+        await show_hetzner_account(message, state)
         return
     try:
         token = hetzner_token(user_id, state.get("account_id"))
@@ -9059,7 +9075,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         hetzner_button,
-        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
+        pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
         linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
