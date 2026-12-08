@@ -546,7 +546,7 @@ def gcore_profile(user_id, account_id):
                             (user_id, account_id)).fetchone()
 
 
-async def gcore_accounts_menu(message, user_id, page=0):
+def gcore_profiles(user_id):
     with ADMIN_DB:
         legacy = ADMIN_DB.execute("SELECT token FROM gcore_accounts WHERE user_id=?", (user_id,)).fetchone()
         if legacy:
@@ -555,11 +555,15 @@ async def gcore_accounts_menu(message, user_id, page=0):
                 name += " (قدیمی)"
             ADMIN_DB.execute("INSERT INTO gcore_profiles(user_id,name,token) VALUES (?,?,?)", (user_id, name, legacy[0]))
             ADMIN_DB.execute("DELETE FROM gcore_accounts WHERE user_id=?", (user_id,))
-    accounts = ADMIN_DB.execute("SELECT id,name FROM gcore_profiles WHERE user_id=? ORDER BY id",
-                                (user_id,)).fetchall()
+    return ADMIN_DB.execute("SELECT id,name,token FROM gcore_profiles WHERE user_id=? ORDER BY id",
+                            (user_id,)).fetchall()
+
+
+async def gcore_accounts_menu(message, user_id, page=0):
+    accounts = gcore_profiles(user_id)
     page = min(page, max(0, (len(accounts) - 1) // 8))
     rows = [[InlineKeyboardButton(name, callback_data=f"gc:account:{aid}")]
-            for aid, name in accounts[page * 8:(page + 1) * 8]]
+            for aid, name, _ in accounts[page * 8:(page + 1) * 8]]
     pages = []
     if page:
         pages.append(InlineKeyboardButton("قبلی", callback_data=f"gc:page:{page - 1}"))
@@ -567,7 +571,8 @@ async def gcore_accounts_menu(message, user_id, page=0):
         pages.append(InlineKeyboardButton("بعدی", callback_data=f"gc:page:{page + 1}"))
     if pages:
         rows.append(pages)
-    rows.extend([[InlineKeyboardButton("➕ افزودن حساب Gcore", callback_data="gc:add")],
+    rows.extend([[InlineKeyboardButton("🔎 جست‌وجوی همهٔ حساب‌ها", callback_data="gc:search")],
+                 [InlineKeyboardButton("➕ افزودن حساب Gcore", callback_data="gc:add")],
                  [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")]])
     await message.reply_text("☁️ حساب‌های Gcore CDN", reply_markup=InlineKeyboardMarkup(rows))
 
@@ -577,7 +582,8 @@ async def gcore_menu(message, account_id, name):
         [InlineKeyboardButton("🔑 تعویض کلید API", callback_data=f"gc:key:{account_id}"),
          InlineKeyboardButton("✏️ تغییر اسم حساب", callback_data=f"gc:rename:{account_id}")],
         [InlineKeyboardButton("➕ ساخت هاست Gcore برای XHTTP", callback_data=f"gc:new:{account_id}")],
-        [InlineKeyboardButton("📊 مصرف CDN", callback_data=f"gc:usage:{account_id}")],
+        [InlineKeyboardButton("📊 مصرف CDN", callback_data=f"gc:usage:{account_id}"),
+         InlineKeyboardButton("🔎 جست‌وجوی همهٔ حساب‌ها", callback_data="gc:search")],
         [InlineKeyboardButton("⬅️ حساب‌ها", callback_data="gcore")],
     ]))
 
@@ -624,11 +630,14 @@ async def gcore_button(update, context):
     message = query.message
     user_id = update.effective_user.id
     action = query.data
-    if action in {"gcore", "gc:add"} or action.startswith("gc:page:"):
+    if action in {"gcore", "gc:add", "gc:search"} or action.startswith("gc:page:"):
         clear(context)
         if action == "gc:add":
             context.user_data["gcore"] = {"step": "account_name"}
             await message.reply_text("اسم حساب جدید جیکور را بفرست.")
+        elif action == "gc:search":
+            context.user_data["gcore"] = {"step": "search"}
+            await message.reply_text("نام دامنه، بخشی از آن یا IP مبدأ را بفرست تا همهٔ حساب‌های Gcore را جست‌وجو کنم.")
         else:
             page = int(action.rsplit(":", 1)[1]) if action.startswith("gc:page:") else 0
             await gcore_accounts_menu(message, user_id, page)
@@ -711,6 +720,29 @@ async def gcore_text(update, context):
     draft = context.user_data["gcore"]
     value = message.text.strip()
     user_id = update.effective_user.id
+    if draft["step"] == "search":
+        if not value or len(value) > 253 or not value.isprintable():
+            await message.reply_text("نام دامنه یا یک IP معتبر بفرست.")
+            return
+        profiles = gcore_profiles(user_id)
+        if not profiles:
+            await gcore_accounts_menu(message, user_id)
+            return
+        try:
+            address = ip_address(value)
+        except ValueError:
+            address = None
+        term = "" if address else value.rstrip(".").casefold()
+        matches, errors = await search_gcore_profiles(profiles, address=address, term=term)
+        lines = matches or ["هاست منطبقی در حساب‌های بررسی‌شده پیدا نشد."]
+        if errors:
+            lines.extend(f"بررسی کامل نشد · {label}" for label in errors)
+        for offset in range(0, len(lines), 8):
+            await message.reply_text("\n".join(line[:450] for line in lines[offset:offset + 8]),
+                                     reply_markup=InlineKeyboardMarkup([[
+                                         InlineKeyboardButton("⬅️ حساب‌های Gcore", callback_data="gcore"),
+                                     ]]))
+        return
     if draft["step"] in {"account_name", "rename"}:
         if not value.isprintable() or not 1 <= len(value) <= 48:
             await message.reply_text("اسم حساب باید ۱ تا ۴۸ کاراکتر باشد.")
@@ -8488,6 +8520,80 @@ async def inventory_panel(user_id, address):
         return rows, errors
 
 
+async def search_gcore_profiles(profiles, *, address=None, term=""):
+    limiter = asyncio.Semaphore(6)
+
+    async def limited(call):
+        async with limiter:
+            return await asyncio.wait_for(call(), timeout=25)
+
+    async def scan(profile, label):
+        _, _, encrypted = profile
+        token = SERVER_CIPHER.decrypt(encrypted).decode()
+        resources = await limited(lambda: gcore.resources(token))
+        selected = []
+        for row in resources:
+            hosts = [row.get("cname"), *(row.get("secondaryHostnames") or [])]
+            hosts = [host for host in hosts if isinstance(host, str) and term in host.casefold()]
+            if hosts:
+                selected.append((row, hosts))
+        group_ids = sorted({str(row["originGroup"]) for row, _ in selected if row.get("originGroup")})
+        async def get_group(group):
+            try:
+                return group, await limited(lambda: gcore.origin_sources(token, group)), None
+            except (gcore.APIError, TimeoutError):
+                return group, [], f"{label} · مبدأ گروه {group}"
+        groups = await asyncio.gather(*(get_group(group) for group in group_ids))
+        sources = {group: values for group, values, _ in groups}
+        errors = [error for _, _, error in groups if error]
+        pairs = [(hosts, sources.get(str(row.get("originGroup")), [row["origin"]] if isinstance(row.get("origin"), str) else []))
+                 for row, hosts in selected]
+        names = {hostname for _, origins in pairs for source in origins
+                 if (hostname := gcore.source_hostname(source))}
+
+        async def resolve(hostname):
+            try:
+                return hostname, [ip_address(hostname)]
+            except ValueError:
+                pass
+            try:
+                ips = await limited(lambda: host_checks.public_ips(hostname))
+                return hostname, [ip_address(ip) for ip in ips]
+            except (host_checks.CheckError, TimeoutError, ValueError):
+                return hostname, []
+
+        addresses = dict(await asyncio.gather(*(resolve(name) for name in sorted(names))))
+        lines = []
+        for hosts, origins in pairs:
+            origin_labels = []
+            for source in origins:
+                hostname = gcore.source_hostname(source)
+                ips = addresses.get(hostname, [])
+                if address is not None and address not in ips:
+                    if not ips and hostname:
+                        errors.append(f"{label} · DNS مبدأ {hostname}")
+                    continue
+                if address is not None:
+                    ips = [address]
+                suffix = ", ".join(str(ip) for ip in ips[:8])
+                origin_labels.append(f"{source} ({suffix})" if suffix and hostname != suffix else
+                                     source if ips else f"{source} (IP در دسترس نیست)")
+            if origin_labels or address is None:
+                lines.extend(f"{label} · {host} ← {'، '.join(origin_labels) or 'مبدأ در دسترس نیست'}" for host in hosts)
+        return lines, list(dict.fromkeys(errors))
+
+    async def one(profile):
+        label = profile[1][:60]
+        try:
+            return await asyncio.wait_for(scan(profile, label), timeout=70)
+        except (gcore.APIError, TimeoutError, InvalidToken, KeyError, TypeError, ValueError, AttributeError):
+            return [], [label]
+
+    results = await asyncio.gather(*(one(profile) for profile in profiles))
+    return ([line for matches, _ in results for line in matches],
+            [label for _, errors in results for label in errors])
+
+
 async def global_ip_button(update, context):
     await update.callback_query.answer()
     if not private_admin(update):
@@ -8542,19 +8648,20 @@ async def global_ip_text(update, context):
         rows = await asyncio.gather(*(one(item, name) for item, name in items))
         return [line for matches, _ in rows for line in matches], [name for _, errors in rows for name in errors]
 
-    (cloud, cloud_errors), (dns, dns_errors), (panel, panel_errors) = await asyncio.gather(
+    (cloud, cloud_errors), (dns, dns_errors), (panel, panel_errors), (gcore_rows, gcore_errors) = await asyncio.gather(
         group([(item, item[2]) for item in cloud_accounts], lambda item: inventory_datacenter(*item, user_id, address)),
         group([(item, item[1]) for item in dns_accounts], lambda item: inventory_cloudflare(
             user_id, item[0], item[1][:60], address,
         )),
         group([(user_id, "پاسارگارد")] if has_panel else [], lambda uid: inventory_panel(uid, address)),
+        search_gcore_profiles(gcore_profiles(user_id), address=address),
     )
     lines = [f"نتیجهٔ جست‌وجوی {address}"]
     for title, matches in (("🖥 سرورهای من", saved), ("☁️ دیتاسنترها", cloud),
-                           ("🌐 Cloudflare", dns), ("🛡 پاسارگارد", panel)):
+                           ("🌐 Cloudflare", dns), ("☁️ Gcore CDN", gcore_rows), ("🛡 پاسارگارد", panel)):
         if matches:
             lines.extend(("", title, *(f"• {line[:340]}" for line in matches)))
-    errors = cloud_errors + dns_errors + panel_errors
+    errors = cloud_errors + dns_errors + panel_errors + [f"Gcore · {label}" for label in gcore_errors]
     if len(lines) == 1:
         lines.append("در بخش‌های بررسی‌شده مورد منطبقی پیدا نشد.")
     if errors:
@@ -8564,7 +8671,8 @@ async def global_ip_text(update, context):
          InlineKeyboardButton("☁️ دیتاسنترها", callback_data="datacenters")],
         [InlineKeyboardButton("🌐 Cloudflare", callback_data="cloudflare"),
          InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")],
-        [InlineKeyboardButton("🔎 جست‌وجوی IP دیگر", callback_data="global_ip")],
+        [InlineKeyboardButton("🔎 جست‌وجوی IP دیگر", callback_data="global_ip"),
+         InlineKeyboardButton("☁️ Gcore CDN", callback_data="gcore")],
     ])
     for index in range(0, len(lines), 10):
         await message.reply_text("\n".join(lines[index:index + 10]), reply_markup=buttons)
@@ -8594,7 +8702,7 @@ async def handle_text(update, context):
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
-    if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename"}:
+    if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -8855,7 +8963,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
+    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(

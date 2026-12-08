@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from ipaddress import ip_address
 import re
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -80,8 +81,8 @@ async def create_host(token, host, source, protocol):
 
 
 
-async def resource_names(token):
-    names = {}
+async def resources(token):
+    resources_by_id = {}
     offset = 0
     while True:
         response = await request(token, "GET", "/cdn/resources",
@@ -89,13 +90,36 @@ async def resource_names(token):
         rows = response.get("results") if isinstance(response, dict) else response
         if not isinstance(rows, list) or any(not isinstance(row, dict) or "id" not in row for row in rows):
             raise APIError("فهرست هاست‌های جیکور قابل خواندن نبود.")
-        old_count = len(names)
-        names.update((str(row["id"]), str(row.get("cname") or row["id"])) for row in rows)
+        old_count = len(resources_by_id)
+        resources_by_id.update((str(row["id"]), row) for row in rows)
         if not rows or (not response.get("next") if isinstance(response, dict) else len(rows) < 50):
-            return names
-        if len(names) == old_count:
+            return list(resources_by_id.values())
+        if len(resources_by_id) == old_count:
             raise APIError("صفحه‌بندی فهرست هاست‌های جیکور کامل نشد.")
         offset += len(rows)
+
+
+async def resource_names(token):
+    return {str(row["id"]): str(row.get("cname") or row["id"]) for row in await resources(token)}
+
+
+async def origin_sources(token, group_id):
+    path = "/cdn/origin_groups/" + quote(str(group_id), safe="")
+    group = await request(token, "GET", path)
+    return [row["source"] for row in group.get("sources") or []
+            if isinstance(row, dict) and isinstance(row.get("source"), str)
+            and row.get("origin_type") in {None, "host"}]
+
+
+def source_hostname(source):
+    try:
+        return str(ip_address(source))
+    except ValueError:
+        try:
+            parsed = urlsplit("//" + source)
+            return parsed.hostname if parsed.username is None else None
+        except ValueError:
+            return None
 
 
 async def monthly_usage(token):
