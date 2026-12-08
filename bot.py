@@ -582,6 +582,7 @@ async def gcore_menu(message, account_id, name):
         [InlineKeyboardButton("🔑 تعویض کلید API", callback_data=f"gc:key:{account_id}"),
          InlineKeyboardButton("✏️ تغییر اسم حساب", callback_data=f"gc:rename:{account_id}")],
         [InlineKeyboardButton("➕ ساخت هاست Gcore برای XHTTP", callback_data=f"gc:new:{account_id}")],
+        [InlineKeyboardButton("📋 CDNهای این حساب", callback_data=f"gc:list:{account_id}:0")],
         [InlineKeyboardButton("📊 مصرف CDN", callback_data=f"gc:usage:{account_id}"),
          InlineKeyboardButton("🔎 جست‌وجوی همهٔ حساب‌ها", callback_data="gc:search")],
         [InlineKeyboardButton("⬅️ حساب‌ها", callback_data="gcore")],
@@ -622,6 +623,46 @@ async def show_gcore_usage(message, token, account_id, name):
     await gcore_menu(message, account_id, name)
 
 
+async def show_gcore_resources(message, token, account_id, name, page=0):
+    try:
+        resources = await gcore.resources(token)
+    except gcore.APIError as error:
+        await message.reply_text(str(error))
+        await gcore_menu(message, account_id, name)
+        return
+    resources.sort(key=lambda row: str(row.get("cname") or "").casefold())
+    size = 8
+    last = max(0, (len(resources) - 1) // size)
+    page = min(page, last)
+    lines = [f"📋 CDNهای حساب «{name}» · {len(resources)} هاست"]
+    if resources:
+        lines.append(f"صفحهٔ {page + 1} از {last + 1}\n")
+        for row in resources[page * size:(page + 1) * size]:
+            status = row.get("status") or "—"
+            if row.get("deleted"):
+                status = "حذف‌شده"
+            elif row.get("suspended"):
+                status = "معلق"
+            elif row.get("active") is False:
+                status = "غیرفعال"
+            elif status == "active":
+                status = "فعال"
+            hostname = str(row.get("cname") or f"منبع #{row['id']}")[:253]
+            lines.append(f"• {hostname} · {str(status)[:40]}")
+    else:
+        lines.append("هنوز هاست CDN در این حساب ثبت نشده.")
+    pages = []
+    if page:
+        pages.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"gc:list:{account_id}:{page - 1}"))
+    if page < last:
+        pages.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"gc:list:{account_id}:{page + 1}"))
+    controls = [pages] if pages else []
+    controls.append([InlineKeyboardButton("🔄 تازه‌سازی", callback_data=f"gc:list:{account_id}:{page}"),
+                     InlineKeyboardButton("⬅️ منوی حساب", callback_data=f"gc:account:{account_id}")])
+    await message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(controls),
+                             link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
 async def gcore_button(update, context):
     query = update.callback_query
     await query.answer()
@@ -642,8 +683,8 @@ async def gcore_button(update, context):
             page = int(action.rsplit(":", 1)[1]) if action.startswith("gc:page:") else 0
             await gcore_accounts_menu(message, user_id, page)
         return
-    _, operation, selected = action.split(":")
-    if operation in {"account", "rename", "key", "new", "usage"}:
+    _, operation, selected, *extra = action.split(":")
+    if operation in {"account", "rename", "key", "new", "usage", "list"}:
         clear(context)
         account_id = int(selected)
         profile = gcore_profile(user_id, account_id)
@@ -668,6 +709,8 @@ async def gcore_button(update, context):
                 return
             if operation == "usage":
                 await show_gcore_usage(message, token, account_id, name)
+            elif operation == "list":
+                await show_gcore_resources(message, token, account_id, name, int(extra[0]))
             else:
                 context.user_data["gcore"] = {
                     "step": "origin", "account_id": account_id, "account_name": name,
@@ -8963,7 +9006,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
+    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
