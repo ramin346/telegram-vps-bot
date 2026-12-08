@@ -395,6 +395,12 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS gcore_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS gcore_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                name TEXT NOT NULL COLLATE NOCASE, token BLOB NOT NULL, UNIQUE(user_id, name)
+            )
+        """)
     cloud_saved.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -420,6 +426,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM doprax_accounts
         UNION ALL SELECT 1 FROM nocthost_accounts
         UNION ALL SELECT 1 FROM gcore_accounts
+        UNION ALL SELECT 1 FROM gcore_profiles
         UNION ALL SELECT 1 FROM mizbanertebat_accounts
         UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
@@ -534,26 +541,53 @@ async def datacenters_button(update, context):
     ]))
 
 
-def gcore_token(user_id):
-    row = ADMIN_DB.execute("SELECT token FROM gcore_accounts WHERE user_id = ?", (user_id,)).fetchone()
-    return SERVER_CIPHER.decrypt(row[0]).decode() if row else None
+def gcore_profile(user_id, account_id):
+    return ADMIN_DB.execute("SELECT name, token FROM gcore_profiles WHERE user_id=? AND id=?",
+                            (user_id, account_id)).fetchone()
 
 
-async def gcore_menu(message):
-    await message.reply_text("☁️ Gcore CDN", reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔑 ثبت یا تعویض کلید API", callback_data="gc:key")],
-        [InlineKeyboardButton("➕ ساخت هاست Gcore برای XHTTP", callback_data="gc:new")],
-        [InlineKeyboardButton("📊 مصرف CDN", callback_data="gc:usage")],
-        [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")],
+async def gcore_accounts_menu(message, user_id, page=0):
+    with ADMIN_DB:
+        legacy = ADMIN_DB.execute("SELECT token FROM gcore_accounts WHERE user_id=?", (user_id,)).fetchone()
+        if legacy:
+            name = "حساب قبلی"
+            while ADMIN_DB.execute("SELECT 1 FROM gcore_profiles WHERE user_id=? AND name=?", (user_id, name)).fetchone():
+                name += " (قدیمی)"
+            ADMIN_DB.execute("INSERT INTO gcore_profiles(user_id,name,token) VALUES (?,?,?)", (user_id, name, legacy[0]))
+            ADMIN_DB.execute("DELETE FROM gcore_accounts WHERE user_id=?", (user_id,))
+    accounts = ADMIN_DB.execute("SELECT id,name FROM gcore_profiles WHERE user_id=? ORDER BY id",
+                                (user_id,)).fetchall()
+    page = min(page, max(0, (len(accounts) - 1) // 8))
+    rows = [[InlineKeyboardButton(name, callback_data=f"gc:account:{aid}")]
+            for aid, name in accounts[page * 8:(page + 1) * 8]]
+    pages = []
+    if page:
+        pages.append(InlineKeyboardButton("قبلی", callback_data=f"gc:page:{page - 1}"))
+    if (page + 1) * 8 < len(accounts):
+        pages.append(InlineKeyboardButton("بعدی", callback_data=f"gc:page:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    rows.extend([[InlineKeyboardButton("➕ افزودن حساب Gcore", callback_data="gc:add")],
+                 [InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")]])
+    await message.reply_text("☁️ حساب‌های Gcore CDN", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def gcore_menu(message, account_id, name):
+    await message.reply_text(f"☁️ Gcore CDN · {name}", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔑 تعویض کلید API", callback_data=f"gc:key:{account_id}"),
+         InlineKeyboardButton("✏️ تغییر اسم حساب", callback_data=f"gc:rename:{account_id}")],
+        [InlineKeyboardButton("➕ ساخت هاست Gcore برای XHTTP", callback_data=f"gc:new:{account_id}")],
+        [InlineKeyboardButton("📊 مصرف CDN", callback_data=f"gc:usage:{account_id}")],
+        [InlineKeyboardButton("⬅️ حساب‌ها", callback_data="gcore")],
     ]))
 
 
-async def show_gcore_usage(message, token):
+async def show_gcore_usage(message, token, account_id, name):
     try:
         start, usage = await gcore.monthly_usage(token)
     except gcore.APIError as error:
         await message.reply_text(str(error))
-        await gcore_menu(message)
+        await gcore_menu(message, account_id, name)
         return
     try:
         names = await gcore.resource_names(token)
@@ -569,7 +603,7 @@ async def show_gcore_usage(message, token):
 
     total = sum(usage.values())
     await message.reply_text(
-        f"📊 مصرف CDN ماه جاری\nاز {start:%Y-%m-%d} به وقت UTC"
+        f"📊 مصرف CDN ماه جاری · {name}\nاز {start:%Y-%m-%d} به وقت UTC"
         f"\nمصرف کل گزارش‌شده: {traffic_size(total)}"
         "\nآمار تجمیعی دو ساعت اخیر را پوشش نمی‌دهد."
         + ("\nنام هاست‌ها دریافت نشد. شناسهٔ منابع نمایش داده می‌شود." if names_error else ""),
@@ -579,7 +613,7 @@ async def show_gcore_usage(message, token):
         lines = [f"• {names.get(key, f'منبع #{key}')[:250]} · {traffic_size(usage.get(key, 0))}"
                  for key in resource_ids[offset:offset + 10]]
         await message.reply_text("\n".join(lines))
-    await gcore_menu(message)
+    await gcore_menu(message, account_id, name)
 
 
 async def gcore_button(update, context):
@@ -590,27 +624,47 @@ async def gcore_button(update, context):
     message = query.message
     user_id = update.effective_user.id
     action = query.data
-    if action in {"gcore", "gc:key", "gc:new", "gc:usage"}:
+    if action in {"gcore", "gc:add"} or action.startswith("gc:page:"):
         clear(context)
-        if action == "gcore":
-            await gcore_menu(message)
-        elif action == "gc:key":
-            context.user_data["gcore"] = {"step": "token"}
-            await message.reply_text("کلید API جیکور با دسترسی خواندن و ساخت منابع CDN را بفرست.")
+        if action == "gc:add":
+            context.user_data["gcore"] = {"step": "account_name"}
+            await message.reply_text("اسم حساب جدید جیکور را بفرست.")
+        else:
+            page = int(action.rsplit(":", 1)[1]) if action.startswith("gc:page:") else 0
+            await gcore_accounts_menu(message, user_id, page)
+        return
+    _, operation, selected = action.split(":")
+    if operation in {"account", "rename", "key", "new", "usage"}:
+        clear(context)
+        account_id = int(selected)
+        profile = gcore_profile(user_id, account_id)
+        if profile is None:
+            await gcore_accounts_menu(message, user_id)
+            return
+        name, encrypted = profile
+        if operation == "account":
+            await gcore_menu(message, account_id, name)
+        elif operation == "rename":
+            context.user_data["gcore"] = {"step": "rename", "account_id": account_id}
+            await message.reply_text(f"اسم جدید حساب «{name}» را بفرست.")
+        elif operation == "key":
+            context.user_data["gcore"] = {"step": "token", "account_id": account_id}
+            await message.reply_text(f"کلید API حساب «{name}» با دسترسی CDN را بفرست.")
         else:
             try:
-                token = gcore_token(user_id)
+                token = SERVER_CIPHER.decrypt(encrypted).decode()
             except InvalidToken:
-                token = None
-            if token is None:
-                await message.reply_text("اول کلید API جیکور را ثبت کن.")
-                await gcore_menu(message)
+                await message.reply_text("کلید ذخیره‌شده خوانده نشد. کلید همین حساب را تعویض کن.")
+                await gcore_menu(message, account_id, name)
                 return
-            if action == "gc:usage":
-                await show_gcore_usage(message, token)
-                return
-            context.user_data["gcore"] = {"step": "origin", "token_marker": hashlib.sha256(token.encode()).digest()}
-            await message.reply_text("IP عمومی یا نام دامنهٔ سرور مبدأ را بدون پورت بفرست. پورت مبدأ 2020 است.")
+            if operation == "usage":
+                await show_gcore_usage(message, token, account_id, name)
+            else:
+                context.user_data["gcore"] = {
+                    "step": "origin", "account_id": account_id, "account_name": name,
+                    "token_marker": hashlib.sha256(token.encode()).digest(),
+                }
+                await message.reply_text("IP عمومی یا نام دامنهٔ سرور مبدأ را بدون پورت بفرست. پورت مبدأ 2020 است.")
         return
     draft = context.user_data.get("gcore", {})
     _, nonce, choice = action.split(":")
@@ -620,7 +674,7 @@ async def gcore_button(update, context):
     if draft.get("step") == "protocol" and choice in {"HTTP", "HTTPS"}:
         draft.update(step="confirm", protocol=choice)
         await message.reply_text(
-            f"منبع CDN برای {draft['host']} ساخته شود؟\nمبدأ: {draft['origin']}:2020 ({choice})\n"
+            f"منبع CDN برای {draft['host']} در حساب «{draft['account_name']}» ساخته شود؟\nمبدأ: {draft['origin']}:2020 ({choice})\n"
             "ساخت و استفاده ممکن است طبق تعرفهٔ حساب هزینه داشته باشد.",
             reply_markup=nonce_keyboard(draft, [[("✅ تأیید ساخت", "confirm")]], "gc"),
         )
@@ -628,14 +682,20 @@ async def gcore_button(update, context):
     if draft.get("step") != "confirm" or choice != "confirm":
         return
     draft.pop("nonce", None)
+    account_id = draft["account_id"]
+    name = draft["account_name"]
     try:
-        token = gcore_token(user_id)
-        if not token or hashlib.sha256(token.encode()).digest() != draft["token_marker"]:
+        profile = gcore_profile(user_id, account_id)
+        if not profile:
+            raise gcore.APIError("حساب جیکور در دسترس نیست.")
+        name, encrypted = profile
+        token = SERVER_CIPHER.decrypt(encrypted).decode()
+        if hashlib.sha256(token.encode()).digest() != draft["token_marker"]:
             raise gcore.APIError("کلید API تغییر کرده. ساخت هاست را دوباره شروع کن.")
         result = await gcore.create_host(token, draft["host"], draft["origin"], draft["protocol"])
     except (gcore.APIError, InvalidToken) as exc:
         await message.reply_text(str(exc) if isinstance(exc, gcore.APIError) else "کلید ذخیره‌شده خوانده نشد.")
-        await gcore_menu(message)
+        await gcore_menu(message, account_id, name)
         return
     finally:
         clear(context)
@@ -643,13 +703,38 @@ async def gcore_button(update, context):
     await message.reply_text("آدرس هاست")
     await send_code(message, str(result["cname"]), copy=True)
     await message.reply_text("این هاست روی دامنهٔ آمادهٔ Gcore است. فعال‌شدن منبع ممکن است چند دقیقه طول بکشد.")
-    await gcore_menu(message)
+    await gcore_menu(message, account_id, name)
 
 
 async def gcore_text(update, context):
     message = update.message
     draft = context.user_data["gcore"]
     value = message.text.strip()
+    user_id = update.effective_user.id
+    if draft["step"] in {"account_name", "rename"}:
+        if not value.isprintable() or not 1 <= len(value) <= 48:
+            await message.reply_text("اسم حساب باید ۱ تا ۴۸ کاراکتر باشد.")
+            return
+        try:
+            if draft["step"] == "rename":
+                with ADMIN_DB:
+                    saved = ADMIN_DB.execute("UPDATE gcore_profiles SET name=? WHERE user_id=? AND id=?",
+                                             (value, user_id, draft["account_id"])).rowcount
+                clear(context)
+                if saved:
+                    await message.reply_text("✅ اسم حساب تغییر کرد.")
+                    await gcore_menu(message, draft["account_id"], value)
+                else:
+                    await gcore_accounts_menu(message, user_id)
+                return
+            if ADMIN_DB.execute("SELECT 1 FROM gcore_profiles WHERE user_id=? AND name=?", (user_id, value)).fetchone():
+                raise sqlite3.IntegrityError()
+        except sqlite3.IntegrityError:
+            await message.reply_text("این اسم قبلاً استفاده شده. اسم دیگری بفرست.")
+            return
+        draft.update(step="token", account_name=value)
+        await message.reply_text("کلید API جیکور با دسترسی خواندن و ساخت منابع CDN را بفرست.")
+        return
     if draft["step"] == "token":
         await delete_secret_message(message)
         if not re.fullmatch(r"[!-~]{8,512}", value):
@@ -660,14 +745,30 @@ async def gcore_text(update, context):
         except gcore.APIError as exc:
             await message.reply_text(str(exc))
             return
-        with ADMIN_DB:
-            ADMIN_DB.execute("""
-                INSERT INTO gcore_accounts VALUES (?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
-            """, (update.effective_user.id, SERVER_CIPHER.encrypt(value.encode())))
+        secret = SERVER_CIPHER.encrypt(value.encode())
+        account_id = draft.get("account_id")
+        try:
+            with ADMIN_DB:
+                if account_id is None:
+                    account_id = ADMIN_DB.execute(
+                        "INSERT INTO gcore_profiles(user_id,name,token) VALUES (?,?,?)",
+                        (user_id, draft["account_name"], secret),
+                    ).lastrowid
+                    saved = True
+                else:
+                    saved = ADMIN_DB.execute("UPDATE gcore_profiles SET token=? WHERE user_id=? AND id=?",
+                                             (secret, user_id, account_id)).rowcount
+        except sqlite3.IntegrityError:
+            draft["step"] = "account_name"
+            await message.reply_text("این اسم قبلاً استفاده شده. اسم دیگری بفرست.")
+            return
         clear(context)
+        if not saved:
+            await gcore_accounts_menu(message, user_id)
+            return
+        name, _ = gcore_profile(user_id, account_id)
         await message.reply_text("✅ اتصال CDN تأیید و کلید رمزگذاری شد.")
-        await gcore_menu(message)
+        await gcore_menu(message, account_id, name)
     elif draft["step"] == "origin":
         try:
             draft["origin"] = gcore.origin(value)
@@ -6574,7 +6675,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'gcore_accounts'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'gcore_accounts', 'gcore_profiles'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -8493,7 +8594,7 @@ async def handle_text(update, context):
     if state.get("totp", {}).get("step") in {"name", "rename", "secret", "recipient", "bulk_recipient"}:
         await totp_text(update, context)
         return
-    if state.get("gcore", {}).get("step") in {"token", "origin", "hostname"}:
+    if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename"}:
         await gcore_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -8754,7 +8855,7 @@ if __name__ == "__main__":
         doprax_button,
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
-    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:key|new|usage|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
+    add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
