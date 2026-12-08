@@ -594,7 +594,6 @@ async def gcore_button(update, context):
         token = gcore_token(user_id)
         if not token or hashlib.sha256(token.encode()).digest() != draft["token_marker"]:
             raise gcore.APIError("کلید API تغییر کرده. ساخت هاست را دوباره شروع کن.")
-        account = await gcore.account(token)
         result = await gcore.create_host(token, draft["host"], draft["origin"], draft["protocol"])
     except (gcore.APIError, InvalidToken) as exc:
         await message.reply_text(str(exc) if isinstance(exc, gcore.APIError) else "کلید ذخیره‌شده خوانده نشد.")
@@ -605,12 +604,7 @@ async def gcore_button(update, context):
     await message.reply_text(f"✅ منبع CDN ساخته شد. شناسه: {result['id']}")
     await message.reply_text("آدرس هاست")
     await send_code(message, str(result["cname"]), copy=True)
-    if account.get("cname"):
-        await message.reply_text("مقصد رکورد CNAME در DNS")
-        await send_code(message, str(account["cname"]), copy=True)
-    await message.reply_text(
-        "رکورد CNAME هاست را در DNS تنظیم کن. برای اتصال HTTPS، گواهی هاست را در پنل Gcore فعال کن."
-    )
+    await message.reply_text("این هاست روی دامنهٔ آمادهٔ Gcore است. فعال‌شدن منبع ممکن است چند دقیقه طول بکشد.")
     await gcore_menu(message)
 
 
@@ -643,12 +637,12 @@ async def gcore_text(update, context):
             await message.reply_text("یک IP عمومی یا نام دامنهٔ معتبر بدون پورت بفرست.")
             return
         draft["step"] = "hostname"
-        await message.reply_text("نام هاست CDN روی دامنهٔ خودت را بفرست، مثلاً xhttp.example.com.")
+        await message.reply_text("فقط اسم دلخواه قبل از .gcorecdn.com را بفرست، مثلاً my-node.")
     elif draft["step"] == "hostname":
         try:
-            draft["host"] = gcore.hostname(value)
+            draft["host"] = gcore.shared_hostname(value)
         except ValueError:
-            await message.reply_text("نام دامنه یا ساب‌دامنهٔ معتبر بفرست.")
+            await message.reply_text("اسم را با ۵ تا ۶۳ حرف انگلیسی، عدد یا خط تیرهٔ میانی بفرست.")
             return
         if draft["host"] == draft["origin"]:
             await message.reply_text("هاست CDN و نام مبدأ باید متفاوت باشند.")

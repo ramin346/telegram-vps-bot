@@ -1,12 +1,14 @@
 """Gcore CDN resource creation via the official API."""
 
 from ipaddress import ip_address
+import re
 
 import httpx
 
 from cloudflare import domain
 
 ORIGIN_PORT = 2020
+SHARED_DOMAIN = "gcorecdn.com"
 BASE_URL = "https://api.gcore.com"
 
 
@@ -29,6 +31,13 @@ def hostname(value):
     if "." not in name or name.rsplit(".", 1)[1].isdigit():
         raise ValueError("Expected a hostname")
     return name
+
+
+def shared_hostname(label):
+    label = label.lower()
+    if label.startswith("xn--") or not re.fullmatch(r"[a-z0-9][a-z0-9-]{3,61}[a-z0-9]", label):
+        raise ValueError("Invalid Gcore domain label")
+    return f"{label}.{SHARED_DOMAIN}"
 
 
 async def request(token, method, path, *, payload=None):
@@ -60,7 +69,7 @@ async def account(token):
 async def create_host(token, host, source, protocol):
     result = await request(token, "POST", "/cdn/resources", payload={
         "cname": host, "origin": f"{source}:{ORIGIN_PORT}", "originProtocol": protocol,
-        "active": True, "options": {"edge_cache_settings": {"enabled": True, "value": "0s"}},
+        "active": True, "sslEnabled": True, "options": {"edge_cache_settings": {"enabled": True, "value": "0s"}},
     })
     if not result.get("id") or not result.get("cname"):
         raise APIError("پاسخ ساخت ناقص بود. قبل از تلاش دوباره، فهرست منابع CDN جیکور را بررسی کن.")
