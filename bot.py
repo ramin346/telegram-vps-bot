@@ -4716,6 +4716,9 @@ PANEL_DISCONNECTED_STATES = {
 }
 
 
+PANEL_BULK_DELETE_STATES = PANEL_DISCONNECTED_STATES.keys() - {"disabled"}
+
+
 async def show_disconnected_nodes(message, state, panel, page=0):
     nodes = [node for node in await panel.nodes() if node["status"] in PANEL_DISCONNECTED_STATES]
     nodes.sort(key=lambda node: (node["name"].casefold(), node["id"]))
@@ -4723,7 +4726,7 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     page = min(page, max(0, (len(nodes) - 1) // size))
     offset = page * size
     nonce = secrets.token_hex(8)
-    for key in ("replace_source", "replace_choices", "replace_target", "replace_ids", "confirm_id"):
+    for key in ("replace_source", "replace_choices", "replace_target", "replace_ids", "confirm_id", "bulk_delete"):
         state.pop(key, None)
     state.update(nonce=nonce, page=page, visible={
         node["id"]: (node["name"], node["address"]) for node in nodes[offset:offset + size]
@@ -4744,6 +4747,15 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     if offset + size < len(nodes):
         controls.append(InlineKeyboardButton("صفحهٔ بعد ➡️", callback_data=f"pn:{nonce}:page:{page + 1}"))
     rows = [controls] if controls else []
+    state["bulk_candidates"] = {
+        node["id"]: (node["name"], node["address"])
+        for node in nodes if node["status"] in PANEL_BULK_DELETE_STATES
+    }
+    if state["bulk_candidates"]:
+        rows.append([colored_button(
+            f"🗑 حذف دسته‌جمعی ({len(state['bulk_candidates'])})",
+            f"pn:{nonce}:bulk:0", "danger",
+        )])
     rows.append([InlineKeyboardButton("🔄 تازه‌سازی", callback_data=f"pn:{nonce}:page:{page}"),
                  InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")])
     text = f"نودهای قطع یا غیرفعال: {len(nodes)}" if nodes else "نود قطع یا غیرفعالی پیدا نشد."
@@ -4829,6 +4841,48 @@ async def handle_host_replacement(message, state, panel, action, value):
     await show_disconnected_nodes(message, state, panel, state["page"])
 
 
+async def handle_disconnected_bulk_delete(message, state, panel, action):
+    if action == "bulk":
+        candidates = state.pop("bulk_candidates", {})
+        if not candidates:
+            return
+        nonce = state["nonce"] = secrets.token_hex(8)
+        state["bulk_delete"] = candidates
+        await message.reply_text(
+            f"همهٔ {len(candidates)} نود قطع در تمام صفحه‌ها از پنل پاسارگارد حذف شوند؟"
+            "\nنودهایی که دوباره وصل شده‌اند یا غیرفعال‌اند، حفظ می‌شوند.",
+            reply_markup=InlineKeyboardMarkup([[
+                colored_button("🗑 تأیید حذف دسته‌جمعی", f"pn:{nonce}:bulkconfirm:0", "danger"),
+                InlineKeyboardButton("لغو", callback_data=f"pn:{nonce}:page:{state['page']}"),
+            ]]),
+        )
+        return
+
+    candidates = state.pop("bulk_delete", {})
+    if not candidates:
+        return
+    state.pop("nonce", None)
+    deleted = skipped = failed = 0
+    for node_id, identity in candidates.items():
+        try:
+            node = await panel.request("GET", f"node/{node_id}")
+            if ((node["name"], node["address"]) != identity
+                    or node["status"] not in PANEL_BULK_DELETE_STATES):
+                skipped += 1
+                continue
+            await panel.request("DELETE", f"node/{node_id}")
+            deleted += 1
+        except (pasarguard.PanelError, KeyError, TypeError):
+            failed += 1
+    await message.reply_text(
+        f"حذف‌شده: {deleted}\nکنار گذاشته‌شده به‌دلیل تغییر وضعیت یا مشخصات: {skipped}"
+        f"\nحذف تأیید نشد: {failed}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 فهرست نودهای قطع", callback_data="pg:disconnected"),
+        ]]),
+    )
+
+
 async def disconnected_nodes_button(update, context):
     query = update.callback_query
     await query.answer()
@@ -4850,6 +4904,10 @@ async def disconnected_nodes_button(update, context):
             raise pasarguard.PanelError("این دکمه قدیمی است. فهرست نودهای قطع را دوباره باز کن.")
         value = int(raw_id)
         async with pasarguard.connect(url, credentials) as panel:
+            if action in {"bulk", "bulkconfirm"}:
+                if nonce == state.get("nonce"):
+                    await handle_disconnected_bulk_delete(message, state, panel, action)
+                return
             if action == "page":
                 await show_disconnected_nodes(message, state, panel, value)
                 return
@@ -9063,7 +9121,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(dns_watch_button, pattern=r"^dw:(?:menu|setup|stop)$"))
     add(CallbackQueryHandler(
         disconnected_nodes_button,
-        pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm|replace|targets|target|apply):[0-9]{1,19})$",
+        pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm|replace|targets|target|apply|bulk|bulkconfirm):[0-9]{1,19})$",
     ))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
