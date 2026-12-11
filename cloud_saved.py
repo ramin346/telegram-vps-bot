@@ -89,12 +89,27 @@ def save_profile(db, user_id, folder_id, name, username, address, secret):
     """, (server_id, name))
 
 
+def provider_folder(provider):
+    return {
+        "hetzner": "Hetzner",
+        "kamatera": "Kamatera",
+        "cherry": "Cherry Servers",
+        "linode": "Linode",
+        "vultr": "Vultr",
+        "aws": "AWS",
+        "doprax": "Doprax",
+        "nocthost": "NoctHost",
+        "mizbanertebat": "میزبان ارتباط",
+    }.get(provider, provider)
+
+
 def add(db, user_id, provider, remote_id, region, name, username, secret, *, account_id=None, address=None):
     now = int(time.time())
+    folder = provider_folder(provider)
     with db:
-        db.execute("INSERT OR IGNORE INTO server_folders (user_id, name) VALUES (?, ?)", (user_id, region))
+        db.execute("INSERT OR IGNORE INTO server_folders (user_id, name) VALUES (?, ?)", (user_id, folder))
         folder_id = db.execute(
-            "SELECT id FROM server_folders WHERE user_id = ? AND name = ?", (user_id, region),
+            "SELECT id FROM server_folders WHERE user_id = ? AND name = ?", (user_id, folder),
         ).fetchone()[0]
         if address:
             save_profile(db, user_id, folder_id, name, username, address, secret)

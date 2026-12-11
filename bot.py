@@ -2454,7 +2454,11 @@ async def show_server_folders(update, context, page=0, *, moving=None):
     if moving is None:
         state.pop("moving_server", None)
         state.pop("folder_id", None)
-        rows = [[InlineKeyboardButton("📁 ساخت پوشه", callback_data=f"s:{token}:folder_new:0")]]
+        state.pop("server_search_ip", None)
+        rows = [
+            [InlineKeyboardButton("📁 ساخت پوشه", callback_data=f"s:{token}:folder_new:0")],
+            [InlineKeyboardButton("🔎 جست‌وجوی سرور با IP", callback_data=f"s:{token}:search:0")],
+        ]
         verb = "folder"
         page_verb = "folders_page"
     else:
@@ -2524,7 +2528,16 @@ async def show_servers(update, context, page=0):
     user_id = update.effective_user.id
     state = context.user_data
     folder_id = state.get("folder_id")
-    if folder_id is None:
+    search_ip = state.get("server_search_ip")
+    if search_ip is not None:
+        candidates = ADMIN_DB.execute("""
+            SELECT s.id, s.host, s.port, s.username, n.name FROM servers s
+            LEFT JOIN cloud_saved_names n ON n.server_id = s.id
+            WHERE s.user_id = ? ORDER BY s.id DESC
+        """, (user_id,))
+        matches = [row for row in candidates if inventory_ip_matches(search_ip, [row[1]])]
+        rows = matches[page * 8:page * 8 + 9]
+    elif folder_id is None:
         rows = ADMIN_DB.execute(
             """
             SELECT s.id, s.host, s.port, s.username, n.name FROM servers s
@@ -2563,10 +2576,15 @@ async def show_servers(update, context, page=0):
         keyboard.append(navigation)
     if state.get("action") and state["action"] != "panel_install":
         keyboard.append([InlineKeyboardButton("➕ سرور جدید", callback_data=f"s:{token}:new:0")])
-    back = "cancel" if folder_id is None else f"s:{token}:folders_page:0"
+    back = "cancel" if folder_id is None and search_ip is None else f"s:{token}:folders_page:0"
     keyboard.append([InlineKeyboardButton("بازگشت", callback_data=back)])
     title = "یک سرور انتخاب کن." if rows else "در این پوشه سروری نیست."
-    if folder_id is not None:
+    if search_ip is not None:
+        title = f"نتیجهٔ جست‌وجوی {search_ip}\n" + (
+            "یک سرور انتخاب کن." if rows else "سروری با این IP پیدا نشد."
+        )
+        keyboard.insert(0, [InlineKeyboardButton("🔎 جست‌وجوی IP دیگر", callback_data=f"s:{token}:search:0")])
+    elif folder_id is not None:
         folder = ADMIN_DB.execute(
             "SELECT name FROM server_folders WHERE user_id = ? AND id = ?", (user_id, folder_id),
         ).fetchone()
@@ -2617,6 +2635,14 @@ async def server_button(update, context):
     if verb == "folders_page":
         await show_server_folders(update, context, number)
         return
+    if verb == "search":
+        state.pop("servers_token", None)
+        state["server_search_pending"] = True
+        await query.message.reply_text(
+            "IP سرور را بفرست.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data="my_servers")]]),
+        )
+        return
     if verb == "folder_new":
         state.pop("servers_token", None)
         state["folder_pending"] = True
@@ -2638,6 +2664,7 @@ async def server_button(update, context):
         server_id = state.pop("moving_server")
         if move_server_to_folder(ADMIN_DB, user_id, server_id, number):
             state["folder_id"] = number
+            state.pop("server_search_ip", None)
             await query.message.reply_text("پوشهٔ سرور به‌روزرسانی شد.")
         else:
             await query.message.reply_text("سرور یا پوشه پیدا نشد.")
@@ -3556,8 +3583,8 @@ def store_created_server(user_id, provider, remote_id, region, name, *, instance
     except sqlite3.Error:
         return "VPS ساخته شد، اما ذخیرهٔ آن در «سرورهای من» ناموفق بود."
     if address:
-        return f"در «سرورهای من ← {region}» ذخیره شد."
-    return f"پس از تخصیص IP، در «سرورهای من ← {region}» ذخیره می‌شود."
+        return f"در «سرورهای من ← {cloud_saved.provider_folder(provider)}» ذخیره شد."
+    return f"پس از تخصیص IP، در «سرورهای من ← {cloud_saved.provider_folder(provider)}» ذخیره می‌شود."
 
 
 async def kamatera_created_instance(pending):
@@ -8823,6 +8850,17 @@ async def handle_text(update, context):
     if private_operator(update) and state.get("ssh_host_change", {}).get("waiting"):
         await ssh_host_key_text(update, context)
         return
+    if state.get("server_search_pending"):
+        try:
+            address = ip_address(message.text.strip())
+        except ValueError:
+            await message.reply_text("یک آدرس معتبر IPv4 یا IPv6 بفرست.")
+            return
+        state.pop("server_search_pending")
+        state.pop("folder_id", None)
+        state["server_search_ip"] = address
+        await show_servers(update, context)
+        return
     if state.get("global_ip_input"):
         await global_ip_text(update, context)
         return
@@ -9170,7 +9208,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(sudoku_button, pattern=sudoku_install.CALLBACK_PATTERN))
     add(CallbackQueryHandler(
         server_button,
-        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
+        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|search|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
     ))
     add(CallbackQueryHandler(
         license_button,
