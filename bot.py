@@ -955,6 +955,46 @@ async def doprax_menu(message):
     ]))
 
 
+def datacenter_node_controls(state, markup, address, *, ssh_endpoint=None):
+    state.pop("node_shortcut", None)
+    if not address and not ssh_endpoint:
+        return markup
+    nonce = secrets.token_hex(8)
+    endpoint = ssh_endpoint or (address, 22)
+    state["node_shortcut"] = (nonce, address, endpoint)
+    buttons = [colored_button("🛠 نود کردن این سرور", f"dcnode:{nonce}:install")]
+    if address:
+        buttons.append(colored_button("📊 مصرف در پنل", f"dcnode:{nonce}:usage"))
+    return InlineKeyboardMarkup([*markup.inline_keyboard, buttons])
+
+
+async def datacenter_node_button(update, context):
+    query = update.callback_query
+    if not private_admin(update):
+        await query.answer()
+        return
+    _, nonce, action = query.data.split(":")
+    shortcut = next((
+        entry["node_shortcut"] for entry in context.user_data.values()
+        if isinstance(entry, dict) and entry.get("node_shortcut", (None,))[0] == nonce
+    ), None)
+    if shortcut is None:
+        await query.answer("جزئیات سرور را دوباره باز کن.")
+        return
+    await query.answer()
+    _, address, endpoint = shortcut
+    clear(context)
+    if action == "usage":
+        if address:
+            await ask_panel_ip_usage_window(query.message, context, address)
+        return
+    context.user_data.update(action="node", address=endpoint)
+    await query.message.reply_text(
+        f"برای نصب نود پاسارگارد روی {endpoint[0]}، نام کاربری SSH را بفرست. مثلاً root یا ubuntu.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="cancel")]]),
+    )
+
+
 def datacenter_server_label(name, status, address):
     if not address:
         return f"{name} · {status}"[:64]
@@ -997,7 +1037,7 @@ async def doprax_show_details(message, state, token, instance):
     await message.reply_text(
         f"{state['name']}\nشناسه: {instance}\nوضعیت: {vm.get('status') or '—'}"
         f"\nIPv4: {net.get('public_ipv4') or '—'}\nIPv6: {net.get('public_ipv6') or '—'}",
-        reply_markup=nonce_keyboard(state, rows, "dp"),
+        reply_markup=datacenter_node_controls(state, nonce_keyboard(state, rows, "dp"), cloud_saved.public_address([net.get("public_ipv4"), net.get("public_ipv6")])),
     )
 
 
@@ -1191,9 +1231,20 @@ async def nocthost_details(message, state, server):
     elif str(server.get("status", "")).upper() == "STOPPED":
         buttons.append([("روشن", "start")])
     buttons.append([("🗑 حذف", "delete")])
-    await message.reply_text(text, reply_markup=nonce_keyboard(
-        state, buttons + [[("⬅️ سرورها", "list")]], "np",
-    ))
+    nat_ip = cloud_saved.public_address([nat.get("ipv4")])
+    endpoint = None
+    if nat_ip and str(nat.get("sshPort") or "").isdigit():
+        port = int(nat["sshPort"])
+        if 1 <= port <= 65535:
+            endpoint = (nat_ip, port)
+    await message.reply_text(
+        text,
+        reply_markup=datacenter_node_controls(
+            state, nonce_keyboard(state, buttons + [[("⬅️ سرورها", "list")]], "np"),
+            cloud_saved.public_address([server.get("ipv4"), server.get("ipv6"), nat_ip]),
+            ssh_endpoint=endpoint,
+        ),
+    )
 
 
 async def nocthost_deposit(message, deposit, *, network=None):
@@ -4067,11 +4118,11 @@ async def kamatera_server_button(update, context):
         f"آدرس‌ها: {', '.join(addresses)[:1500] or '—'}\n"
         f"دیسک (GB): {detail.get('disks') or '—'}\n"
         f"تعرفه: {detail.get('billing') or '—'}",
-        reply_markup=kamatera_controls(state, [
+        reply_markup=datacenter_node_controls(state, kamatera_controls(state, [
             [(label, f"power:{power}") for power, label in POWER_LABELS.items()],
             [("🗑 حذف سرور", "delete:0")],
             [("تازه‌سازی وضعیت", f"detail:{index}"), ("بازگشت به فهرست", f"page:{index // 8}")],
-        ]),
+        ]), cloud_saved.public_address(addresses)),
     )
 
 
@@ -4284,7 +4335,7 @@ async def aws_show_instance(message, state, instance):
         f"منطقه: {state['region']}\nنوع: {instance.get('InstanceType', '—')}\nوضعیت: {status}\n"
         f"IPv4 عمومی: {instance.get('PublicIpAddress', '—')}\nIPv4 خصوصی: {instance.get('PrivateIpAddress', '—')}"
         + (f"\nIPv6: {', '.join(ipv6)}" if ipv6 else ""),
-        reply_markup=nonce_keyboard(state, buttons, "awp"),
+        reply_markup=datacenter_node_controls(state, nonce_keyboard(state, buttons, "awp"), cloud_saved.public_address([instance.get("PublicIpAddress"), *ipv6])),
     )
 
 
@@ -4687,6 +4738,10 @@ async def panel_ip_usage_text(update, context):
     except ValueError:
         await message.reply_text("یک IPv4 یا IPv6 معتبر و بدون پورت بفرست.")
         return
+    await ask_panel_ip_usage_window(message, context, address)
+
+
+async def ask_panel_ip_usage_window(message, context, address):
     nonce = secrets.token_hex(8)
     context.user_data["pasarguard"] = {"step": "usage_window", "usage_address": str(address), "usage_nonce": nonce}
     await message.reply_text(f"بازهٔ مصرف {address} رو انتخاب کن.",
@@ -5216,11 +5271,11 @@ async def show_linode_details(message, state, token):
     await message.reply_text(
         f"سرور: {state['instance_label']}\nوضعیت: {instance.get('status', '—')}\n"
         f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\nIP: {ips or '—'}",
-        reply_markup=linode_keyboard(state, [
+        reply_markup=datacenter_node_controls(state, linode_keyboard(state, [
             [(label, operation) for operation, label in linode.POWER.items()],
             [("⬆️ ارتقای RAM و CPU", "resize"), ("🗑 حذف سرور", "delete")],
             [("تازه‌سازی وضعیت", "refresh"), ("بازگشت به فهرست", "list")],
-        ]),
+        ]), cloud_saved.instance_address("linode", instance)),
     )
 
 
@@ -5544,7 +5599,7 @@ async def show_hetzner_server(message, state, token):
         f"حساب: {state['account_name']}\nسرور: {state['name']}\nوضعیت: {server.get('status') or '—'}\n"
         f"لوکیشن: {location or '—'}\nپلن: {plan or '—'}\nIP: {', '.join(ip for ip in addresses if ip) or '—'}"
         + ("\nمحافظت در برابر حذف فعال است." if (server.get("protection") or {}).get("delete") else ""),
-        reply_markup=hetzner_keyboard(state, rows),
+        reply_markup=datacenter_node_controls(state, hetzner_keyboard(state, rows), cloud_saved.public_address(addresses)),
     )
 
 
@@ -6967,11 +7022,11 @@ async def show_vultr_instance(message, state, token):
         f"سرور: {state['label']}\nوضعیت ساخت: {instance.get('status') or '—'}\n"
         f"وضعیت برق: {instance.get('power_status') or '—'}\nمنطقه: {instance.get('region') or '—'}\n"
         f"پلن: {instance.get('plan') or '—'}\nIP: {', '.join(ips) or '—'}",
-        reply_markup=vultr_keyboard(state, [
+        reply_markup=datacenter_node_controls(state, vultr_keyboard(state, [
             [(label, operation) for operation, label in vultr.POWER.items()],
             [("🔑 رمز اولیه", "password"), ("🗑 حذف سرور", "delete")],
             [("🔄 تازه‌سازی", "refresh"), ("بازگشت به فهرست", "list")],
-        ]),
+        ]), cloud_saved.public_address(ips)),
     )
 
 
@@ -7771,11 +7826,11 @@ async def show_cherry_server(message, state, token):
     await message.reply_text(
         f"سرور: {state['label']}\nوضعیت: {server.get('status') or server.get('state') or '—'}\n"
         f"دیتاسنتر: {region.get('location') or region.get('slug') or '—'}\nIP: {', '.join(addresses)[:1500] or '—'}",
-        reply_markup=cherry_keyboard(state, [
+        reply_markup=datacenter_node_controls(state, cherry_keyboard(state, [
             [(caption, action) for action, caption in cherry.POWER.items()],
             [("🔑 رمز اولیه", "password"), ("🗑 حذف سرور", "delete")],
             [("🔄 تازه‌سازی", "refresh"), ("بازگشت به فهرست", "list")],
-        ]),
+        ]), cloud_saved.instance_address("cherry", server)),
     )
 
 
@@ -9197,6 +9252,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
+    add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
