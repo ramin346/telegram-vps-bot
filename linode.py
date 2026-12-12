@@ -47,16 +47,19 @@ async def regions():
     return [row for row in await catalog("/regions") if row.get("status") == "ok" and "Linodes" in row.get("capabilities", [])]
 
 
-async def region_options(region):
-    availability, plans, images = await asyncio.gather(
+async def available_types(region):
+    availability, plans = await asyncio.gather(
         request("GET", "/regions/" + quote(region, safe="") + "/availability"),
         catalog("/linode/types"),
-        catalog("/images"),
     )
     if not isinstance(availability, list):
         raise APIError()
     available = {row["plan"] for row in availability if row.get("available") and row.get("plan")}
-    plans = [row for row in plans if row.get("id") in available and price(row, region)]
+    return [row for row in plans if row.get("id") in available and price(row, region)]
+
+
+async def region_options(region):
+    plans, images = await asyncio.gather(available_types(region), catalog("/images"))
     images = [
         row for row in images if row.get("id") and row.get("status") == "available"
         and not row.get("deprecated") and (not row.get("regions") or region in row["regions"])
@@ -92,3 +95,10 @@ async def set_power(token, instance_id, operation):
 
 async def delete_instance(token, instance_id):
     await request("DELETE", instance_path(instance_id), token)
+
+
+async def resize(token, instance_id, plan_id):
+    await request("POST", f"{instance_path(instance_id)}/resize", token, payload={
+        "type": plan_id,
+        "allow_auto_disk_resize": False,
+    })

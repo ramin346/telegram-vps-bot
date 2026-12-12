@@ -4177,6 +4177,7 @@ async def kamatera_text(update, context):
 
 
 LINODE_PICKERS = {
+    "resize": "پلن بالاتر را برای ارتقای RAM یا vCPU انتخاب کن.",
     "region": "منطقهٔ Linode را انتخاب کن.",
     "image": "ایمیج سیستم‌عامل را انتخاب کن.",
     "type": "پلن Linode را انتخاب کن.",
@@ -4202,7 +4203,13 @@ def linode_keyboard(state, rows):
 
 
 async def show_linode_picker(message, state, page=0):
-    await show_cloud_picker(message, state, page, LINODE_PICKERS[state["step"]], "lp", "منوی Linode", "linode")
+    resizing = state["step"] == "resize"
+    await show_cloud_picker(
+        message, state, page, LINODE_PICKERS[state["step"]], "lp",
+        "انصراف و بازگشت به سرورها" if resizing else "منوی Linode",
+        "li:servers" if resizing else "linode",
+        empty_prompt="پلن بالاتر سازگار در این منطقه پیدا نشد." if resizing else "گزینه‌ای برای نمایش پیدا نشد.",
+    )
 
 
 async def show_cloud_picker(
@@ -5170,8 +5177,38 @@ async def panel_button(update, context):
         )
 
 
+def linode_plan_specs(plan):
+    return f"{plan['vcpus']} vCPU · {plan['memory'] / 1024:g} GB RAM"
+
+
+async def show_linode_resize(message, state, token):
+    instance = await linode.details(token, state["instance"])
+    if instance.get("status") not in {"running", "offline"}:
+        await message.reply_text("تا پایدار شدن وضعیت سرور صبر کن و دوباره تلاش کن.")
+        return
+    specs = instance["specs"]
+    region = instance["region"]
+    plans = [
+        plan for plan in await linode.available_types(region)
+        if plan["id"] != instance["type"] and plan["disk"] >= specs["disk"]
+        and plan["vcpus"] >= specs["vcpus"] and plan["memory"] >= specs["memory"]
+        and (plan["vcpus"] > specs["vcpus"] or plan["memory"] > specs["memory"])
+    ]
+    plans.sort(key=lambda plan: linode.price(plan, region)["monthly"])
+    state.update(
+        step="resize", source_type=instance["type"], resize_region=region, source_specs=linode_plan_specs(specs),
+        server_choices=state["choices"], choices=[
+            (plan, f"{linode_plan_specs(plan)} · ${linode.price(plan, region)['monthly']:g}/mo · {plan['id']}")
+            for plan in plans
+        ],
+    )
+    await show_linode_picker(message, state)
+
+
 async def show_linode_details(message, state, token):
     instance = await linode.details(token, state["instance"])
+    if "server_choices" in state:
+        state["choices"] = state.pop("server_choices")
     state.update(step="instance", instance_label=str(instance.get("label") or state["instance"])[:120])
     ips = ", ".join(str(ip) for ip in (instance.get("ipv4") or []))
     if instance.get("ipv6"):
@@ -5181,7 +5218,7 @@ async def show_linode_details(message, state, token):
         f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\nIP: {ips or '—'}",
         reply_markup=linode_keyboard(state, [
             [(label, operation) for operation, label in linode.POWER.items()],
-            [("🗑 حذف سرور", "delete")],
+            [("⬆️ ارتقای RAM و CPU", "resize"), ("🗑 حذف سرور", "delete")],
             [("تازه‌سازی وضعیت", "refresh"), ("بازگشت به فهرست", "list")],
         ]),
     )
@@ -5263,6 +5300,9 @@ async def linode_button(update, context):
         if action == "refresh":
             await show_linode_details(message, state, token)
             return
+        if action == "resize" and state["step"] == "instance":
+            await show_linode_resize(message, state, token)
+            return
         if action == "delete" and state["step"] == "instance":
             state["step"] = "delete_confirm"
             await message.reply_text(
@@ -5294,6 +5334,18 @@ async def linode_button(update, context):
             await message.reply_text(
                 f"درخواست ساخت Linode ثبت شد. شناسه: {result.get('id', '—')}. "
                 f"\n{storage}"
+            )
+        elif step == "resize_confirm":
+            current = await linode.details(token, state["instance"])
+            if (current.get("type") != state["source_type"] or current.get("region") != state["resize_region"]
+                    or current.get("status") not in {"running", "offline"}):
+                await message.reply_text("پلن فعلی یا وضعیت سرور تغییر کرده است. دوباره پلن را انتخاب کن.")
+                await show_linode_details(message, state, token)
+                return
+            await linode.resize(token, state["instance"], state["resize_plan"])
+            await message.reply_text(
+                "درخواست ارتقای Linode ثبت شد. تکمیل ارتقا را از وضعیت سرور بررسی کن.",
+                reply_markup=linode_keyboard(state, [[("تازه‌سازی وضعیت", "refresh")]]),
             )
         elif step == "delete_confirm":
             instance_id = state["instance"]
@@ -5330,6 +5382,18 @@ async def linode_pick(message, state, token, index):
     if step == "servers":
         state["instance"] = value
         await show_linode_details(message, state, token)
+        return
+    if step == "resize":
+        state.update(step="resize_confirm", resize_plan=value["id"])
+        monthly = linode.price(value, state["resize_region"])["monthly"]
+        await message.reply_text(
+            f"ارتقای سرور «{state['instance_label']}»\n"
+            f"فعلی: {state['source_specs']}\n"
+            f"جدید: {linode_plan_specs(value)} · {value['id']}\n"
+            f"قیمت پلن جدید: ${monthly:g}/ماه\n"
+            "در زمان ارتقا ممکن است اتصال موقتاً قطع شود.",
+            reply_markup=linode_keyboard(state, [[("تأیید ارتقا", "confirm"), ("انصراف", "refresh")]]),
+        )
         return
     form = state["form"]
     if step == "region":
@@ -9187,7 +9251,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|confirm))$",
+        linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(
