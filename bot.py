@@ -340,6 +340,14 @@ def init_servers(db):
         """)
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS linode_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+        if "name" not in {row[1] for row in db.execute("PRAGMA table_info(linode_accounts)")}:
+            db.execute("ALTER TABLE linode_accounts ADD COLUMN name TEXT NOT NULL DEFAULT 'پیش‌فرض'")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS linode_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                name TEXT NOT NULL, token BLOB NOT NULL
+            )
+        """)
     with db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS hetzner_projects (
@@ -417,6 +425,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM kamatera_accounts
         UNION ALL SELECT 1 FROM kamatera_profiles
         UNION ALL SELECT 1 FROM linode_accounts
+        UNION ALL SELECT 1 FROM linode_profiles
         UNION ALL SELECT 1 FROM hetzner_projects
         UNION ALL SELECT 1 FROM cloudflare_accounts
         UNION ALL SELECT 1 FROM cloudflare_profiles
@@ -3665,7 +3674,7 @@ async def resolve_created_server(pending):
         if pending.provider == "kamatera":
             instance, failed = await kamatera_created_instance(pending)
         elif pending.provider == "linode":
-            token = linode_token(user_id)
+            token = linode_token(user_id, pending.account_id)
             if token:
                 instance = await linode.details(token, int(pending.remote_id))
         elif pending.provider == "hetzner":
@@ -4236,9 +4245,51 @@ LINODE_PICKERS = {
 }
 
 
-def linode_token(user_id):
-    row = ADMIN_DB.execute("SELECT token FROM linode_accounts WHERE user_id = ?", (user_id,)).fetchone()
+def linode_accounts(user_id):
+    return ADMIN_DB.execute("""
+        SELECT 0, name FROM linode_accounts WHERE user_id = ?
+        UNION ALL SELECT id, name FROM linode_profiles WHERE user_id = ?
+        ORDER BY 1
+    """, (user_id, user_id)).fetchall()
+
+
+def linode_token(user_id, account_id=None):
+    if account_id:
+        row = ADMIN_DB.execute(
+            "SELECT token FROM linode_profiles WHERE user_id = ? AND id = ?", (user_id, account_id),
+        ).fetchone()
+    else:
+        row = ADMIN_DB.execute("SELECT token FROM linode_accounts WHERE user_id = ?", (user_id,)).fetchone()
     return SERVER_CIPHER.decrypt(row[0]).decode() if row else None
+
+
+async def show_linode_accounts(message, user_id, page=0, *, creating=False):
+    accounts = linode_accounts(user_id)
+    page = min(page, max(0, (len(accounts) - 1) // 8))
+    action = "new" if creating else "account"
+    paging = "creation" if creating else "accounts"
+    rows = [[InlineKeyboardButton("➕ افزودن حساب Linode", callback_data="li:add")]]
+    rows.extend([InlineKeyboardButton(name, callback_data=f"li:{action}:{aid}")]
+                for aid, name in accounts[page * 8:(page + 1) * 8])
+    controls = []
+    if page:
+        controls.append(InlineKeyboardButton("قبلی", callback_data=f"li:{paging}:{page - 1}"))
+    if (page + 1) * 8 < len(accounts):
+        controls.append(InlineKeyboardButton("بعدی", callback_data=f"li:{paging}:{page + 1}"))
+    if controls:
+        rows.append(controls)
+    rows.append([InlineKeyboardButton("بازگشت", callback_data="cancel")])
+    await message.reply_text("حساب Linode را انتخاب کن.", reply_markup=InlineKeyboardMarkup(rows))
+
+
+def linode_account_menu(account_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("ساخت VPS", callback_data=f"li:new:{account_id}"),
+         InlineKeyboardButton("سرورهای موجود", callback_data=f"li:servers:{account_id}")],
+        [InlineKeyboardButton("✏️ تغییر نام حساب", callback_data=f"li:rename:{account_id}"),
+         InlineKeyboardButton("🔑 تعویض توکن", callback_data=f"li:key:{account_id}")],
+        [InlineKeyboardButton("⬅️ حساب‌های Linode", callback_data="linode")],
+    ])
 
 
 def nonce_keyboard(state, rows, prefix):
@@ -4258,7 +4309,7 @@ async def show_linode_picker(message, state, page=0):
     await show_cloud_picker(
         message, state, page, LINODE_PICKERS[state["step"]], "lp",
         "انصراف و بازگشت به سرورها" if resizing else "منوی Linode",
-        "li:servers" if resizing else "linode",
+        f"li:servers:{state['account_id']}" if resizing else f"li:account:{state['account_id']}",
         empty_prompt="پلن بالاتر سازگار در این منطقه پیدا نشد." if resizing else "گزینه‌ای برای نمایش پیدا نشد.",
     )
 
@@ -5294,37 +5345,53 @@ async def linode_button(update, context):
             await query.answer("این منو بسته شده است.")
             return
     else:
-        if action == "li:new":
+        _, _, suffix = action.partition(":")
+        action, _, raw_id = suffix.partition(":") if suffix else ("accounts", "", "")
+        creating = action in {"new", "creation", "add"}
+        if creating:
             clear_for_creation(context, "linode")
         else:
             clear(context)
-        state = {}
+        state = context.user_data["linode"] = {}
+        if raw_id:
+            state["account_id"] = int(raw_id)
     await query.answer()
-    if action == "linode":
-        await message.reply_text("مدیریت Linode", reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("ثبت یا تعویض توکن", callback_data="li:key")],
-            [InlineKeyboardButton("ساخت VPS", callback_data="li:new"),
-             InlineKeyboardButton("سرورهای موجود", callback_data="li:servers")],
-            [InlineKeyboardButton("بازگشت", callback_data="cancel")],
-        ]))
+    account_id = state.get("account_id")
+    if account_id is None and action in {"accounts", "creation", "new", "servers", "key"}:
+        await show_linode_accounts(message, user_id, creating=action == "new")
         return
-    if action == "li:key":
-        context.user_data["linode"] = {"step": "key"}
-        await message.reply_text(
-            "Personal Access Token با دسترسی Linodes: Read/Write را بفرست. "
-            "ربات تلاش می‌کند پیام را حذف کند. چت ربات رمزنگاری سرتاسری ندارد."
-        )
+    if action in {"accounts", "creation"}:
+        await show_linode_accounts(message, user_id, account_id, creating=action == "creation")
+        return
+    if action == "add":
+        state["step"] = "add_name"
+        await message.reply_text("نام حساب جدید Linode را بفرست.")
+        return
+    accounts = dict(linode_accounts(user_id))
+    if account_id not in accounts:
+        await show_linode_accounts(message, user_id)
+        return
+    if action == "account":
+        await message.reply_text(f"حساب Linode · {accounts[account_id]}", reply_markup=linode_account_menu(account_id))
+        return
+    if action == "rename":
+        state["step"] = "rename"
+        await message.reply_text("نام جدید حساب Linode را بفرست.")
+        return
+    if action == "key":
+        state["step"] = "key"
+        await ask_linode_key(message)
         return
     try:
-        token = linode_token(user_id)
+        token = linode_token(user_id, account_id)
     except InvalidToken:
         token = None
     if not token:
-        await message.reply_text("ابتدا توکن Linode را ثبت کن.")
+        await message.reply_text("توکن این حساب Linode در دسترس نیست.")
         return
     try:
-        if action in {"li:new", "li:servers"}:
-            if action == "li:new":
+        if action in {"new", "servers"}:
+            if action == "new":
                 rows = await linode.regions()
                 state.update(step="region", form={}, choices=[
                     (row["id"], f"{row.get('label') or row['id']} · {row['id']}") for row in rows
@@ -5378,13 +5445,13 @@ async def linode_button(update, context):
         state.pop("nonce", None)
         if step == "create_confirm":
             form = state["form"]
-            if await offer_replacement(message, context, user_id, "linode", form, token, image=state["image_label"]):
+            if await offer_replacement(message, context, user_id, "linode", form, token, account=account_id, image=state["image_label"]):
                 return
             clear(context)
             result = await linode.create(token, form)
             storage = store_created_server(
                 user_id, "linode", result["id"], form["region"], form["label"],
-                instance=result, password=form["root_pass"],
+                instance=result, password=form["root_pass"], account_id=account_id,
             )
             await message.reply_text(
                 f"درخواست ساخت Linode ثبت شد. شناسه: {result.get('id', '—')}. "
@@ -5409,7 +5476,7 @@ async def linode_button(update, context):
             await message.reply_text(
                 f"سرور Linode با شناسهٔ {instance_id} حذف شد.",
                 reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("سرورهای موجود", callback_data="li:servers")],
+                    [InlineKeyboardButton("سرورهای موجود", callback_data=f"li:servers:{account_id}")],
                 ]),
             )
         elif step == "power_confirm":
@@ -5479,12 +5546,39 @@ async def linode_pick(message, state, token, index):
     await message.reply_text("نام VPS را بفرست. برای لغو /cancel را بزن.")
 
 
+async def ask_linode_key(message):
+    await message.reply_text(
+        "Personal Access Token با دسترسی Linodes: Read/Write را بفرست. "
+        "ربات تلاش می‌کند پیام را حذف کند. چت ربات رمزنگاری سرتاسری ندارد."
+    )
+
+
 async def linode_text(update, context):
     message = update.message
     state = context.user_data["linode"]
-    step = state["step"]
+    step = state.get("step")
     value = message.text.strip()
-    if step == "key":
+    user_id = update.effective_user.id
+    account_id = state.get("account_id")
+    if step in {"add_name", "rename"}:
+        if not value or len(value) > 48 or not value.isprintable():
+            await message.reply_text("نام حساب را در یک خط و با حداکثر ۴۸ کاراکتر بفرست.")
+            return
+        if any(name.casefold() == value.casefold() and aid != account_id for aid, name in linode_accounts(user_id)):
+            await message.reply_text("این نام قبلاً برای حساب دیگری استفاده شده است.")
+            return
+        if step == "add_name":
+            state.update(step="add_key", account_name=value)
+            await ask_linode_key(message)
+            return
+        with ADMIN_DB:
+            if account_id == 0:
+                ADMIN_DB.execute("UPDATE linode_accounts SET name = ? WHERE user_id = ?", (value, user_id))
+            else:
+                ADMIN_DB.execute("UPDATE linode_profiles SET name = ? WHERE user_id = ? AND id = ?", (value, user_id, account_id))
+        clear(context)
+        await message.reply_text(f"نام حساب به «{value}» تغییر کرد.", reply_markup=linode_account_menu(account_id))
+    elif step in {"key", "add_key"}:
         await delete_secret_message(message)
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", value):
             await message.reply_text("توکن Linode را در یک خط بفرست.")
@@ -5494,16 +5588,25 @@ async def linode_text(update, context):
         except linode.APIError:
             await message.reply_text("توکن تأیید نشد. توکن و دسترسی Linodes را بررسی کن.")
             return
+        encrypted = SERVER_CIPHER.encrypt(value.encode())
         with ADMIN_DB:
-            ADMIN_DB.execute(
-                "INSERT INTO linode_accounts VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET token=excluded.token",
-                (update.effective_user.id, SERVER_CIPHER.encrypt(value.encode())),
-            )
-        clear(context)
-        await message.reply_text(
-            "توکن Linode تأیید و رمزگذاری شد.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("منوی Linode", callback_data="linode")]]),
-        )
+            if step == "add_key":
+                account_id = ADMIN_DB.execute(
+                    "INSERT INTO linode_profiles (user_id, name, token) VALUES (?, ?, ?)",
+                    (user_id, state["account_name"], encrypted),
+                ).lastrowid
+            elif account_id == 0:
+                ADMIN_DB.execute("UPDATE linode_accounts SET token = ? WHERE user_id = ?", (encrypted, user_id))
+            else:
+                ADMIN_DB.execute("UPDATE linode_profiles SET token = ? WHERE user_id = ? AND id = ?", (encrypted, user_id, account_id))
+        draft = context.user_data.get("replacement")
+        clear_for_creation(context, "linode")
+        markup = linode_account_menu(account_id)
+        if draft and draft.get("provider") == "linode":
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("ادامهٔ تنظیم جایگزینی", callback_data=f"li:new:{account_id}"),
+            ]])
+        await message.reply_text("توکن Linode تأیید و رمزگذاری شد.", reply_markup=markup)
     elif step == "name":
         if not re.fullmatch(r"[A-Za-z](?:(?!--|__|\.\.)[A-Za-z0-9_.-]){2,63}", value):
             await message.reply_text("نامی بین ۳ تا ۶۴ کاراکتر بفرست که با حرف انگلیسی شروع شود. خط تیره، نقطه و زیرخطِ تکراری مجاز نیست.")
@@ -6983,7 +7086,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'gcore_accounts', 'gcore_profiles'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'linode_profiles', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'gcore_accounts', 'gcore_profiles'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -8113,7 +8216,9 @@ async def replacement_token(rule):
         return await kamatera_token(rule.user_id, rule.account_id)
     if rule.provider == "hetzner":
         return hetzner_token(rule.user_id, rule.account_id)
-    return {"linode": linode_token, "vultr": vultr_token, "cherry": cherry_token}[rule.provider](rule.user_id)
+    if rule.provider == "linode":
+        return linode_token(rule.user_id, rule.account_id)
+    return {"vultr": vultr_token, "cherry": cherry_token}[rule.provider](rule.user_id)
 
 
 async def replacement_servers(rule, token):
@@ -8758,7 +8863,7 @@ async def inventory_datacenter(provider, account_id, label, user_id, address):
                        if inventory_ip_matches(address, [row.get("ip")]))
         return matches, errors
     if provider == "linode":
-        rows = await linode.catalog("/linode/instances", linode_token(user_id))
+        rows = await linode.catalog("/linode/instances", linode_token(user_id, account_id))
         return inventory_server_lines(label, rows, address, lambda row: [
             *(row.get("ipv4") or []), row.get("ipv6"),
         ]), []
@@ -8897,7 +9002,7 @@ async def global_ip_text(update, context):
         "SELECT host, port, username FROM servers WHERE user_id = ?", (user_id,),
     ) if inventory_ip_matches(address, [host])]
     cloud_accounts = [(key, None, display) for key, display, table in (
-        ("linode", "Linode", "linode_accounts"), ("vultr", "Vultr", "vultr_accounts"),
+        ("vultr", "Vultr", "vultr_accounts"),
         ("cherry", "Cherry Servers", "cherry_accounts"), ("aws", "AWS", "aws_accounts"),
         ("doprax", "Doprax", "doprax_accounts"), ("nocthost", "NoctHost", "nocthost_accounts"),
         ("kamatera", "کاماترا · حساب قبلی", "kamatera_accounts"),
@@ -8906,6 +9011,7 @@ async def global_ip_text(update, context):
         cloud_accounts.extend((key, aid, f"{display} · {name[:60]}") for aid, name in db.execute(
             f"SELECT id, name FROM {table} WHERE user_id = ?", (user_id,),
         ))
+    cloud_accounts.extend(("linode", aid, f"Linode · {name}") for aid, name in linode_accounts(user_id))
     dns_accounts = db.execute("SELECT id, name FROM cloudflare_profiles WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
     if db.execute("SELECT 1 FROM cloudflare_accounts WHERE user_id = ?", (user_id,)).fetchone():
         dns_accounts.insert(0, (None, "پیش‌فرض"))
@@ -9307,7 +9413,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:key|new|servers)|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
+        linode_button, pattern=r"^(?:linode|li:(?:add|key|new|servers|(?:account|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(

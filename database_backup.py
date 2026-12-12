@@ -31,7 +31,8 @@ TABLES = {
                             ("username", "t"), ("secret", "s?"), ("next_at", "i"), ("expires_at", "i"), ("status", "t")),
     "kamatera_profiles": (("id", "i"), ("user_id", "i"), ("name", "t"), ("credentials", "s"), ("command_id", "t?")),
     "kamatera_accounts": (("user_id", "i"), ("credentials", "s"), ("command_id", "t?")),
-    "linode_accounts": (("user_id", "i"), ("token", "s")),
+    "linode_accounts": (("user_id", "i"), ("token", "s"), ("name", "t")),
+    "linode_profiles": (("id", "i"), ("user_id", "i"), ("name", "t"), ("token", "s")),
     "hetzner_projects": (("id", "i"), ("user_id", "i"), ("name", "t"), ("token", "s")),
     "cloudflare_accounts": (("user_id", "i"), ("token", "s")),
     "cloudflare_profiles": (("id", "i"), ("user_id", "i"), ("name", "t"), ("token", "s")),
@@ -106,9 +107,15 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
+        legacy_linode = contents.get("linode_accounts")
+        if isinstance(legacy_linode, list):
+            contents["linode_accounts"] = [
+                row + ["پیش‌فرض"] if isinstance(row, list) and len(row) == 2 else row
+                for row in legacy_linode
+            ]
         rotations = contents.get("dns_rotations", [])
         if isinstance(rotations, list):
             contents["dns_rotations"] = [
