@@ -3062,7 +3062,7 @@ async def operator_users_list(message, state, page=0):
         ) ids LEFT JOIN bot_users u ON u.user_id = ids.user_id
         ORDER BY u.seen_at DESC, ids.user_id LIMIT 9 OFFSET ?
     """, (offset,)).fetchall()
-    state.update(step="list", choices=[row[0] for row in rows[:8]])
+    state.update(step="list", page=page, choices=[row[0] for row in rows[:8]])
     keyboard = []
     for index, (user_id, name, username) in enumerate(rows[:8]):
         label = ("@" + username) if username else name or "کاربر"
@@ -3076,7 +3076,7 @@ async def operator_users_list(message, state, page=0):
         keyboard.append(pages)
     keyboard.append([("✉️ ارسال با آیدی عددی", "compose"), ("بازگشت به مدیریت", "back")])
     await message.reply_text(
-        "👥 کاربران ربات\nبرای نوشتن پیام، کاربر را انتخاب کن." if rows else "هنوز کاربری در فهرست ثبت نشده.",
+        "👥 کاربران ربات\nبرای دیدن مشخصات، روی آیدی کاربر بزن." if rows else "هنوز کاربری در فهرست ثبت نشده.",
         reply_markup=nonce_keyboard(state, keyboard, "op"),
     )
 
@@ -3105,8 +3105,31 @@ async def operator_users_button(update, context):
     elif action.startswith("pick:") and state.get("step") == "list":
         index = int(action.split(":")[1])
         if index < len(state["choices"]):
-            state.update(step="body", recipient=state["choices"][index], nonce=None)
-            await message.reply_text(f"متن پیام برای کاربر {state['recipient']} را بفرست.")
+            user_id = state["choices"][index]
+            row = ADMIN_DB.execute(
+                "SELECT display_name, username, seen_at FROM bot_users WHERE user_id = ?", (user_id,),
+            ).fetchone()
+            text = f"👤 آیدی عددی: {user_id}"
+            if row:
+                name, username, seen_at = row
+                seen = datetime.fromtimestamp(seen_at, ZoneInfo("Asia/Tehran"))
+                handle = f"@{username}" if username else "ندارد"
+                text += f"\nنام: {name}\nنام کاربری: {handle}\nآخرین تعامل با ربات: {seen:%Y-%m-%d %H:%M} به وقت تهران"
+            else:
+                text += "\nهنوز تعاملی از این کاربر در ربات ثبت نشده."
+            state.update(step="profile", recipient=user_id)
+            markup = nonce_keyboard(state, [[("✉️ ارسال پیام", "write"), ("⬅️ فهرست کاربران", "list")]], "op")
+            await message.reply_text(
+                text, reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("👤 باز کردن پروفایل تلگرام", url=f"tg://user?id={user_id}")],
+                    *markup.inline_keyboard,
+                ]),
+            )
+    elif action == "list" and state.get("step") == "profile":
+        await operator_users_list(message, state, state["page"])
+    elif action == "write" and state.get("step") == "profile":
+        state.update(step="body", nonce=None)
+        await message.reply_text(f"متن پیام برای کاربر {state['recipient']} را بفرست.")
     elif action == "compose":
         state.update(step="recipient", nonce=None)
         await message.reply_text("آیدی عددی تلگرام گیرنده را بفرست.")
@@ -9426,7 +9449,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         operator_users_button,
-        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|back|confirm))$",
+        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|back|confirm))$",
     ))
     add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
