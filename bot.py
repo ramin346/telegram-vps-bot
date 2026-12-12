@@ -486,7 +486,9 @@ def user_has_license(user_id):
 
 
 def user_has_access(user_id):
-    return user_has_license(user_id) or not license_codes.required(ADMIN_DB)
+    return user_has_license(user_id) or (
+        not license_codes.required(ADMIN_DB) and not license_codes.individually_required(ADMIN_DB, user_id)
+    )
 
 
 def private_admin(update):
@@ -3081,6 +3083,42 @@ async def operator_users_list(message, state, page=0):
     )
 
 
+async def operator_user_profile(message, state, user_id):
+    row = ADMIN_DB.execute(
+        "SELECT display_name, username, seen_at FROM bot_users WHERE user_id = ?", (user_id,),
+    ).fetchone()
+    text = f"👤 آیدی عددی: {user_id}"
+    if row:
+        name, username, seen_at = row
+        seen = datetime.fromtimestamp(seen_at, ZoneInfo("Asia/Tehran"))
+        handle = f"@{username}" if username else "ندارد"
+        text += f"\nنام: {name}\nنام کاربری: {handle}\nآخرین تعامل با ربات: {seen:%Y-%m-%d %H:%M} به وقت تهران"
+    else:
+        text += "\nهنوز تعاملی از این کاربر در ربات ثبت نشده."
+    state.update(step="profile", recipient=user_id)
+    buttons = []
+    if user_id not in OWNER_IDS:
+        individual = license_codes.individually_required(ADMIN_DB, user_id)
+        if individual:
+            text += "\nشرط لایسنس شخصی فعال است."
+            buttons.append([("🔓 بازگشت به تنظیم عمومی", "resetlicense")])
+        else:
+            text += "\nدسترسی تابع تنظیم عمومی است."
+            buttons.append([("🔒 اجبار لایسنس برای این کاربر", "requirelicense")])
+        if user_has_license(user_id):
+            text += "\nکاربر لایسنس معتبر دارد."
+        elif not user_has_access(user_id):
+            text += "\nبرای ورود به لایسنس نیاز دارد."
+    buttons.append([("✉️ ارسال پیام", "write"), ("⬅️ فهرست کاربران", "list")])
+    markup = nonce_keyboard(state, buttons, "op")
+    await message.reply_text(
+        text, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("👤 باز کردن پروفایل تلگرام", url=f"tg://user?id={user_id}")],
+            *markup.inline_keyboard,
+        ]),
+    )
+
+
 async def operator_users_button(update, context):
     query = update.callback_query
     await query.answer()
@@ -3106,25 +3144,13 @@ async def operator_users_button(update, context):
         index = int(action.split(":")[1])
         if index < len(state["choices"]):
             user_id = state["choices"][index]
-            row = ADMIN_DB.execute(
-                "SELECT display_name, username, seen_at FROM bot_users WHERE user_id = ?", (user_id,),
-            ).fetchone()
-            text = f"👤 آیدی عددی: {user_id}"
-            if row:
-                name, username, seen_at = row
-                seen = datetime.fromtimestamp(seen_at, ZoneInfo("Asia/Tehran"))
-                handle = f"@{username}" if username else "ندارد"
-                text += f"\nنام: {name}\nنام کاربری: {handle}\nآخرین تعامل با ربات: {seen:%Y-%m-%d %H:%M} به وقت تهران"
-            else:
-                text += "\nهنوز تعاملی از این کاربر در ربات ثبت نشده."
-            state.update(step="profile", recipient=user_id)
-            markup = nonce_keyboard(state, [[("✉️ ارسال پیام", "write"), ("⬅️ فهرست کاربران", "list")]], "op")
-            await message.reply_text(
-                text, reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("👤 باز کردن پروفایل تلگرام", url=f"tg://user?id={user_id}")],
-                    *markup.inline_keyboard,
-                ]),
-            )
+            await operator_user_profile(message, state, user_id)
+    elif action in {"requirelicense", "resetlicense"} and state.get("step") == "profile":
+        user_id = state["recipient"]
+        if user_id in OWNER_IDS:
+            return
+        license_codes.set_individual_requirement(ADMIN_DB, user_id, action == "requirelicense")
+        await operator_user_profile(message, state, user_id)
     elif action == "list" and state.get("step") == "profile":
         await operator_users_list(message, state, state["page"])
     elif action == "write" and state.get("step") == "profile":
@@ -9449,7 +9475,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         operator_users_button,
-        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|back|confirm))$",
+        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|requirelicense|resetlicense|back|confirm))$",
     ))
     add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))

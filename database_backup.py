@@ -19,6 +19,7 @@ SUFFIX = ".tvps"
 TABLES = {
     "bot_users": (("user_id", "i"), ("display_name", "t"), ("username", "t?"), ("seen_at", "i")),
     "admins": (("user_id", "i"),),
+    "individual_license_required": (("user_id", "i"),),
     "license_codes": (("digest", "t"), ("days", "i"), ("redeemed_by", "i?")),
     "timed_licenses": (("user_id", "i"), ("expires_at", "i")),
     "servers": (("id", "i"), ("user_id", "i"), ("host", "t"), ("port", "i"), ("username", "t"), ("secret", "s?")),
@@ -107,7 +108,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         legacy_linode = contents.get("linode_accounts")

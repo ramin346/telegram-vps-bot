@@ -29,11 +29,26 @@ def init(db):
                 required INTEGER NOT NULL CHECK(required IN (0, 1))
             )
         """)
+        db.execute("CREATE TABLE IF NOT EXISTS individual_license_required (user_id INTEGER PRIMARY KEY)")
         db.execute("INSERT OR IGNORE INTO license_settings (id, required) VALUES (1, 1)")
 
 
 def required(db):
     return bool(db.execute("SELECT required FROM license_settings WHERE id = 1").fetchone()[0])
+
+
+def individually_required(db, user_id):
+    return db.execute(
+        "SELECT 1 FROM individual_license_required WHERE user_id = ?", (user_id,),
+    ).fetchone() is not None
+
+
+def set_individual_requirement(db, user_id, enabled):
+    with db:
+        if enabled:
+            db.execute("INSERT OR IGNORE INTO individual_license_required (user_id) VALUES (?)", (user_id,))
+        else:
+            db.execute("DELETE FROM individual_license_required WHERE user_id = ?", (user_id,))
 
 
 def set_required(db, value):
