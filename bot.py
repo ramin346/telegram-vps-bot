@@ -2032,6 +2032,7 @@ PUBLISH_PROMPTS = {
     "hours": "فاصلهٔ انتشار را به ساعت از ۱ تا ۱۶۸ بفرست.",
     "count": "تعداد کانفیگ در هر نوبت را از ۱ تا ۲۰ بفرست.",
     "name": "نام مشترک کانفیگ‌ها را بفرست (حداکثر ۶۴ حرف).",
+    "header": "متن بالای کانفیگ را بفرست (حداکثر ۵۰۰ حرف). برای حذف، یک خط تیره بفرست.",
     "footer": "متن زیر پست را بفرست (حداکثر ۵۰۰ حرف). برای حذف، یک خط تیره بفرست.",
 }
 
@@ -2041,7 +2042,8 @@ async def publish_menu(message, uid):
     rows = [
         [("📢 کانال مقصد", "destination"), ("✏️ نام کانفیگ", "name")],
         [("⏰ فاصلهٔ ارسال", "hours"), ("🔢 تعداد", "count")],
-        [("📝 امضای پست", "footer"), ("🇮🇷 تغییر فیلتر پینگ", "ping")],
+        [("📝 امضای بالا", "header"), ("📝 امضای پایین", "footer")],
+        [("🇮🇷 تغییر فیلتر پینگ", "ping")],
         [("⏸ توقف", "stop") if cfg.due else ("▶️ شروع خودکار", "start"), ("📤 انتشار فوری", "now")],
     ]
     markup = [[InlineKeyboardButton(label, callback_data=f"publish:{action}") for label, action in row] for row in rows]
@@ -2049,7 +2051,7 @@ async def publish_menu(message, uid):
     await message.reply_text(
         f"📢 انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
         f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} پست\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
-        f"\nنام: {cfg.name}\nامضا: {cfg.footer or 'ندارد'}",
+        f"\nنام: {cfg.name}\nامضای بالا: {cfg.header or 'ندارد'}\nامضای پایین: {cfg.footer or 'ندارد'}",
         reply_markup=InlineKeyboardMarkup(markup),
     )
 
@@ -2111,7 +2113,7 @@ async def publish_text(update, context):
                 cfg = cfg._replace(due=int(time.time()) + value * 3600)
         elif field == "name" and (not value or len(value) > 64 or not value.isprintable()):
             raise ValueError
-        elif field == "footer":
+        elif field in {"header", "footer"}:
             if len(value) > 500:
                 raise ValueError
             if value == "-":
@@ -2139,7 +2141,7 @@ async def collector_menu(message, uid):
     channels = channel_configs.sources(ADMIN_DB, uid)
     schedule = ADMIN_DB.execute("SELECT hours FROM config_schedule WHERE user_id=?", (uid,)).fetchone()
     interval = f"هر {schedule[0]} ساعت" if schedule else "خاموش"
-    rows = [[InlineKeyboardButton("➕ افزودن کانال", callback_data="collect:add")]]
+    rows = [[InlineKeyboardButton(f"📋 مدیریت منابع ({len(channels)})", callback_data="collect:sources")]]
     rows.append([InlineKeyboardButton("📢 انتشار در کانال", callback_data="publish:menu")])
     if channels:
         rows.extend([
@@ -2147,14 +2149,21 @@ async def collector_menu(message, uid):
              InlineKeyboardButton("📋 متن کپی‌شونده", callback_data="collect:text")],
             [InlineKeyboardButton("⏰ زمان‌بندی", callback_data="collect:time")],
         ])
-        rows.extend([InlineKeyboardButton(f"حذف @{name}", callback_data=f"collect:remove:{name}")]
-                    for name in channels)
     rows.append([InlineKeyboardButton("منوی اصلی", callback_data="cancel")])
     await message.reply_text(
         f"جمع‌آوری کانفیگ از پیام‌های اخیر کانال‌های عمومی\nارسال خودکار فایل‌های جدید: {interval}\n"
         "نام کانفیگ‌ها vmessprotocol است. متن طولانی به‌صورت فایل ارسال می‌شود.",
         reply_markup=InlineKeyboardMarkup(rows),
     )
+
+
+async def collector_sources(message, uid):
+    channels = channel_configs.sources(ADMIN_DB, uid)
+    rows = [[InlineKeyboardButton("➕ افزودن کانال", callback_data="collect:add")]]
+    rows.extend([InlineKeyboardButton(f"حذف @{name}", callback_data=f"collect:remove:{name}")]
+                for name in channels)
+    rows.append([InlineKeyboardButton("⬅️ جمع‌آوری کانفیگ", callback_data="collect:menu")])
+    await message.reply_text(f"کانال‌های منبع ({len(channels)})", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def collector_button(update, context):
@@ -2188,7 +2197,10 @@ async def collector_button(update, context):
                              (uid, hours, int(time.time()) + hours * 3600))
         if (action == "set" and args[0] == "0") or not channel_configs.sources(ADMIN_DB, uid):
             ADMIN_DB.execute("DELETE FROM config_schedule WHERE user_id=?", (uid,))
-    await collector_menu(message, uid)
+    if action in {"sources", "remove"}:
+        await collector_sources(message, uid)
+    else:
+        await collector_menu(message, uid)
 
 
 async def collector_add(update, context):
@@ -2206,7 +2218,7 @@ async def collector_add(update, context):
     with ADMIN_DB:
         ADMIN_DB.executemany("INSERT OR IGNORE INTO config_sources VALUES (?,?)", [(uid, name) for name in names])
     clear(context)
-    await collector_menu(update.message, uid)
+    await collector_sources(update.message, uid)
 
 
 async def collector_job(context):
@@ -9619,8 +9631,8 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
-    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|destination|hours|count|name|footer|ping|start|stop|now)$"))
-    add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
+    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|destination|hours|count|name|header|footer|ping|start|stop|now)$"))
+    add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|sources|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(

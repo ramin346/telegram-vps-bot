@@ -18,7 +18,7 @@ SUFFIX = ".tvps"
 # s = encrypted text at rest, i = integer, t = text, ? = nullable
 TABLES = {
     "config_publish": (("user_id", "i"), ("destination", "t"), ("hours", "i"), ("count", "i"),
-                       ("ping", "n"), ("name", "t"), ("footer", "t"), ("due", "n")),
+                       ("ping", "n"), ("name", "t"), ("footer", "t"), ("due", "n"), ("header", "t")),
     "config_posted": (("destination", "t"), ("digest", "t")),
     "config_sources": (("user_id", "i"), ("channel", "t")),
     "config_schedule": (("user_id", "i"), ("hours", "i"), ("due", "i")),
@@ -117,6 +117,11 @@ def restore_file(data, password, storage_cipher):
         optional = {"config_publish", "config_posted", "config_sources", "config_schedule", "config_seen", "individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
+        if isinstance(contents.get("config_publish"), list):
+            contents["config_publish"] = [
+                row + [""] if isinstance(row, list) and len(row) == 8 else row
+                for row in contents["config_publish"]
+            ]
         legacy_linode = contents.get("linode_accounts")
         if isinstance(legacy_linode, list):
             contents["linode_accounts"] = [

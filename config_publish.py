@@ -22,6 +22,7 @@ class Settings(NamedTuple):
     name: str = "vmessprotocol"
     footer: str = ""
     due: int = 0
+    header: str = ""
 
 
 def init(db):
@@ -29,6 +30,8 @@ def init(db):
         db.execute("""CREATE TABLE IF NOT EXISTS config_publish (
             user_id INTEGER PRIMARY KEY, destination TEXT, hours INTEGER, count INTEGER,
             ping INTEGER, name TEXT, footer TEXT, due INTEGER)""")
+        if "header" not in {row[1] for row in db.execute("PRAGMA table_info(config_publish)")}:
+            db.execute("ALTER TABLE config_publish ADD COLUMN header TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE TABLE IF NOT EXISTS config_posted (
             destination TEXT, digest TEXT, PRIMARY KEY(destination, digest))""")
 
@@ -40,7 +43,7 @@ def settings(db, uid):
 
 def save(db, uid, config):
     with db:
-        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?)", (uid, *config))
+        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?)", (uid, *config))
 
 
 async def verify(bot, uid, target):
@@ -117,7 +120,7 @@ async def publish(db, bot, uid, allowed):
                 renamed = config_rename.rename(link, cfg.name)
             except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
                 continue
-            if len(renamed.encode("utf-16-le")) // 2 + len(cfg.footer) * 2 > 4000:
+            if len(renamed.encode("utf-16-le")) // 2 + (len(cfg.footer) + len(cfg.header)) * 2 > 4000:
                 continue
             if cfg.ping:
                 if host not in checks:
@@ -138,6 +141,8 @@ async def publish(db, bot, uid, allowed):
             if not claimed:
                 continue
             text = f"<pre>{escape(renamed)}</pre>"
+            if cfg.header:
+                text = escape(cfg.header) + "\n" + text
             if cfg.footer:
                 text += "\n" + escape(cfg.footer)
             try:
