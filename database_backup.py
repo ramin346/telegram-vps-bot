@@ -17,6 +17,7 @@ MAX_SIZE = 8 * 1024 * 1024
 SUFFIX = ".tvps"
 # s = encrypted text at rest, i = integer, t = text, ? = nullable
 TABLES = {
+    "config_votes": (("channel", "t"), ("post", "i"), ("voter", "i"), ("connected", "n")),
     "config_publish": (("user_id", "i"), ("destination", "t"), ("hours", "i"), ("count", "i"),
                        ("ping", "n"), ("name", "t"), ("footer", "t"), ("due", "n"), ("header", "t"), ("grouped", "n"), ("slot", "i")),
     "config_posted": (("destination", "t"), ("digest", "t")),
@@ -114,7 +115,7 @@ def restore_file(data, password, storage_cipher):
     try:
         payload = password_cipher(password, data[len(MAGIC):end]).decrypt(data[end:])
         contents = json.loads(payload)
-        optional = {"config_publish", "config_posted", "config_sources", "config_schedule", "config_seen", "individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"config_votes", "config_publish", "config_posted", "config_sources", "config_schedule", "config_seen", "individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         if isinstance(contents.get("config_publish"), list):

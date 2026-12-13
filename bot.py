@@ -2037,6 +2037,25 @@ PUBLISH_PROMPTS = {
 }
 
 
+async def config_vote_button(update, context):
+    query = update.callback_query
+    message = query.message
+    if not message or message.chat.type != "channel":
+        await query.answer("از پست اصلی کانال رأی بده.")
+        return
+    counts = config_publish.record_vote(
+        ADMIN_DB, message.chat.id, message.message_id, query.from_user.id, int(query.data[-1]),
+    )
+    await query.answer("رأی شما ثبت شد.")
+    markup = config_publish.vote_keyboard(*counts)
+    if getattr(message, "reply_markup", None) != markup:
+        try:
+            await query.edit_message_reply_markup(reply_markup=markup)
+        except TelegramError:
+            # The vote is committed even if Telegram temporarily rejects an edit.
+            pass
+
+
 async def publish_menu(message, uid, slot):
     cfg = config_publish.settings(ADMIN_DB, uid, slot)
     rows = [
@@ -9627,6 +9646,7 @@ if __name__ == "__main__":
         handler.callback = navigation.track(handler.callback, user_has_access)
         application.add_handler(handler)
 
+    application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
     add(CommandHandler(["start", "menu"], start))
     add(CommandHandler("cancel", cancel))

@@ -6,6 +6,7 @@ from html import escape
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError, BadRequest, Forbidden
 
 import channel_configs
@@ -45,8 +46,31 @@ def init(db):
                 slot INTEGER CHECK(slot IN (1,2)), PRIMARY KEY(user_id, slot))""")
             db.execute("INSERT INTO config_publish SELECT *, 1 FROM config_publish_old")
             db.execute("DROP TABLE config_publish_old")
+        db.execute("""CREATE TABLE IF NOT EXISTS config_votes (
+            channel TEXT NOT NULL, post INTEGER NOT NULL, voter INTEGER NOT NULL,
+            connected INTEGER NOT NULL CHECK(connected IN (0,1)),
+            PRIMARY KEY(channel, post, voter))""")
         db.execute("""CREATE TABLE IF NOT EXISTS config_posted (
             destination TEXT, digest TEXT, PRIMARY KEY(destination, digest))""")
+
+
+def vote_keyboard(yes=0, no=0):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"✅ وصل شدم · {yes}", callback_data="cfgvote:1"),
+        InlineKeyboardButton(f"❌ وصل نشدم · {no}", callback_data="cfgvote:0"),
+    ]])
+
+
+def record_vote(db, channel, post, voter, connected):
+    with db:
+        db.execute("""
+            INSERT INTO config_votes VALUES (?, ?, ?, ?)
+            ON CONFLICT(channel, post, voter) DO UPDATE SET connected=excluded.connected
+        """, (str(channel), post, voter, connected))
+        return db.execute("""
+            SELECT SUM(connected), COUNT(*) - SUM(connected)
+            FROM config_votes WHERE channel=? AND post=?
+        """, (str(channel), post)).fetchone()
 
 
 def settings(db, uid, slot=1):
@@ -188,6 +212,7 @@ async def publish(db, bot, uid, allowed, slot=1):
             try:
                 post = await bot.send_message(
                     int(cfg.destination), text, parse_mode="HTML", disable_web_page_preview=True,
+                    reply_markup=vote_keyboard(),
                 )
             except (BadRequest, Forbidden):
                 with db:
