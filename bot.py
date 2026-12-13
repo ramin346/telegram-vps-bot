@@ -40,6 +40,7 @@ import cherry
 import cloudflare
 import config_rename
 import channel_configs
+import config_publish
 import cloud_saved
 import database_backup
 import dns_rotation
@@ -412,6 +413,7 @@ def init_servers(db):
         """)
     cloud_saved.init(db)
     channel_configs.init(db)
+    config_publish.init(db)
     replacement.init(db)
     dns_rotation.init(db)
     host_monitor.init(db)
@@ -2025,11 +2027,120 @@ async def port_tunnel_text(update, context):
     await submit_port_tunnel(context.bot, message, state, update.effective_user.id, target_port)
 
 
+PUBLISH_PROMPTS = {
+    "destination": "آیدی کانال مقصد مثل @example یا شناسهٔ عددی کانال با پیشوند -100 را بفرست. شما و ربات باید مجوز انتشار داشته باشید.",
+    "hours": "فاصلهٔ انتشار را به ساعت از ۱ تا ۱۶۸ بفرست.",
+    "count": "تعداد کانفیگ در هر نوبت را از ۱ تا ۲۰ بفرست.",
+    "name": "نام مشترک کانفیگ‌ها را بفرست (حداکثر ۶۴ حرف).",
+    "footer": "متن زیر پست را بفرست (حداکثر ۵۰۰ حرف). برای حذف، یک خط تیره بفرست.",
+}
+
+
+async def publish_menu(message, uid):
+    cfg = config_publish.settings(ADMIN_DB, uid)
+    rows = [
+        [("📢 کانال مقصد", "destination"), ("✏️ نام کانفیگ", "name")],
+        [("⏰ فاصلهٔ ارسال", "hours"), ("🔢 تعداد", "count")],
+        [("📝 امضای پست", "footer"), ("🇮🇷 تغییر فیلتر پینگ", "ping")],
+        [("⏸ توقف", "stop") if cfg.due else ("▶️ شروع خودکار", "start"), ("📤 انتشار فوری", "now")],
+    ]
+    markup = [[InlineKeyboardButton(label, callback_data=f"publish:{action}") for label, action in row] for row in rows]
+    markup.append([InlineKeyboardButton("⬅️ منابع", callback_data="collect:menu")])
+    await message.reply_text(
+        f"📢 انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
+        f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} پست\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
+        f"\nنام: {cfg.name}\nامضا: {cfg.footer or 'ندارد'}",
+        reply_markup=InlineKeyboardMarkup(markup),
+    )
+
+
+async def publish_report(bot, uid):
+    report = await config_publish.publish(ADMIN_DB, bot, uid, user_has_access)
+    try:
+        await bot.send_message(uid, report)
+    except TelegramError:
+        pass
+
+
+async def publish_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    uid = update.effective_user.id
+    action = query.data.split(":")[1]
+    message = query.message
+    clear(context)
+    cfg = config_publish.settings(ADMIN_DB, uid)
+    if action in PUBLISH_PROMPTS:
+        context.user_data["publish_field"] = action
+        await message.reply_text(PUBLISH_PROMPTS[action])
+        return
+    if action in {"start", "now"} and (not cfg.destination or not channel_configs.sources(ADMIN_DB, uid)):
+        await message.reply_text("ابتدا کانال مقصد و منابع را ثبت کن.")
+    elif action == "now":
+        await message.reply_text("بررسی و انتشار شروع شد. گزارش را همین‌جا می‌فرستم.")
+        context.application.create_task(publish_report(context.bot, uid))
+    elif action == "start" and not cfg.due:
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=int(time.time()) + cfg.hours * 3600))
+    elif action == "stop":
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=0))
+    elif action == "ping":
+        config_publish.save(ADMIN_DB, uid, cfg._replace(ping=1 - cfg.ping))
+    await publish_menu(message, uid)
+
+
+async def publish_text(update, context):
+    uid = update.effective_user.id
+    field = context.user_data["publish_field"]
+    value = update.message.text.strip()
+    cfg = config_publish.settings(ADMIN_DB, uid)
+    try:
+        if field == "destination":
+            if re.fullmatch(r"-100[0-9]{5,16}", value):
+                value = int(value)
+            elif not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
+                raise ValueError
+            value = await config_publish.verify(context.bot, uid, value)
+            cfg = cfg._replace(due=0)
+        elif field in {"hours", "count"}:
+            value = int(value)
+            if not 1 <= value <= (168 if field == "hours" else 20):
+                raise ValueError
+            if field == "hours" and cfg.due:
+                cfg = cfg._replace(due=int(time.time()) + value * 3600)
+        elif field == "name" and (not value or len(value) > 64 or not value.isprintable()):
+            raise ValueError
+        elif field == "footer":
+            if len(value) > 500:
+                raise ValueError
+            if value == "-":
+                value = ""
+    except (ValueError, TelegramError):
+        await update.message.reply_text("مقدار یا دسترسی تأیید نشد. " + PUBLISH_PROMPTS[field])
+        return
+    config_publish.save(ADMIN_DB, uid, cfg._replace(**{field: value}))
+    clear(context)
+    await publish_menu(update.message, uid)
+
+
+async def publish_job(context):
+    now = int(time.time())
+    for uid, in ADMIN_DB.execute("SELECT user_id FROM config_publish WHERE due BETWEEN 1 AND ?", (now,)).fetchall():
+        if uid in config_publish.busy:
+            continue
+        cfg = config_publish.settings(ADMIN_DB, uid)
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=now + cfg.hours * 3600))
+        if user_has_access(uid):
+            context.application.create_task(publish_report(context.bot, uid))
+
+
 async def collector_menu(message, uid):
     channels = channel_configs.sources(ADMIN_DB, uid)
     schedule = ADMIN_DB.execute("SELECT hours FROM config_schedule WHERE user_id=?", (uid,)).fetchone()
     interval = f"هر {schedule[0]} ساعت" if schedule else "خاموش"
     rows = [[InlineKeyboardButton("➕ افزودن کانال", callback_data="collect:add")]]
+    rows.append([InlineKeyboardButton("📢 انتشار در کانال", callback_data="publish:menu")])
     if channels:
         rows.extend([
             [InlineKeyboardButton("📄 دریافت TXT", callback_data="collect:file"),
@@ -9245,6 +9356,9 @@ async def handle_text(update, context):
     if state.get("port_tunnel", {}).get("step") in {"target", "target_port", "listen_port", "move_port"}:
         await port_tunnel_text(update, context)
         return
+    if state.get("publish_field"):
+        await publish_text(update, context)
+        return
     if state.get("collector_add"):
         await collector_add(update, context)
         return
@@ -9505,6 +9619,7 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
+    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|destination|hours|count|name|footer|ping|start|stop|now)$"))
     add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
@@ -9592,6 +9707,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
     application.job_queue.run_repeating(quality_job, interval=60, first=20)
     application.job_queue.run_repeating(resource_watch_job, interval=60, first=25)
+    application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)

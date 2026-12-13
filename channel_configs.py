@@ -104,18 +104,7 @@ async def collect(db, bot, uid, mode, allowed):
     running.add(uid)
     try:
         channels = sources(db, uid)
-        links = {}
-        failed = []
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            for channel in channels:
-                try:
-                    messages = await asyncio.wait_for(fetch(client, channel), 15)
-                except (httpx.HTTPError, asyncio.TimeoutError):
-                    messages = None
-                if messages is None:
-                    failed.append("@" + channel)
-                else:
-                    links.update(extract(messages))
+        links, failed = await read_sources(channels)
         if not allowed(uid):
             return
         if mode == "auto":
@@ -143,3 +132,19 @@ async def collect(db, bot, uid, mode, allowed):
             db.execute("DELETE FROM config_seen WHERE user_id=? AND seen<?", (uid, now - 30 * 86400))
     finally:
         running.discard(uid)
+
+
+async def read_sources(channels):
+    links = {}
+    failed = []
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        for channel in channels:
+            try:
+                messages = await asyncio.wait_for(fetch(client, channel), 15)
+            except (httpx.HTTPError, asyncio.TimeoutError):
+                messages = None
+            if messages is None:
+                failed.append("@" + channel)
+            else:
+                links.update(extract(messages))
+    return links, failed
