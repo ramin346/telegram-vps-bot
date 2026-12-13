@@ -162,7 +162,8 @@ async def publish(db, bot, uid, allowed, slot=1):
         for number, batch in enumerate(batches, 1):
             if settings(db, uid, slot) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"تنظیمات یا دسترسی تغییر کرد. ارسال‌شده: {sent}"
-            text = "\n\n".join(f"<pre>{escape(value)}</pre>" for _, value in batch)
+            configs = "\n\n".join(value for _, value in batch)
+            text = f"<pre>{escape(configs)}</pre>"
             if cfg.header:
                 text = escape(cfg.header) + "\n" + text
             if cfg.footer:
