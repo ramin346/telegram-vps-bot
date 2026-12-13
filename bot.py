@@ -4131,9 +4131,10 @@ async def kamatera_button(update, context):
     await show_kamatera_create(message, state["kamatera"])
 
 
-CREATE_STEPS = ("location", "image", "cpu", "ram", "disk", "name")
+CREATE_STEPS = ("location", "family", "image", "cpu", "ram", "disk", "name")
 CREATE_PROMPTS = {
     "location": "دیتاسنتر را انتخاب کن.",
+    "family": "خانوادهٔ سیستم‌عامل را انتخاب کن.",
     "image": "ایمیج سیستم‌عامل را انتخاب کن.",
     "cpu": "تعداد و نوع CPU را انتخاب کن.",
     "ram": "مقدار رم را انتخاب کن.",
@@ -4142,12 +4143,26 @@ CREATE_PROMPTS = {
 }
 
 
+def kamatera_image_groups(images):
+    families = ("Ubuntu", "Debian", "Windows", "AlmaLinux", "Rocky", "CentOS",
+                "Fedora", "FreeBSD", "SUSE", "Red Hat", "Oracle Linux", "Alpine")
+    groups = {}
+    for key, image in images.items():
+        label = str(image.get("description") or key)
+        text = re.sub(r"[ _-]", "", f"{label} {key}".casefold())
+        family = next((name for name in families if name.lower().replace(" ", "") in text), "سایر")
+        groups.setdefault(family, []).append((key, label))
+    return {name: groups[name] for name in (*families, "سایر") if name in groups}
+
+
 def kamatera_create_choices(draft):
     step = draft["step"]
     if step == "location":
         return [(code, f"{label} · {code}" if label else code) for code, label in draft["locations"].items()]
+    if step == "family":
+        return [(name, f"{name} ({len(items)})") for name, items in draft["groups"].items()]
     if step == "image":
-        return [(key, str(image.get("description") or key)) for key, image in draft["images"].items()]
+        return draft["groups"][draft["family"]]
     if step == "cpu":
         return [(cpu, cpu) for cpu in draft["cpu_choices"]]
     if step == "ram":
@@ -4224,6 +4239,7 @@ async def kamatera_create_button(update, context):
                     await show_kamatera_create(message, draft, index // 8, edit=True, notice="این دیتاسنتر ایمیجی ندارد.")
                     return
                 draft["images"] = images
+                draft["groups"] = kamatera_image_groups(images)
                 form["datacenter"] = value
             else:
                 data = await kamatera.options(bearer, "image/" + quote(value, safe=""))
@@ -4239,6 +4255,8 @@ async def kamatera_create_button(update, context):
         except (kamatera.APIError, InvalidToken):
             await show_kamatera_create(message, draft, index // 8, edit=True, notice="دریافت گزینه‌ها ناموفق بود. دوباره تلاش کن.")
             return
+    elif step == "family":
+        draft["family"] = value
     else:
         form[{"cpu": "cpu", "ram": "ram", "disk": "disk_size_0"}[step]] = value
     draft["step"] = CREATE_STEPS[CREATE_STEPS.index(step) + 1]
