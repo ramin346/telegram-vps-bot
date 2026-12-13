@@ -2070,6 +2070,7 @@ async def publish_menu(message, uid, slot):
     markup.append([InlineKeyboardButton("⬅️ انتخاب کانال", callback_data="publish:menu")])
     await message.reply_text(
         f"📢 کانال {slot} · انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
+        f"\n{config_publish.next_publication(cfg.due)}"
         f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} کانفیگ\nنوع انتشار: {'گروهی' if cfg.grouped else 'تکی'}\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
         f"\nنام: {cfg.name}\nامضای بالا: {cfg.header or 'ندارد'}\nامضای پایین: {cfg.footer or 'ندارد'}",
         reply_markup=InlineKeyboardMarkup(markup),
@@ -2078,6 +2079,9 @@ async def publish_menu(message, uid, slot):
 
 async def publish_report(bot, uid, slot):
     report = await config_publish.publish(ADMIN_DB, bot, uid, user_has_access, slot)
+    upcoming = config_publish.next_publication(config_publish.settings(ADMIN_DB, uid, slot).due)
+    if upcoming:
+        report += "\n" + upcoming
     try:
         await bot.send_message(uid, f"کانال {slot}\n{report}")
     except TelegramError:

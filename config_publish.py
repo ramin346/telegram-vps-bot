@@ -2,7 +2,9 @@ import asyncio
 import base64
 import json
 import time
+from datetime import datetime
 from html import escape
+from zoneinfo import ZoneInfo
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
@@ -25,6 +27,15 @@ class Settings(NamedTuple):
     due: int = 0
     header: str = ""
     grouped: int = 0
+
+
+def next_publication(due):
+    if not due:
+        return ""
+    if due <= time.time():
+        return "⏳ نوبت انتشار در صف بررسی است."
+    local = datetime.fromtimestamp(due, ZoneInfo("Asia/Tehran"))
+    return f"🕒 نوبت بعدی انتشار: {local:%Y/%m/%d} ساعت {local:%H:%M} به وقت تهران"
 
 
 def init(db):
@@ -151,7 +162,8 @@ async def publish(db, bot, uid, allowed, slot=1):
         sent = eligible = missed = 0
         note = ""
         batches = []
-        signature_size = len((cfg.header + cfg.footer).encode("utf-16-le")) // 2 + 2
+        footer = "\n\n".join(filter(None, (cfg.footer, next_publication(cfg.due))))
+        signature_size = len((cfg.header + footer).encode("utf-16-le")) // 2 + 2
         size = signature_size
         for digest, link in links.items():
             if digest in previous:
@@ -190,8 +202,8 @@ async def publish(db, bot, uid, allowed, slot=1):
             text = f"<pre>{escape(configs)}</pre>"
             if cfg.header:
                 text = escape(cfg.header) + "\n" + text
-            if cfg.footer:
-                text += "\n" + escape(cfg.footer)
+            if footer:
+                text += "\n" + escape(footer)
             try:
                 await bot.send_message(
                     uid, f"👁 کانال {slot} · پیش‌نمایش پست {number} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
