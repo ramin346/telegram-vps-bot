@@ -23,6 +23,7 @@ class Settings(NamedTuple):
     footer: str = ""
     due: int = 0
     header: str = ""
+    grouped: int = 0
 
 
 def init(db):
@@ -32,6 +33,8 @@ def init(db):
             ping INTEGER, name TEXT, footer TEXT, due INTEGER)""")
         if "header" not in {row[1] for row in db.execute("PRAGMA table_info(config_publish)")}:
             db.execute("ALTER TABLE config_publish ADD COLUMN header TEXT NOT NULL DEFAULT ''")
+        if "grouped" not in {row[1] for row in db.execute("PRAGMA table_info(config_publish)")}:
+            db.execute("ALTER TABLE config_publish ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS config_posted (
             destination TEXT, digest TEXT, PRIMARY KEY(destination, digest))""")
 
@@ -43,7 +46,7 @@ def settings(db, uid):
 
 def save(db, uid, config):
     with db:
-        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?)", (uid, *config))
+        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?,?)", (uid, *config))
 
 
 async def verify(bot, uid, target):
@@ -112,6 +115,9 @@ async def publish(db, bot, uid, allowed):
         checks = {}
         sent = eligible = missed = 0
         note = ""
+        batches = []
+        signature_size = len((cfg.header + cfg.footer).encode("utf-16-le")) // 2 + 2
+        size = signature_size
         for digest, link in links.items():
             if digest in previous:
                 continue
@@ -120,7 +126,8 @@ async def publish(db, bot, uid, allowed):
                 renamed = config_rename.rename(link, cfg.name)
             except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
                 continue
-            if len(renamed.encode("utf-16-le")) // 2 + (len(cfg.footer) + len(cfg.header)) * 2 > 4000:
+            length = len(renamed.encode("utf-16-le")) // 2
+            if length + signature_size > 4000:
                 continue
             if cfg.ping:
                 if host not in checks:
@@ -132,17 +139,26 @@ async def publish(db, bot, uid, allowed):
                     checks[host] = await ping_ok(host)
                 if not checks[host]:
                     continue
+            if not batches or not cfg.grouped or size + length + 2 > 4000:
+                batches.append([])
+                size = signature_size
+            batches[-1].append((digest, renamed))
+            size += length + 2
             eligible += 1
+            if eligible >= cfg.count:
+                break
+
+        for number, batch in enumerate(batches, 1):
             if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"تنظیمات یا دسترسی تغییر کرد. ارسال‌شده: {sent}"
-            text = f"<pre>{escape(renamed)}</pre>"
+            text = "\n\n".join(f"<pre>{escape(value)}</pre>" for _, value in batch)
             if cfg.header:
                 text = escape(cfg.header) + "\n" + text
             if cfg.footer:
                 text += "\n" + escape(cfg.footer)
             try:
                 await bot.send_message(
-                    uid, f"👁 پیش‌نمایش پست {sent + 1} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
+                    uid, f"👁 پیش‌نمایش پست {number} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
                     parse_mode="HTML", disable_web_page_preview=True,
                 )
             except TelegramError:
@@ -151,32 +167,33 @@ async def publish(db, bot, uid, allowed):
                 await asyncio.sleep(10)
             if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"انتشار متوقف شد. ارسال‌شده: {sent}"
+            keys = [(cfg.destination, digest) for digest, _ in batch]
             with db:
-                claimed = db.execute("INSERT OR IGNORE INTO config_posted VALUES (?,?)",
-                                     (cfg.destination, digest)).rowcount
-            if not claimed:
-                continue
+                if any(db.execute("SELECT 1 FROM config_posted WHERE destination=? AND digest=?", key).fetchone()
+                       for key in keys):
+                    continue
+                db.executemany("INSERT INTO config_posted VALUES (?,?)", keys)
             try:
                 post = await bot.send_message(
                     int(cfg.destination), text, parse_mode="HTML", disable_web_page_preview=True,
                 )
             except (BadRequest, Forbidden):
                 with db:
-                    db.execute("DELETE FROM config_posted WHERE destination=? AND digest=?", (cfg.destination, digest))
+                    db.executemany("DELETE FROM config_posted WHERE destination=? AND digest=?", keys)
                 note = "تلگرام ارسال را رد کرد."
                 break
             except TelegramError:
                 note = "نتیجهٔ آخرین ارسال نامشخص است. برای جلوگیری از تکرار، ارسال مجدد انجام نمی‌شود."
                 break
-            sent += 1
+            sent += len(batch)
             try:
                 link = post.link or f"https://t.me/c/{cfg.destination.removeprefix('-100')}/{post.message_id}"
                 await bot.send_message(
-                    uid, f"✅ پست {sent} در کانال منتشر شد.\n{link}", disable_web_page_preview=True,
+                    uid, f"✅ پست {number} با {len(batch)} کانفیگ منتشر شد.\n{link}", disable_web_page_preview=True,
                 )
             except TelegramError:
                 missed += 1
-            if sent >= cfg.count:
+            if number == len(batches):
                 break
             await asyncio.sleep(1.2)
         if missed:

@@ -2040,6 +2040,7 @@ PUBLISH_PROMPTS = {
 async def publish_menu(message, uid):
     cfg = config_publish.settings(ADMIN_DB, uid)
     rows = [
+        [("📦 تغییر به گروهی", "group") if not cfg.grouped else ("📄 تغییر به تکی", "single")],
         [("📢 کانال مقصد", "destination"), ("✏️ نام کانفیگ", "name")],
         [("⏰ فاصلهٔ ارسال", "hours"), ("🔢 تعداد", "count")],
         [("📝 امضای بالا", "header"), ("📝 امضای پایین", "footer")],
@@ -2050,7 +2051,7 @@ async def publish_menu(message, uid):
     markup.append([InlineKeyboardButton("⬅️ منابع", callback_data="collect:menu")])
     await message.reply_text(
         f"📢 انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
-        f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} پست\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
+        f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} کانفیگ\nنوع انتشار: {'گروهی' if cfg.grouped else 'تکی'}\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
         f"\nنام: {cfg.name}\nامضای بالا: {cfg.header or 'ندارد'}\nامضای پایین: {cfg.footer or 'ندارد'}",
         reply_markup=InlineKeyboardMarkup(markup),
     )
@@ -2087,6 +2088,8 @@ async def publish_button(update, context):
         config_publish.save(ADMIN_DB, uid, cfg._replace(due=int(time.time()) + cfg.hours * 3600))
     elif action == "stop":
         config_publish.save(ADMIN_DB, uid, cfg._replace(due=0))
+    elif action in {"group", "single"}:
+        config_publish.save(ADMIN_DB, uid, cfg._replace(grouped=int(action == "group")))
     elif action == "ping":
         config_publish.save(ADMIN_DB, uid, cfg._replace(ping=1 - cfg.ping))
     await publish_menu(message, uid)
@@ -9631,7 +9634,7 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
-    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|destination|hours|count|name|header|footer|ping|start|stop|now)$"))
+    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|group|single|destination|hours|count|name|header|footer|ping|start|stop|now)$"))
     add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|sources|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
