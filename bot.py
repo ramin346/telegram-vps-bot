@@ -549,6 +549,7 @@ async def datacenters_button(update, context):
         return
     clear(context)
     await query.message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
+        [colored_button("💤 سرورهای کم‌مصرف", "idle_servers")],
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
@@ -7855,6 +7856,46 @@ async def quality_job(context):
     await asyncio.gather(*(sample(row) for row in node_quality.due(ADMIN_DB, int(time.time()))))
 
 
+async def idle_servers_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    rows = ADMIN_DB.execute("""
+        SELECT s.id, s.host, n.name, w.status FROM servers s
+        LEFT JOIN cloud_saved_names n ON n.server_id=s.id
+        LEFT JOIN server_resource_watches w ON w.server_id=s.id
+        WHERE s.user_id=? ORDER BY s.id
+    """, (update.effective_user.id,)).fetchall()
+    now = int(time.time())
+    idle = []
+    disabled = missing = 0
+    for server_id, host, name, status in rows:
+        if status is None:
+            disabled += 1
+            continue
+        usage = resource_watch.daily_activity(ADMIN_DB, server_id, now)
+        if status != "ok" or usage is None:
+            missing += 1
+            continue
+        cpu, traffic = usage
+        if cpu < 5 and traffic < 100 * 1024 ** 2:
+            idle.append(f"• {(name or '')[:60]} {host[:253]}\nCPU: {cpu:.2f}٪ · ترافیک: {panel_usage_size(traffic)}")
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔔 انتخاب سرورها برای پایش CPU و رم", callback_data="resource_watch")],
+        [InlineKeyboardButton("🔄 تازه‌سازی", callback_data="idle_servers"),
+         InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")],
+    ])
+    summary = (
+        f"💤 سرورهای کم‌مصرف: {len(idle)}\nمیانگین CPU زیر ۵٪ و مجموع ارسال و دریافت زیر ۱۰۰ MiB در حدود ۲۴ ساعت"
+        f"\nآمار ناکافی یا اتصال ناموفق: {missing} · پایش خاموش: {disabled}"
+        "\nبرای اولین گزارش، پایش سرور ذخیره‌شده را حداقل ۲۴ ساعت فعال بگذار."
+    )
+    for offset in range(0, max(1, len(idle)), 8):
+        await query.message.reply_text("\n\n".join([summary, *idle[offset:offset + 8]]), reply_markup=keyboard)
+
+
 async def resource_watch_menu(message, state, user_id, page=0):
     rows = ADMIN_DB.execute("""
         SELECT s.id, s.host, s.port, s.username, n.name, w.status
@@ -7924,10 +7965,15 @@ def read_remote_resources(host, port, username, secret):
     password, pkey = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
     client = connect(host, port, username, password, pkey)
     try:
-        code, output = run(client, resource_watch.COMMAND, timeout=12)
+        code, output = run(client, resource_watch.ACTIVITY_COMMAND, timeout=12)
         if code:
             raise ValueError("Linux resource read failed")
-        return resource_watch.parse(output)
+        cpu, ram = resource_watch.parse("\n".join(output.splitlines()[:4]))
+        try:
+            sample = resource_watch.activity(output)
+        except (ValueError, IndexError):
+            sample = None
+        return cpu, ram, sample
     finally:
         client.close()
 
@@ -7935,9 +7981,10 @@ def read_remote_resources(host, port, username, secret):
 async def run_resource_watch(bot, row):
     server_id, user_id, host, port, username, secret, next_at, alerted = row
     state = "unavailable"
+    sample = None
     if user_has_access(user_id) and (secret is not None or (user_id in OWNER_IDS and os.getenv("SSH_KEY_PATH"))):
         try:
-            cpu, ram = await asyncio.to_thread(read_remote_resources, host, port, username, secret)
+            cpu, ram, sample = await asyncio.to_thread(read_remote_resources, host, port, username, secret)
         except (OSError, EOFError, ValueError, TypeError, KeyError, InvalidToken, UnsupportedAlgorithm, paramiko.SSHException):
             pass
         else:
@@ -7959,10 +8006,12 @@ async def run_resource_watch(bot, row):
                 else:
                     alerted |= crossed
     with ADMIN_DB:
-        ADMIN_DB.execute("""
+        updated = ADMIN_DB.execute("""
             UPDATE server_resource_watches SET next_at = ?, alerted = ?, status = ?
             WHERE server_id = ? AND next_at = ?
         """, (int(time.time()) + resource_watch.INTERVAL, alerted, state, server_id, next_at))
+        if updated.rowcount and state == "ok" and sample:
+            resource_watch.record_activity(ADMIN_DB, server_id, int(time.time()), sample)
 
 
 async def resource_watch_job(context):
@@ -9677,6 +9726,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|[12]:(?:menu|group|single|destination|hours|count|name|header|footer|ping|start|stop|now))$"))
     add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|sources|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
+    add(CallbackQueryHandler(idle_servers_button, pattern=r"^idle_servers$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
         replacement_button,
