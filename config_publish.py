@@ -110,7 +110,7 @@ async def publish(db, bot, uid, allowed):
             "SELECT digest FROM config_posted WHERE destination=?", (cfg.destination,),
         )}
         checks = {}
-        sent = eligible = 0
+        sent = eligible = missed = 0
         note = ""
         for digest, link in links.items():
             if digest in previous:
@@ -135,18 +135,31 @@ async def publish(db, bot, uid, allowed):
             eligible += 1
             if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"تنظیمات یا دسترسی تغییر کرد. ارسال‌شده: {sent}"
-            with db:
-                claimed = db.execute("INSERT OR IGNORE INTO config_posted VALUES (?,?)",
-                                     (cfg.destination, digest)).rowcount
-            if not claimed:
-                continue
             text = f"<pre>{escape(renamed)}</pre>"
             if cfg.header:
                 text = escape(cfg.header) + "\n" + text
             if cfg.footer:
                 text += "\n" + escape(cfg.footer)
             try:
-                await bot.send_message(int(cfg.destination), text, parse_mode="HTML", disable_web_page_preview=True)
+                await bot.send_message(
+                    uid, f"👁 پیش‌نمایش پست {sent + 1} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
+                    parse_mode="HTML", disable_web_page_preview=True,
+                )
+            except TelegramError:
+                missed += 1
+            else:
+                await asyncio.sleep(10)
+            if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
+                return f"انتشار متوقف شد. ارسال‌شده: {sent}"
+            with db:
+                claimed = db.execute("INSERT OR IGNORE INTO config_posted VALUES (?,?)",
+                                     (cfg.destination, digest)).rowcount
+            if not claimed:
+                continue
+            try:
+                post = await bot.send_message(
+                    int(cfg.destination), text, parse_mode="HTML", disable_web_page_preview=True,
+                )
             except (BadRequest, Forbidden):
                 with db:
                     db.execute("DELETE FROM config_posted WHERE destination=? AND digest=?", (cfg.destination, digest))
@@ -156,9 +169,18 @@ async def publish(db, bot, uid, allowed):
                 note = "نتیجهٔ آخرین ارسال نامشخص است. برای جلوگیری از تکرار، ارسال مجدد انجام نمی‌شود."
                 break
             sent += 1
+            try:
+                link = post.link or f"https://t.me/c/{cfg.destination.removeprefix('-100')}/{post.message_id}"
+                await bot.send_message(
+                    uid, f"✅ پست {sent} در کانال منتشر شد.\n{link}", disable_web_page_preview=True,
+                )
+            except TelegramError:
+                missed += 1
             if sent >= cfg.count:
                 break
             await asyncio.sleep(1.2)
+        if missed:
+            note += f"\nتعداد پیش‌نمایش‌ها یا اعلان‌های ناموفق: {missed}"
         return (f"📢 گزارش انتشار\nدریافت یکتا: {len(links)} · منابع ناموفق: {len(failed)}"
                 f"\nواجد شرایط: {eligible} · منتشرشده: {sent}\n{note}").strip()
     finally:
