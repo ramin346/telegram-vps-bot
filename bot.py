@@ -2037,8 +2037,8 @@ PUBLISH_PROMPTS = {
 }
 
 
-async def publish_menu(message, uid):
-    cfg = config_publish.settings(ADMIN_DB, uid)
+async def publish_menu(message, uid, slot):
+    cfg = config_publish.settings(ADMIN_DB, uid, slot)
     rows = [
         [("📦 تغییر به گروهی", "group") if not cfg.grouped else ("📄 تغییر به تکی", "single")],
         [("📢 کانال مقصد", "destination"), ("✏️ نام کانفیگ", "name")],
@@ -2047,20 +2047,20 @@ async def publish_menu(message, uid):
         [("🇮🇷 تغییر فیلتر پینگ", "ping")],
         [("⏸ توقف", "stop") if cfg.due else ("▶️ شروع خودکار", "start"), ("📤 انتشار فوری", "now")],
     ]
-    markup = [[InlineKeyboardButton(label, callback_data=f"publish:{action}") for label, action in row] for row in rows]
-    markup.append([InlineKeyboardButton("⬅️ منابع", callback_data="collect:menu")])
+    markup = [[InlineKeyboardButton(label, callback_data=f"publish:{slot}:{action}") for label, action in row] for row in rows]
+    markup.append([InlineKeyboardButton("⬅️ انتخاب کانال", callback_data="publish:menu")])
     await message.reply_text(
-        f"📢 انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
+        f"📢 کانال {slot} · انتشار خودکار {'فعال' if cfg.due else 'خاموش'}\nمقصد: {cfg.destination or 'ثبت نشده'}"
         f"\nهر {cfg.hours} ساعت، حداکثر {cfg.count} کانفیگ\nنوع انتشار: {'گروهی' if cfg.grouped else 'تکی'}\nفیلتر پینگ ایران: {'فعال' if cfg.ping else 'خاموش'}"
         f"\nنام: {cfg.name}\nامضای بالا: {cfg.header or 'ندارد'}\nامضای پایین: {cfg.footer or 'ندارد'}",
         reply_markup=InlineKeyboardMarkup(markup),
     )
 
 
-async def publish_report(bot, uid):
-    report = await config_publish.publish(ADMIN_DB, bot, uid, user_has_access)
+async def publish_report(bot, uid, slot):
+    report = await config_publish.publish(ADMIN_DB, bot, uid, user_has_access, slot)
     try:
-        await bot.send_message(uid, report)
+        await bot.send_message(uid, f"کانال {slot}\n{report}")
     except TelegramError:
         pass
 
@@ -2071,35 +2071,44 @@ async def publish_button(update, context):
     if not private_admin(update):
         return
     uid = update.effective_user.id
-    action = query.data.split(":")[1]
+    parts = query.data.split(":")
     message = query.message
     clear(context)
-    cfg = config_publish.settings(ADMIN_DB, uid)
+    if len(parts) == 2:
+        rows = []
+        for slot in (1, 2):
+            destination = config_publish.settings(ADMIN_DB, uid, slot).destination or "ثبت کانال"
+            rows.append([InlineKeyboardButton(f"کانال {slot} · {destination}", callback_data=f"publish:{slot}:menu")])
+        rows.append([InlineKeyboardButton("⬅️ جمع‌آوری کانفیگ", callback_data="collect:menu")])
+        await message.reply_text("کانال مقصد را انتخاب کن.", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    slot, action = int(parts[1]), parts[2]
+    cfg = config_publish.settings(ADMIN_DB, uid, slot)
     if action in PUBLISH_PROMPTS:
-        context.user_data["publish_field"] = action
+        context.user_data["publish_field"] = (slot, action)
         await message.reply_text(PUBLISH_PROMPTS[action])
         return
     if action in {"start", "now"} and (not cfg.destination or not channel_configs.sources(ADMIN_DB, uid)):
         await message.reply_text("ابتدا کانال مقصد و منابع را ثبت کن.")
     elif action == "now":
         await message.reply_text("بررسی و انتشار شروع شد. گزارش را همین‌جا می‌فرستم.")
-        context.application.create_task(publish_report(context.bot, uid))
+        context.application.create_task(publish_report(context.bot, uid, slot))
     elif action == "start" and not cfg.due:
-        config_publish.save(ADMIN_DB, uid, cfg._replace(due=int(time.time()) + cfg.hours * 3600))
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=int(time.time()) + cfg.hours * 3600), slot)
     elif action == "stop":
-        config_publish.save(ADMIN_DB, uid, cfg._replace(due=0))
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=0), slot)
     elif action in {"group", "single"}:
-        config_publish.save(ADMIN_DB, uid, cfg._replace(grouped=int(action == "group")))
+        config_publish.save(ADMIN_DB, uid, cfg._replace(grouped=int(action == "group")), slot)
     elif action == "ping":
-        config_publish.save(ADMIN_DB, uid, cfg._replace(ping=1 - cfg.ping))
-    await publish_menu(message, uid)
+        config_publish.save(ADMIN_DB, uid, cfg._replace(ping=1 - cfg.ping), slot)
+    await publish_menu(message, uid, slot)
 
 
 async def publish_text(update, context):
     uid = update.effective_user.id
-    field = context.user_data["publish_field"]
+    slot, field = context.user_data["publish_field"]
     value = update.message.text.strip()
-    cfg = config_publish.settings(ADMIN_DB, uid)
+    cfg = config_publish.settings(ADMIN_DB, uid, slot)
     try:
         if field == "destination":
             if re.fullmatch(r"-100[0-9]{5,16}", value):
@@ -2107,6 +2116,9 @@ async def publish_text(update, context):
             elif not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
                 raise ValueError
             value = await config_publish.verify(context.bot, uid, value)
+            if value == config_publish.settings(ADMIN_DB, uid, 3 - slot).destination:
+                await update.message.reply_text("این کانال قبلاً ثبت شده. کانال دیگری بفرست.")
+                return
             cfg = cfg._replace(due=0)
         elif field in {"hours", "count"}:
             value = int(value)
@@ -2124,20 +2136,24 @@ async def publish_text(update, context):
     except (ValueError, TelegramError):
         await update.message.reply_text("مقدار یا دسترسی تأیید نشد. " + PUBLISH_PROMPTS[field])
         return
-    config_publish.save(ADMIN_DB, uid, cfg._replace(**{field: value}))
+    config_publish.save(ADMIN_DB, uid, cfg._replace(**{field: value}), slot)
     clear(context)
-    await publish_menu(update.message, uid)
+    await publish_menu(update.message, uid, slot)
 
 
 async def publish_job(context):
     now = int(time.time())
-    for uid, in ADMIN_DB.execute("SELECT user_id FROM config_publish WHERE due BETWEEN 1 AND ?", (now,)).fetchall():
-        if uid in config_publish.busy:
+    pending = set(config_publish.busy)
+    for uid, slot in ADMIN_DB.execute(
+        "SELECT user_id, slot FROM config_publish WHERE due BETWEEN 1 AND ? ORDER BY due, slot", (now,),
+    ).fetchall():
+        if uid in pending:
             continue
-        cfg = config_publish.settings(ADMIN_DB, uid)
-        config_publish.save(ADMIN_DB, uid, cfg._replace(due=now + cfg.hours * 3600))
+        cfg = config_publish.settings(ADMIN_DB, uid, slot)
+        config_publish.save(ADMIN_DB, uid, cfg._replace(due=now + cfg.hours * 3600), slot)
         if user_has_access(uid):
-            context.application.create_task(publish_report(context.bot, uid))
+            pending.add(uid)
+            context.application.create_task(publish_report(context.bot, uid, slot))
 
 
 async def collector_menu(message, uid):
@@ -9634,7 +9650,7 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
-    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|group|single|destination|hours|count|name|header|footer|ping|start|stop|now)$"))
+    add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|[12]:(?:menu|group|single|destination|hours|count|name|header|footer|ping|start|stop|now))$"))
     add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|sources|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))

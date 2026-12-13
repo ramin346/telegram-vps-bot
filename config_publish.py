@@ -35,18 +35,28 @@ def init(db):
             db.execute("ALTER TABLE config_publish ADD COLUMN header TEXT NOT NULL DEFAULT ''")
         if "grouped" not in {row[1] for row in db.execute("PRAGMA table_info(config_publish)")}:
             db.execute("ALTER TABLE config_publish ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0")
+        if "slot" not in {row[1] for row in db.execute("PRAGMA table_info(config_publish)")}:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            db.execute("ALTER TABLE config_publish RENAME TO config_publish_old")
+            db.execute("""CREATE TABLE config_publish (
+                user_id INTEGER, destination TEXT, hours INTEGER, count INTEGER,
+                ping INTEGER, name TEXT, footer TEXT, due INTEGER, header TEXT, grouped INTEGER,
+                slot INTEGER CHECK(slot IN (1,2)), PRIMARY KEY(user_id, slot))""")
+            db.execute("INSERT INTO config_publish SELECT *, 1 FROM config_publish_old")
+            db.execute("DROP TABLE config_publish_old")
         db.execute("""CREATE TABLE IF NOT EXISTS config_posted (
             destination TEXT, digest TEXT, PRIMARY KEY(destination, digest))""")
 
 
-def settings(db, uid):
-    row = db.execute("SELECT * FROM config_publish WHERE user_id=?", (uid,)).fetchone()
-    return Settings(*row[1:]) if row else Settings()
+def settings(db, uid, slot=1):
+    row = db.execute("SELECT * FROM config_publish WHERE user_id=? AND slot=?", (uid, slot)).fetchone()
+    return Settings(*row[1:-1]) if row else Settings()
 
 
-def save(db, uid, config):
+def save(db, uid, config, slot=1):
     with db:
-        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?,?)", (uid, *config))
+        db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?,?,?)", (uid, *config, slot))
 
 
 async def verify(bot, uid, target):
@@ -95,12 +105,12 @@ async def ping_ok(host):
 busy = set()
 
 
-async def publish(db, bot, uid, allowed):
+async def publish(db, bot, uid, allowed, slot=1):
     if uid in busy:
         return "انتشار قبلی هنوز در حال اجراست."
     busy.add(uid)
     try:
-        cfg = settings(db, uid)
+        cfg = settings(db, uid, slot)
         channels = channel_configs.sources(db, uid)
         if not cfg.destination or not channels:
             return "ابتدا کانال مقصد و منابع را ثبت کن."
@@ -110,7 +120,8 @@ async def publish(db, bot, uid, allowed):
             return "دسترسی انتشار شما و ربات در کانال مقصد تأیید نشد."
         links, failed = await channel_configs.read_sources(channels)
         previous = {row[0] for row in db.execute(
-            "SELECT digest FROM config_posted WHERE destination=?", (cfg.destination,),
+            """SELECT digest FROM config_posted WHERE destination IN
+               (SELECT destination FROM config_publish WHERE user_id=?)""", (uid,),
         )}
         checks = {}
         sent = eligible = missed = 0
@@ -134,7 +145,7 @@ async def publish(db, bot, uid, allowed):
                     if len(checks) >= 50:
                         note = "سقف بررسی ۵۰ مقصد در این نوبت پر شد."
                         break
-                    if settings(db, uid) != cfg or not allowed(uid):
+                    if settings(db, uid, slot) != cfg or not allowed(uid):
                         return f"انتشار متوقف شد. ارسال‌شده: {sent}"
                     checks[host] = await ping_ok(host)
                 if not checks[host]:
@@ -149,7 +160,7 @@ async def publish(db, bot, uid, allowed):
                 break
 
         for number, batch in enumerate(batches, 1):
-            if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
+            if settings(db, uid, slot) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"تنظیمات یا دسترسی تغییر کرد. ارسال‌شده: {sent}"
             text = "\n\n".join(f"<pre>{escape(value)}</pre>" for _, value in batch)
             if cfg.header:
@@ -158,14 +169,14 @@ async def publish(db, bot, uid, allowed):
                 text += "\n" + escape(cfg.footer)
             try:
                 await bot.send_message(
-                    uid, f"👁 پیش‌نمایش پست {number} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
+                    uid, f"👁 کانال {slot} · پیش‌نمایش پست {number} · انتشار خودکار تا ۱۰ ثانیه دیگر\n\n{text}",
                     parse_mode="HTML", disable_web_page_preview=True,
                 )
             except TelegramError:
                 missed += 1
             else:
                 await asyncio.sleep(10)
-            if settings(db, uid) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
+            if settings(db, uid, slot) != cfg or not allowed(uid) or channels != channel_configs.sources(db, uid):
                 return f"انتشار متوقف شد. ارسال‌شده: {sent}"
             keys = [(cfg.destination, digest) for digest, _ in batch]
             with db:
@@ -189,7 +200,7 @@ async def publish(db, bot, uid, allowed):
             try:
                 link = post.link or f"https://t.me/c/{cfg.destination.removeprefix('-100')}/{post.message_id}"
                 await bot.send_message(
-                    uid, f"✅ پست {number} با {len(batch)} کانفیگ منتشر شد.\n{link}", disable_web_page_preview=True,
+                    uid, f"✅ کانال {slot} · پست {number} با {len(batch)} کانفیگ منتشر شد.\n{link}", disable_web_page_preview=True,
                 )
             except TelegramError:
                 missed += 1

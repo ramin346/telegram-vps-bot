@@ -18,7 +18,7 @@ SUFFIX = ".tvps"
 # s = encrypted text at rest, i = integer, t = text, ? = nullable
 TABLES = {
     "config_publish": (("user_id", "i"), ("destination", "t"), ("hours", "i"), ("count", "i"),
-                       ("ping", "n"), ("name", "t"), ("footer", "t"), ("due", "n"), ("header", "t"), ("grouped", "n")),
+                       ("ping", "n"), ("name", "t"), ("footer", "t"), ("due", "n"), ("header", "t"), ("grouped", "n"), ("slot", "i")),
     "config_posted": (("destination", "t"), ("digest", "t")),
     "config_sources": (("user_id", "i"), ("channel", "t")),
     "config_schedule": (("user_id", "i"), ("hours", "i"), ("due", "i")),
@@ -124,6 +124,8 @@ def restore_file(data, password, storage_cipher):
                         row.append("")
                     if len(row) == 9:
                         row.append(0)
+                    if len(row) == 10:
+                        row.append(1)
         legacy_linode = contents.get("linode_accounts")
         if isinstance(legacy_linode, list):
             contents["linode_accounts"] = [
