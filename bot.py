@@ -39,6 +39,7 @@ import aws_ec2
 import cherry
 import cloudflare
 import config_rename
+import channel_configs
 import cloud_saved
 import database_backup
 import dns_rotation
@@ -410,6 +411,7 @@ def init_servers(db):
             )
         """)
     cloud_saved.init(db)
+    channel_configs.init(db)
     replacement.init(db)
     dns_rotation.init(db)
     host_monitor.init(db)
@@ -527,6 +529,7 @@ def menu(owner):
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
+    rows.append([colored_button("🔍 جمع‌آوری کانفیگ", "collect:menu")])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
         rows.append([colored_button("🧩 نصب Sudoku", "sudoku_install")])
@@ -2020,6 +2023,92 @@ async def port_tunnel_text(update, context):
         await port_tunnel_detail(message, state, port_tunnel.get(ADMIN_DB, row[0]))
         return
     await submit_port_tunnel(context.bot, message, state, update.effective_user.id, target_port)
+
+
+async def collector_menu(message, uid):
+    channels = channel_configs.sources(ADMIN_DB, uid)
+    schedule = ADMIN_DB.execute("SELECT hours FROM config_schedule WHERE user_id=?", (uid,)).fetchone()
+    interval = f"هر {schedule[0]} ساعت" if schedule else "خاموش"
+    rows = [[InlineKeyboardButton("➕ افزودن کانال", callback_data="collect:add")]]
+    if channels:
+        rows.extend([
+            [InlineKeyboardButton("📄 دریافت TXT", callback_data="collect:file"),
+             InlineKeyboardButton("📋 متن کپی‌شونده", callback_data="collect:text")],
+            [InlineKeyboardButton("⏰ زمان‌بندی", callback_data="collect:time")],
+        ])
+        rows.extend([InlineKeyboardButton(f"حذف @{name}", callback_data=f"collect:remove:{name}")]
+                    for name in channels)
+    rows.append([InlineKeyboardButton("منوی اصلی", callback_data="cancel")])
+    await message.reply_text(
+        f"جمع‌آوری کانفیگ از پیام‌های اخیر کانال‌های عمومی\nارسال خودکار فایل‌های جدید: {interval}\n"
+        "نام کانفیگ‌ها vmessprotocol است. متن طولانی به‌صورت فایل ارسال می‌شود.",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def collector_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    uid = update.effective_user.id
+    message = query.message
+    clear(context)
+    _, action, *args = query.data.split(":")
+    if action == "add":
+        context.user_data["collector_add"] = True
+        await message.reply_text("لینک عمومی یا @username کانال‌ها را هرکدام در یک خط بفرست.")
+        return
+    if action == "time":
+        rows = [[InlineKeyboardButton(f"هر {hours} ساعت", callback_data=f"collect:set:{hours}")]
+                for hours in channel_configs.INTERVALS]
+        rows.append([InlineKeyboardButton("خاموش", callback_data="collect:set:0")])
+        await message.reply_text("فاصلهٔ ارسال کانفیگ‌های جدید را انتخاب کن.", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if action in {"file", "text"}:
+        await message.reply_text("در حال بررسی پیش‌نمایش کانال‌ها…")
+        await channel_configs.collect(ADMIN_DB, context.bot, uid, action, user_has_access)
+    with ADMIN_DB:
+        if action == "remove":
+            ADMIN_DB.execute("DELETE FROM config_sources WHERE user_id=? AND channel=?", (uid, args[0]))
+        if action == "set" and int(args[0]) in channel_configs.INTERVALS:
+            hours = int(args[0])
+            ADMIN_DB.execute("INSERT OR REPLACE INTO config_schedule VALUES (?,?,?)",
+                             (uid, hours, int(time.time()) + hours * 3600))
+        if (action == "set" and args[0] == "0") or not channel_configs.sources(ADMIN_DB, uid):
+            ADMIN_DB.execute("DELETE FROM config_schedule WHERE user_id=?", (uid,))
+    await collector_menu(message, uid)
+
+
+async def collector_add(update, context):
+    uid = update.effective_user.id
+    names = set(channel_configs.sources(ADMIN_DB, uid))
+    for value in update.message.text.split():
+        match = channel_configs.CHANNEL.fullmatch(value)
+        if not match:
+            await update.message.reply_text("لینک عمومی معتبر بفرست. نمونه: https://t.me/example")
+            return
+        names.add(match[1].lower())
+    if len(names) > 20:
+        await update.message.reply_text("حداکثر ۲۰ کانال می‌توانی ثبت کنی.")
+        return
+    with ADMIN_DB:
+        ADMIN_DB.executemany("INSERT OR IGNORE INTO config_sources VALUES (?,?)", [(uid, name) for name in names])
+    clear(context)
+    await collector_menu(update.message, uid)
+
+
+async def collector_job(context):
+    now = int(time.time())
+    for uid, hours in ADMIN_DB.execute("SELECT user_id, hours FROM config_schedule WHERE due<=?", (now,)).fetchall():
+        with ADMIN_DB:
+            ADMIN_DB.execute("UPDATE config_schedule SET due=? WHERE user_id=? AND due<=?",
+                             (now + hours * 3600, uid, now))
+        if user_has_access(uid):
+            try:
+                await channel_configs.collect(ADMIN_DB, context.bot, uid, "auto", user_has_access)
+            except TelegramError:
+                continue
 
 
 async def config_rename_button(update, context):
@@ -9156,6 +9245,9 @@ async def handle_text(update, context):
     if state.get("port_tunnel", {}).get("step") in {"target", "target_port", "listen_port", "move_port"}:
         await port_tunnel_text(update, context)
         return
+    if state.get("collector_add"):
+        await collector_add(update, context)
+        return
     if "config_rename" in state:
         await config_rename_text(update, context)
         return
@@ -9413,6 +9505,7 @@ if __name__ == "__main__":
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
     ))
+    add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(
@@ -9499,6 +9592,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
     application.job_queue.run_repeating(quality_job, interval=60, first=20)
     application.job_queue.run_repeating(resource_watch_job, interval=60, first=25)
+    application.job_queue.run_repeating(collector_job, interval=60, first=20)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
     pending_update = ADMIN_DB.execute(
