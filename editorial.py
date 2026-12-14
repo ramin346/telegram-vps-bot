@@ -255,7 +255,16 @@ async def generate_post(db, cipher, uid, slot, cfg, prompt):
                 continue
             if isinstance(exc, EditorialError):
                 raise
-            reason = api_error(exc) if isinstance(exc, httpx.HTTPStatusError) else "خطای اتصال یا پاسخ نامعتبر"
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = api_error(exc)
+            elif isinstance(exc, httpx.TimeoutException):
+                reason = "مهلت پاسخ مدل تمام شد"
+            elif isinstance(exc, httpx.HTTPError):
+                reason = "خطای شبکه در ارتباط با مدل"
+            elif isinstance(exc, InvalidToken):
+                reason = "کلید ذخیره‌شده خوانده نشد؛ دوباره ثبتش کن"
+            else:
+                reason = "پاسخ مدل قابل خواندن نیست"
             raise EditorialError(f"{provider} / {model} · {reason}") from None
 
 
@@ -332,6 +341,8 @@ async def check_model(db, cipher, bot, uid, provider, selected=None):
         result = api_error(exc)
     except httpx.HTTPError:
         result = "خطای شبکه یا پایان مهلت اتصال"
+    except EditorialError as exc:
+        result = str(exc)
     except (ValueError, InvalidToken, TypeError, AttributeError, KeyError, IndexError):
         result = "کلید ذخیره‌شده یا پاسخ مدل قابل خواندن نیست."
     await bot.send_message(uid, f"{provider} · {model}\n{result}")
@@ -352,10 +363,35 @@ async def generate(provider, model, key, prompt):
     else:
         url = {"DeepSeek": DEEPSEEK + "/chat/completions", "OpenAI": "https://api.openai.com/v1/chat/completions",
                "OpenRouter": "https://openrouter.ai/api/v1/chat/completions"}[provider]
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        data = response.json()
+    router = provider == "OpenRouter"
+    attempts = 2 if router and model == "openrouter/free" else 1
+    async with httpx.AsyncClient(timeout=90 if router else 60) as client:
+        for attempt in range(attempts):
+            response = await client.post(url, json=payload, headers=headers)
+            if response.status_code in (502, 503, 504) and attempt + 1 < attempts:
+                await asyncio.sleep(2)
+                continue
+            response.raise_for_status()
+            data = response.json()
+            if not router:
+                break
+            choices = data.get("choices") or []
+            first = choices[0] if choices else {}
+            error = data.get("error") or first.get("error") or {}
+            content = (first.get("message") or {}).get("content")
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            if not error and isinstance(content, str) and content.strip():
+                return content.strip()
+            code = str(error.get("code", ""))
+            if attempt + 1 < attempts and code in ("", "502", "503", "504") and first.get("finish_reason") != "content_filter":
+                await asyncio.sleep(2)
+                continue
+            reason = {"401": "کلید رد شد", "402": "اعتبار کافی نیست", "403": "دسترسی رد شد",
+                      "404": "مدل در دسترس نیست", "429": "محدودیت درخواست یا سهمیه",
+                      "502": "خطای ارائه‌دهنده", "503": "مدل در دسترس نیست",
+                      "504": "پایان مهلت پاسخ"}.get(code, "پاسخ متنی قابل استفاده دریافت نشد")
+            raise EditorialError(f"OpenRouter / {model} · {reason}")
     if provider == "Gemini":
         return data["candidates"][0]["content"]["parts"][-1]["text"].strip()
     if provider == "Claude":
@@ -481,13 +517,17 @@ async def deliver(db, bot, uid, slot, cfg, row, allowed, automatic):
         raise EditorialError("نتیجهٔ ارسال نامشخص است. کانال را بررسی کن.") from None
     with db:
         db.execute("UPDATE ai_posts SET status='sent',message=? WHERE id=?", (sent.message_id, post))
-    await bot.send_message(uid, f"✅ مطلب کانال {slot} منتشر شد.\n{sent.link or dest}")
+    try:
+        await bot.send_message(uid, f"✅ مطلب کانال {slot} منتشر شد.\n{sent.link or dest}")
+    except TelegramError:
+        raise EditorialError("پست منتشر شد؛ ارسال رسید به چت خصوصی ناموفق بود.") from None
 
 
 async def run(db, cipher, bot, uid, slot, allowed, action="schedule", ref=""):
     if uid in BUSY:
         return
     BUSY.add(uid)
+    stage = "خواندن تنظیمات"
     try:
         cfg = settings(db, uid, slot)
         dest = config_publish.settings(db, uid, slot).destination
@@ -496,14 +536,17 @@ async def run(db, cipher, bot, uid, slot, allowed, action="schedule", ref=""):
             raise EditorialError("ابتدا مقصد کانال را تنظیم کن.")
         if ref and (not old or old[0] != ref):
             raise EditorialError("این پیش‌نویس بسته شده.")
+        stage = "انتشار در کانال"
         if action == "send":
             await deliver(db, bot, uid, slot, cfg, old, allowed, False)
             return
         automatic = action == "schedule" and cfg["mode"] == "auto"
         if old and action != "rewrite":
             if action != "schedule":
+                stage = "ارسال پیش‌نمایش خصوصی"
                 await preview(bot, uid, slot, old)
             return
+        stage = "تهیهٔ مطلب و تولید متن"
         row = await compose(db, cipher, uid, slot, cfg, dest, old)
         if (not allowed(uid) or cfg != settings(db, uid, slot) or draft(db, uid, slot) != old
                 or dest != config_publish.settings(db, uid, slot).destination):
@@ -513,12 +556,20 @@ async def run(db, cipher, bot, uid, slot, allowed, action="schedule", ref=""):
                 db.execute("DELETE FROM ai_posts WHERE id=?", (old[0],))
             db.execute("INSERT INTO ai_posts VALUES(?,?,?,?,?,?,?,'draft',?,NULL)",
                        (row[0], uid, slot, *row[1:], int(time.time())))
+        stage = "ارسال پیش‌نمایش خصوصی"
         await preview(bot, uid, slot, row, automatic)
         if automatic:
+            stage = "انتشار در کانال"
             await asyncio.sleep(10)
             await deliver(db, bot, uid, slot, cfg, row, allowed, True)
     except (ValueError, InvalidToken, httpx.HTTPError, KeyError, IndexError, AttributeError, TypeError, TelegramError) as exc:
-        error = "اتصال، مجوز انتشار یا پاسخ سرویس را بررسی کن."
+        error = f"{stage} · {type(exc).__name__}"
+        if isinstance(exc, Forbidden):
+            error = f"{stage} · تلگرام دسترسی ربات را رد کرد."
+        elif isinstance(exc, BadRequest):
+            error = f"{stage} · تلگرام درخواست را نپذیرفت. مقصد و قالب پیام را بررسی کن."
+        elif isinstance(exc, TelegramError):
+            error = f"{stage} · خطای تلگرام ({type(exc).__name__})"
         if isinstance(exc, (EditorialError, config_publish.DestinationError)):
             error = str(exc)
         if isinstance(exc, httpx.HTTPStatusError):

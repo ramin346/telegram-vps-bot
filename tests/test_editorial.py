@@ -133,3 +133,31 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         with patch.object(editorial, "generate", side_effect=[error, "OK"]) as generate:
             self.assertEqual(await editorial.generate_post(*args), "OK")
             generate.assert_awaited_with("DeepSeek", "deepseek-v4-pro", "DeepSeek", "test")
+
+    async def test_router_empty_then_text(self):
+        import httpx
+        replies = iter([None, [{"type":"text", "text":"سلام"}]])
+        def serve(request):
+            return httpx.Response(200, json={"choices":[{"message":{"content":next(replies)}}]})
+        client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        with patch.object(httpx, "AsyncClient", return_value=client), patch("asyncio.sleep"):
+            self.assertEqual(await editorial.generate("OpenRouter", "openrouter/free", "dummy", "test"), "سلام")
+
+    async def test_router_embedded_quota(self):
+        import httpx
+        def serve(request):
+            return httpx.Response(200, json={"error":{"code":429,"message":"secret"}})
+        client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        with patch.object(httpx, "AsyncClient", return_value=client):
+            with self.assertRaisesRegex(editorial.EditorialError, "سهمیه") as caught:
+                await editorial.generate("OpenRouter", "openrouter/free", "dummy", "test")
+            self.assertNotIn("secret", str(caught.exception))
+
+    async def test_preview_error(self):
+        from telegram.error import BadRequest
+        self.cfg["mode"] = "review"
+        self.bot.send_message.side_effect = [BadRequest("secret"), None, None]
+        await self.publish()
+        msg = self.bot.send_message.await_args_list[1].args[1]
+        self.assertIn("پیش‌نمایش", msg)
+        self.assertNotIn("secret", msg)
