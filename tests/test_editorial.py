@@ -77,14 +77,14 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         self.db.execute("INSERT INTO ai_keys VALUES(7,'Gemini','old',?)", (cipher.encrypt(b"dummy"),))
         args = self.db, cipher, self.bot, 7, 1
         with patch.object(editorial, "gemini_models", return_value=["gemini-new"]):
-            await editorial.gemini_picker(*args)
+            await editorial.model_picker(*args)
             buttons = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0]
             ref = buttons[0].callback_data.split(":")[-1]
             with patch.object(editorial, "generate", return_value="OK") as generate:
-                await editorial.gemini_picker(*args, "try", ref)
+                await editorial.model_picker(*args, "try", ref)
                 self.assertEqual(generate.await_args.args[1], "gemini-new")
             self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,1)), "old")
-            await editorial.gemini_picker(*args, "pick", ref)
+            await editorial.model_picker(*args, "pick", ref)
             self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,1)), "gemini-new")
             self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,2)), "old")
 
@@ -96,3 +96,40 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         message = editorial.api_error(caught.exception)
         self.assertIn("پرداخت", message)
         self.assertNotIn("secret", message)
+
+    async def test_deepseek_api(self):
+        import httpx
+        def serve(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer dummy")
+            self.assertEqual(request.url.host, "api.deepseek.com")
+            return httpx.Response(200, json={
+                "/models": {"data": [{"id": "deepseek-v4-flash"}]},
+                "/user/balance": {"balance_infos": [{"currency": "USD", "total_balance": "3.25"}]},
+                "/chat/completions": {"choices": [{"message": {"content": "OK"}}]},
+            }[request.url.path])
+        transport = httpx.MockTransport(serve)
+        async with httpx.AsyncClient(transport=transport) as client:
+            self.assertEqual(await editorial.deepseek_info(client, "dummy"), ["deepseek-v4-flash"])
+            self.assertIn("3.25 USD", await editorial.deepseek_info(client, "dummy", True))
+        with patch.object(httpx, "AsyncClient", return_value=httpx.AsyncClient(transport=transport)):
+            self.assertEqual(await editorial.generate("DeepSeek", "deepseek-v4-flash", "dummy", "test"), "OK")
+
+    async def test_optional_fallback(self):
+        import httpx
+        from cryptography.fernet import Fernet
+        cipher = Fernet(Fernet.generate_key())
+        for provider in ("Gemini", "DeepSeek"):
+            self.db.execute("INSERT INTO ai_keys VALUES(7,?,?,?)",
+                            (provider, "default", cipher.encrypt(provider.encode())))
+        error = httpx.HTTPStatusError("payment", request=httpx.Request("POST", "https://example.org"),
+                                      response=httpx.Response(402))
+        args = self.db, cipher, 7, 1, self.cfg, "test"
+        with patch.object(editorial, "generate", side_effect=error) as generate:
+            with self.assertRaisesRegex(editorial.EditorialError, "402"):
+                await editorial.generate_post(*args)
+            self.assertEqual(generate.await_count, 1)
+        self.cfg.update(fallback="DeepSeek", deepseek_model="deepseek-v4-pro")
+        editorial.save(self.db, 7, 1, self.cfg)
+        with patch.object(editorial, "generate", side_effect=[error, "OK"]) as generate:
+            self.assertEqual(await editorial.generate_post(*args), "OK")
+            generate.assert_awaited_with("DeepSeek", "deepseek-v4-pro", "DeepSeek", "test")

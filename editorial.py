@@ -26,7 +26,7 @@ TOPICS = {
     "gemini": "Gemini", "media": "عکس و ویدئو", "prompt": "پرامپت آماده",
     "web": "سایت‌های کاربردی", "mobile": "موبایل و تلگرام", "news": "اخبار فناوری",
 }
-MODELS = {"Gemini": "gemini-2.5-flash", "OpenAI": "gpt-4.1-mini",
+MODELS = {"DeepSeek": "deepseek-v4-flash", "Gemini": "gemini-2.5-flash", "OpenAI": "gpt-4.1-mini",
           "Claude": "claude-sonnet-4-6", "OpenRouter": "openai/gpt-4.1-mini"}
 FEEDS = [
     "https://openai.com/news/rss.xml", "https://blog.google/products/gemini/rss/",
@@ -167,7 +167,7 @@ def active_model(db, uid, cfg):
     row = db.execute("SELECT model FROM ai_keys WHERE uid=? AND provider=?", (uid, cfg["provider"])).fetchone()
     if not row:
         return "بدون کلید"
-    return cfg.get("gemini_model", row[0]) if cfg["provider"] == "Gemini" else row[0]
+    return cfg.get(cfg["provider"].lower() + "_model", row[0])
 
 
 def api_error(exc):
@@ -215,26 +215,77 @@ async def gemini_models(client, key):
         params["pageToken"] = token
 
 
-async def gemini_picker(db, cipher, bot, uid, slot, action="list", arg="0"):
-    row = db.execute("SELECT secret FROM ai_keys WHERE uid=? AND provider='Gemini'", (uid,)).fetchone()
+DEEPSEEK = "https://api.deepseek.com"
+
+
+async def deepseek_info(client, key, balance=False):
+    response = await client.get(DEEPSEEK + ("/user/balance" if balance else "/models"),
+                                headers={"Authorization": f"Bearer {key}"})
+    response.raise_for_status()
+    data = response.json()
+    if balance:
+        lines = [f"{item['total_balance']} {item['currency']}" for item in data["balance_infos"]]
+        if not lines:
+            raise ValueError
+        return "💰 موجودی DeepSeek\n" + "\n".join(lines)
+    return sorted({item["id"] for item in data["data"]
+                   if re.fullmatch(r"deepseek-[a-zA-Z0-9._-]+", item["id"])})
+
+
+async def generate_post(db, cipher, uid, slot, cfg, prompt):
+    primary = cfg["provider"]
+    backup = cfg.get("fallback")
+    providers = [primary]
+    if backup in MODELS and backup != primary:
+        providers.append(backup)
+    for provider in providers:
+        if provider != primary and settings(db, uid, slot) != cfg:
+            raise EditorialError("تنظیمات عوض شده؛ درخواست جایگزین لغو شد.")
+        row = db.execute("SELECT secret FROM ai_keys WHERE uid=? AND provider=?", (uid, provider)).fetchone()
+        model = active_model(db, uid, dict(cfg, provider=provider))
+        try:
+            if not row:
+                raise EditorialError(f"کلید {provider} ثبت نشده.")
+            result = await generate(provider, model, cipher.decrypt(row[0]).decode(), prompt)
+            if not result:
+                raise ValueError
+            return result
+        except (httpx.HTTPError, InvalidToken, ValueError, TypeError, AttributeError, IndexError, KeyError) as exc:
+            if provider != providers[-1]:
+                continue
+            if isinstance(exc, EditorialError):
+                raise
+            reason = api_error(exc) if isinstance(exc, httpx.HTTPStatusError) else "خطای اتصال یا پاسخ نامعتبر"
+            raise EditorialError(f"{provider} / {model} · {reason}") from None
+
+
+async def model_picker(db, cipher, bot, uid, slot, action="list", arg="0", provider="Gemini"):
+    deep = provider == "DeepSeek"
+    prefix = "ds" if deep else ""
+    lookup = "SELECT secret FROM ai_keys WHERE uid=? AND provider=?"
+    row = db.execute(lookup, (uid, provider)).fetchone()
     back = [("مدل و کلید", f"{slot}:models")]
     if not row:
-        await bot.send_message(uid, "اول کلید Gemini را ثبت کن.", reply_markup=keyboard([
-            [("ثبت کلید Gemini", f"{slot}:key:Gemini")], back]))
+        await bot.send_message(uid, f"اول کلید {provider} را ثبت کن.", reply_markup=keyboard([
+            [(f"ثبت کلید {provider}", f"{slot}:key:{provider}")], back]))
         return
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            names = await gemini_models(client, cipher.decrypt(row[0]).decode())
+            key = cipher.decrypt(row[0]).decode()
+            if deep and action == "balance":
+                await bot.send_message(uid, await deepseek_info(client, key, True))
+                return
+            names = await deepseek_info(client, key) if deep else await gemini_models(client, key)
     except httpx.HTTPStatusError as exc:
-        await bot.send_message(uid, "Gemini · " + api_error(exc))
+        await bot.send_message(uid, provider + " · " + api_error(exc))
         return
-    except (httpx.HTTPError, InvalidToken, ValueError, AttributeError, TypeError):
-        await bot.send_message(uid, "دریافت فهرست Gemini ناموفق بود. اتصال و کلید ذخیره‌شده را بررسی کن.")
+    except (httpx.HTTPError, InvalidToken, ValueError, AttributeError, TypeError, KeyError):
+        await bot.send_message(uid, f"دریافت اطلاعات {provider} ناموفق بود. اتصال و کلید را بررسی کن.")
         return
     if not names:
-        await bot.send_message(uid, "مدل متنی Gemini در پاسخ گوگل پیدا نشد.")
+        await bot.send_message(uid, f"مدلی در پاسخ {provider} پیدا نشد.")
         return
-    if db.execute("SELECT secret FROM ai_keys WHERE uid=? AND provider='Gemini'", (uid,)).fetchone() != row:
+    if db.execute(lookup, (uid, provider)).fetchone() != row:
         await bot.send_message(uid, "کلید عوض شده؛ فهرست را دوباره باز کن.")
         return
     cfg = settings(db, uid, slot)
@@ -244,22 +295,25 @@ async def gemini_picker(db, cipher, bot, uid, slot, action="list", arg="0"):
             await bot.send_message(uid, "این مدل دیگر در فهرست نیست.")
             return
         if action == "try":
-            await check_model(db, cipher, bot, uid, "Gemini", ids[arg])
+            await check_model(db, cipher, bot, uid, provider, ids[arg])
             return
-        cfg.update(provider="Gemini", gemini_model=ids[arg])
+        cfg["provider"] = provider
+        cfg[provider.lower() + "_model"] = ids[arg]
+        if cfg.get("fallback") == provider:
+            cfg.pop("fallback")
         save(db, uid, slot, cfg)
         await menu(db, bot, uid, slot)
         return
     page = min(int(arg), (len(names)-1)//7)
     current = active_model(db, uid, cfg)
-    rows = [[(("✅ " if cfg["provider"] == "Gemini" and current == name else "") + name,
-              f"{slot}:pick:{ref}"), ("🔌 تست", f"{slot}:try:{ref}")]
+    rows = [[(("✅ " if cfg["provider"] == provider and current == name else "") + name,
+              f"{slot}:{prefix}pick:{ref}"), ("🔌 تست", f"{slot}:{prefix}try:{ref}")]
             for ref, name in list(ids.items())[page*7:page*7+7]]
-    nav = [(label, f"{slot}:list:{i}") for label, i in [("قبلی", page-1), ("بعدی", page+1)]
+    nav = [(label, f"{slot}:{prefix}list:{i}") for label, i in [("قبلی", page-1), ("بعدی", page+1)]
            if 0 <= i*7 < len(names)]
     if nav:
         rows.append(nav)
-    await bot.send_message(uid, f"کانال {slot} · فعال: {cfg['provider']} / {current}\\n"
+    await bot.send_message(uid, f"کانال {slot} · فعال: {cfg['provider']} / {current}\n"
                            "برای انتخاب روی نام مدل بزن. تست ممکن است هزینه داشته باشد و انتخاب را تغییر نمی‌دهد.",
                            reply_markup=keyboard(rows + [back]))
 
@@ -280,7 +334,7 @@ async def check_model(db, cipher, bot, uid, provider, selected=None):
         result = "خطای شبکه یا پایان مهلت اتصال"
     except (ValueError, InvalidToken, TypeError, AttributeError, KeyError, IndexError):
         result = "کلید ذخیره‌شده یا پاسخ مدل قابل خواندن نیست."
-    await bot.send_message(uid, f"{provider} · {model}\\n{result}")
+    await bot.send_message(uid, f"{provider} · {model}\n{result}")
 
 
 async def generate(provider, model, key, prompt):
@@ -296,7 +350,7 @@ async def generate(provider, model, key, prompt):
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
         payload["max_tokens"] = 1400
     else:
-        url = {"OpenAI": "https://api.openai.com/v1/chat/completions",
+        url = {"DeepSeek": DEEPSEEK + "/chat/completions", "OpenAI": "https://api.openai.com/v1/chat/completions",
                "OpenRouter": "https://openrouter.ai/api/v1/chat/completions"}[provider]
     async with httpx.AsyncClient(timeout=60) as client:
         response = await client.post(url, json=payload, headers=headers)
@@ -355,9 +409,6 @@ async def compose(db, cipher, uid, slot, cfg, dest, old):
     key = db.execute("SELECT model,secret FROM ai_keys WHERE uid=? AND provider=?", (uid, provider)).fetchone()
     if not key:
         raise EditorialError("ابتدا کلید سرویس هوش مصنوعی را ثبت کن.")
-    model, encrypted = key
-    if provider == "Gemini":
-        model = cfg.get("gemini_model", model)
     history = db.execute("SELECT url,body FROM ai_posts WHERE uid=? ORDER BY stamp DESC LIMIT 500", (uid,)).fetchall()
     used = {url for url, body in history}
     scores = dict(db.execute("""SELECT topic, AVG(positive) FROM ai_posts JOIN ai_votes ON ai_votes.post=ai_posts.id
@@ -395,7 +446,7 @@ async def compose(db, cipher, uid, slot, cfg, dest, old):
 تیترهای قبلی: {[body[:90] for _, body in history[:12]]}
 عنوان: {title}
 متن منبع: {source}"""
-            result = await generate(provider, model, cipher.decrypt(encrypted).decode(), prompt)
+            result = await generate_post(db, cipher, uid, slot, cfg, prompt)
             attempts += 1
             if (result and "SKIP" not in result.upper() and len(result) <= limit
                     and not re.search(r"https?://|t\.me/|@\w", result, re.I)
@@ -502,6 +553,7 @@ async def menu(db, bot, uid, slot):
     await bot.send_message(uid,
         f"🧠 کانال {slot} · {target or 'ثبت نشده'} · {mode}\n"
         f"{cfg['provider']} / {active_model(db, uid, cfg)} · {cfg['tone']} · حداکثر {cfg['length']} حرف\n"
+        f"جایگزین: {cfg.get('fallback') or 'خاموش'}\n"
         f"سقف روزانه {cfg['limit']} · فاصله {cfg['gap']} دقیقه\n"
         f"ساعت تهران {cfg['start']} تا {cfg['end']} · {times}\n"
         + "، ".join(TOPICS[t] for t in cfg["topics"]),

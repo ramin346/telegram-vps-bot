@@ -2079,14 +2079,35 @@ async def education_button(update, context):
         context.user_data.update(publish_field=(slot, action), education_destination=True)
         await message.reply_text(PUBLISH_PROMPTS[action] + "\nمقصد با بخش کانفیگ مشترک است. تغییر کانال، زمان‌بندی هر دو بخش این کانال را متوقف می‌کند.")
         return
-    if action in {"list", "pick", "try"}:
-        await message.reply_text("در حال بررسی مدل‌های گوگل…")
-        context.application.create_task(editorial.gemini_picker(
-            ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action, args[0]))
+    if action in {"list", "pick", "try", "dslist", "dspick", "dstry", "dsbalance"}:
+        provider = "DeepSeek" if action.startswith("ds") else "Gemini"
+        await message.reply_text(f"در حال بررسی {provider}…")
+        context.application.create_task(editorial.model_picker(
+            ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action.removeprefix("ds"),
+            args[0] if args else "0", provider))
+        return
+    if action == "backup":
+        if not args:
+            rows = [[(name, f"{slot}:backup:{name}")] for name in editorial.MODELS if name != cfg["provider"]]
+            rows.append([("خاموش", f"{slot}:backup:off"), ("بازگشت", f"{slot}:models")])
+            await message.reply_text("اگر سرویس اصلی خطا بدهد، متن درخواست به سرویس انتخابی هم ارسال می‌شود و ممکن است هزینه داشته باشد. جایگزین را انتخاب کن.", reply_markup=editorial.keyboard(rows))
+            return
+        if args[0] == "off":
+            cfg.pop("fallback", None)
+        elif args[0] == cfg["provider"] or not ADMIN_DB.execute(
+                "SELECT 1 FROM ai_keys WHERE uid=? AND provider=?", (uid, args[0])).fetchone():
+            await message.reply_text("جایگزین باید کلید ثبت‌شده داشته باشد و با سرویس اصلی فرق کند.")
+            return
+        else:
+            cfg["fallback"] = args[0]
+        editorial.save(ADMIN_DB, uid, slot, cfg)
+        await editorial.menu(ADMIN_DB, context.bot, uid, slot)
         return
     if action == "models":
         rows = [[(name, f"{slot}:model:{name}"), ("ثبت کلید", f"{slot}:key:{name}")] for name in editorial.MODELS]
-        rows.insert(0, [("📋 انتخاب مدل Gemini", f"{slot}:list:0")])
+        rows.insert(0, [("📋 مدل Gemini", f"{slot}:list:0"), ("📋 مدل DeepSeek", f"{slot}:dslist:0")])
+        rows.append([("💰 موجودی DeepSeek", f"{slot}:dsbalance"),
+                     (f"جایگزین: {cfg.get('fallback') or 'خاموش'}", f"{slot}:backup")])
         rows.append([(f"🔌 تست اتصال {cfg['provider']}", f"{slot}:check")])
         await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن. تست یک درخواست کوتاه با احتمال هزینه می‌فرستد.", reply_markup=editorial.keyboard(rows))
         return
@@ -2102,6 +2123,8 @@ async def education_button(update, context):
         return
     if action == "model":
         cfg["provider"] = args[0]
+        if cfg.get("fallback") == args[0]:
+            cfg.pop("fallback")
     elif action in {"topics", "topic"}:
         selected = list(cfg["topics"])
         if args:
@@ -2165,8 +2188,10 @@ async def education_text(update, context):
                 ADMIN_DB.execute("INSERT OR REPLACE INTO ai_keys VALUES(?,?,?,?)",
                                  (uid, provider, model, SERVER_CIPHER.encrypt(lines[0].encode())))
             cfg["provider"] = provider
-            if provider == "Gemini" and len(lines) == 2:
-                cfg["gemini_model"] = model.removeprefix("models/")
+            if cfg.get("fallback") == provider:
+                cfg.pop("fallback")
+            if provider in {"Gemini", "DeepSeek"} and len(lines) == 2:
+                cfg[provider.lower() + "_model"] = model.removeprefix("models/")
         elif field == "edit":
             row = editorial.draft(ADMIN_DB, uid, slot)
             if not row or row[0] != args[0] or not value or len(value) > cfg["length"]:
@@ -2208,8 +2233,8 @@ async def education_text(update, context):
     editorial.save(ADMIN_DB, uid, slot, cfg)
     clear(context)
     await editorial.menu(ADMIN_DB, context.bot, uid, slot)
-    if field == "key" and args[0] == "Gemini":
-        context.application.create_task(editorial.gemini_picker(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot))
+    if field == "key" and args[0] in {"Gemini", "DeepSeek"}:
+        context.application.create_task(editorial.model_picker(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, provider=args[0]))
 
 
 async def education_job(context):
@@ -9947,7 +9972,7 @@ if __name__ == "__main__":
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
     ))
     add(CallbackQueryHandler(
-        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|list:[0-9]{1,4}|(?:pick|try):[a-f0-9]{16}|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
+        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|dsbalance|backup(?::(?:off|DeepSeek|Gemini|Claude|OpenAI|OpenRouter))?|(?:ds)?list:[0-9]{1,4}|(?:ds)?(?:pick|try):[a-f0-9]{16}|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:DeepSeek|Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
     ))
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
