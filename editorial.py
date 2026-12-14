@@ -163,20 +163,119 @@ async def article(client, url):
         return ""
 
 
-async def check_model(db, cipher, bot, uid, provider):
+def active_model(db, uid, cfg):
+    row = db.execute("SELECT model FROM ai_keys WHERE uid=? AND provider=?", (uid, cfg["provider"])).fetchone()
+    if not row:
+        return "بدون کلید"
+    return cfg.get("gemini_model", row[0]) if cfg["provider"] == "Gemini" else row[0]
+
+
+def api_error(exc):
+    code = exc.response.status_code
+    reason = {400: "درخواست یا تنظیمات مدل نامعتبر است", 401: "کلید پذیرفته نشد",
+              402: "سرویس درخواست پرداخت کرده؛ اعتبار و صورتحساب پروژه را بررسی کن",
+              403: "دسترسی رد شد؛ مجوز کلید و فعال بودن API را بررسی کن",
+              404: "مدل یا مسیر پیدا نشد؛ فهرست را تازه کن",
+              429: "سهمیه یا تعداد درخواست‌ها از حد مجاز گذشته"}.get(code, "خطای سرویس")
+    detail = exc.response.text[:5000].lower()
+    for token, label in [
+        ("api_key_invalid", "کلید API نامعتبر است"),
+        ("api_key_expired", "کلید API منقضی شده"),
+        ("user location is not supported", "منطقهٔ سرور ربات پشتیبانی نمی‌شود"),
+        ("service_disabled", "API در پروژه فعال نیست"),
+        ("billing_disabled", "صورتحساب پروژه غیرفعال است"),
+        ("insufficient_quota", "سهمیهٔ حساب کافی نیست"),
+    ]:
+        if token in detail:
+            reason = label
+            break
+    return f"HTTP {code} · {reason}"
+
+
+async def gemini_models(client, key):
+    names, tokens = set(), set()
+    params = {"pageSize": 1000}
+    while True:
+        response = await client.get("https://generativelanguage.googleapis.com/v1beta/models",
+                                    headers={"x-goog-api-key": key}, params=params)
+        response.raise_for_status()
+        data = response.json()
+        for item in data.get("models", []):
+            name = item.get("name", "").removeprefix("models/")
+            if ("generateContent" in item.get("supportedGenerationMethods", [])
+                    and re.fullmatch(r"gemini-[a-zA-Z0-9._-]+", name)
+                    and not re.search(r"-(image|tts|audio|live|robotics|computer-use|deep-research)(-|$)", name)):
+                names.add(name)
+        token = data.get("nextPageToken")
+        if not token:
+            return sorted(names, key=lambda n: ("flash" in n, n), reverse=True)
+        if token in tokens or len(tokens) >= 20:
+            raise ValueError
+        tokens.add(token)
+        params["pageToken"] = token
+
+
+async def gemini_picker(db, cipher, bot, uid, slot, action="list", arg="0"):
+    row = db.execute("SELECT secret FROM ai_keys WHERE uid=? AND provider='Gemini'", (uid,)).fetchone()
+    back = [("مدل و کلید", f"{slot}:models")]
+    if not row:
+        await bot.send_message(uid, "اول کلید Gemini را ثبت کن.", reply_markup=keyboard([
+            [("ثبت کلید Gemini", f"{slot}:key:Gemini")], back]))
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            names = await gemini_models(client, cipher.decrypt(row[0]).decode())
+    except httpx.HTTPStatusError as exc:
+        await bot.send_message(uid, "Gemini · " + api_error(exc))
+        return
+    except (httpx.HTTPError, InvalidToken, ValueError, AttributeError, TypeError):
+        await bot.send_message(uid, "دریافت فهرست Gemini ناموفق بود. اتصال و کلید ذخیره‌شده را بررسی کن.")
+        return
+    if not names:
+        await bot.send_message(uid, "مدل متنی Gemini در پاسخ گوگل پیدا نشد.")
+        return
+    if db.execute("SELECT secret FROM ai_keys WHERE uid=? AND provider='Gemini'", (uid,)).fetchone() != row:
+        await bot.send_message(uid, "کلید عوض شده؛ فهرست را دوباره باز کن.")
+        return
+    cfg = settings(db, uid, slot)
+    ids = {hashlib.sha256(n.encode()).hexdigest()[:16]: n for n in names}
+    if action != "list":
+        if arg not in ids:
+            await bot.send_message(uid, "این مدل دیگر در فهرست نیست.")
+            return
+        if action == "try":
+            await check_model(db, cipher, bot, uid, "Gemini", ids[arg])
+            return
+        cfg.update(provider="Gemini", gemini_model=ids[arg])
+        save(db, uid, slot, cfg)
+        await menu(db, bot, uid, slot)
+        return
+    page = min(int(arg), (len(names)-1)//7)
+    current = active_model(db, uid, cfg)
+    rows = [[(("✅ " if cfg["provider"] == "Gemini" and current == name else "") + name,
+              f"{slot}:pick:{ref}"), ("🔌 تست", f"{slot}:try:{ref}")]
+            for ref, name in list(ids.items())[page*7:page*7+7]]
+    nav = [(label, f"{slot}:list:{i}") for label, i in [("قبلی", page-1), ("بعدی", page+1)]
+           if 0 <= i*7 < len(names)]
+    if nav:
+        rows.append(nav)
+    await bot.send_message(uid, f"کانال {slot} · فعال: {cfg['provider']} / {current}\\n"
+                           "برای انتخاب روی نام مدل بزن. تست ممکن است هزینه داشته باشد و انتخاب را تغییر نمی‌دهد.",
+                           reply_markup=keyboard(rows + [back]))
+
+
+async def check_model(db, cipher, bot, uid, provider, selected=None):
     row = db.execute("SELECT model,secret FROM ai_keys WHERE uid=? AND provider=?", (uid, provider)).fetchone()
     if not row:
         await bot.send_message(uid, f"اول کلید {provider} را ثبت کن.")
         return
     model, secret = row
+    model = selected or model
     try:
         answer = await generate(provider, model, cipher.decrypt(secret).decode(), "Reply with OK only.")
         result = "✅ مدل پاسخ داد." if answer else "پاسخ مدل خالی بود."
     except httpx.HTTPStatusError as exc:
-        code = exc.response.status_code
-        reason = {400: "کلید، مدل یا درخواست نامعتبر", 401: "کلید نامعتبر", 402: "اعتبار ناکافی",
-                  403: "دسترسی غیرمجاز", 404: "مدل پیدا نشد", 429: "محدودیت درخواست یا سهمیه"}
-        result = f"HTTP {code} · " + reason.get(code, "خطای سرویس")
+        result = api_error(exc)
     except httpx.HTTPError:
         result = "خطای شبکه یا پایان مهلت اتصال"
     except (ValueError, InvalidToken, TypeError, AttributeError, KeyError, IndexError):
@@ -257,6 +356,8 @@ async def compose(db, cipher, uid, slot, cfg, dest, old):
     if not key:
         raise EditorialError("ابتدا کلید سرویس هوش مصنوعی را ثبت کن.")
     model, encrypted = key
+    if provider == "Gemini":
+        model = cfg.get("gemini_model", model)
     history = db.execute("SELECT url,body FROM ai_posts WHERE uid=? ORDER BY stamp DESC LIMIT 500", (uid,)).fetchall()
     used = {url for url, body in history}
     scores = dict(db.execute("""SELECT topic, AVG(positive) FROM ai_posts JOIN ai_votes ON ai_votes.post=ai_posts.id
@@ -370,7 +471,7 @@ async def run(db, cipher, bot, uid, slot, allowed, action="schedule", ref=""):
         if isinstance(exc, (EditorialError, config_publish.DestinationError)):
             error = str(exc)
         if isinstance(exc, httpx.HTTPStatusError):
-            error = f"خطای سرویس هوش مصنوعی HTTP {exc.response.status_code}؛ کلید و مدل را بررسی کن."
+            error = f"{cfg['provider']} / {active_model(db, uid, cfg)} · {api_error(exc)}"
         try:
             await bot.send_message(uid, f"کانال {slot} · {error}")
             pending = draft(db, uid, slot)
@@ -400,7 +501,7 @@ async def menu(db, bot, uid, slot):
     markup = keyboard([[(label, prefix + action) for label, action in row] for row in rows])
     await bot.send_message(uid,
         f"🧠 کانال {slot} · {target or 'ثبت نشده'} · {mode}\n"
-        f"{cfg['provider']} · {cfg['tone']} · حداکثر {cfg['length']} حرف\n"
+        f"{cfg['provider']} / {active_model(db, uid, cfg)} · {cfg['tone']} · حداکثر {cfg['length']} حرف\n"
         f"سقف روزانه {cfg['limit']} · فاصله {cfg['gap']} دقیقه\n"
         f"ساعت تهران {cfg['start']} تا {cfg['end']} · {times}\n"
         + "، ".join(TOPICS[t] for t in cfg["topics"]),

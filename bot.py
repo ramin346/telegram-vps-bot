@@ -2079,14 +2079,20 @@ async def education_button(update, context):
         context.user_data.update(publish_field=(slot, action), education_destination=True)
         await message.reply_text(PUBLISH_PROMPTS[action] + "\nمقصد با بخش کانفیگ مشترک است. تغییر کانال، زمان‌بندی هر دو بخش این کانال را متوقف می‌کند.")
         return
+    if action in {"list", "pick", "try"}:
+        await message.reply_text("در حال بررسی مدل‌های گوگل…")
+        context.application.create_task(editorial.gemini_picker(
+            ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action, args[0]))
+        return
     if action == "models":
         rows = [[(name, f"{slot}:model:{name}"), ("ثبت کلید", f"{slot}:key:{name}")] for name in editorial.MODELS]
+        rows.insert(0, [("📋 انتخاب مدل Gemini", f"{slot}:list:0")])
         rows.append([(f"🔌 تست اتصال {cfg['provider']}", f"{slot}:check")])
         await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن. تست یک درخواست کوتاه با احتمال هزینه می‌فرستد.", reply_markup=editorial.keyboard(rows))
         return
     if action == "check":
         await message.reply_text("در حال بررسی اتصال مدل…")
-        context.application.create_task(editorial.check_model(ADMIN_DB, SERVER_CIPHER, context.bot, uid, cfg["provider"]))
+        context.application.create_task(editorial.check_model(ADMIN_DB, SERVER_CIPHER, context.bot, uid, cfg["provider"], editorial.active_model(ADMIN_DB, uid, cfg)))
         return
     if action == "key":
         prompts["key"] = f"کلید {args[0]} را بفرست. در خط دوم می‌توانی نام مدل را وارد کنی. پیش‌فرض {editorial.MODELS[args[0]]}"
@@ -2159,6 +2165,8 @@ async def education_text(update, context):
                 ADMIN_DB.execute("INSERT OR REPLACE INTO ai_keys VALUES(?,?,?,?)",
                                  (uid, provider, model, SERVER_CIPHER.encrypt(lines[0].encode())))
             cfg["provider"] = provider
+            if provider == "Gemini" and len(lines) == 2:
+                cfg["gemini_model"] = model.removeprefix("models/")
         elif field == "edit":
             row = editorial.draft(ADMIN_DB, uid, slot)
             if not row or row[0] != args[0] or not value or len(value) > cfg["length"]:
@@ -2200,6 +2208,8 @@ async def education_text(update, context):
     editorial.save(ADMIN_DB, uid, slot, cfg)
     clear(context)
     await editorial.menu(ADMIN_DB, context.bot, uid, slot)
+    if field == "key" and args[0] == "Gemini":
+        context.application.create_task(editorial.gemini_picker(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot))
 
 
 async def education_job(context):
@@ -9937,7 +9947,7 @@ if __name__ == "__main__":
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
     ))
     add(CallbackQueryHandler(
-        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
+        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|list:[0-9]{1,4}|(?:pick|try):[a-f0-9]{16}|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
     ))
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))

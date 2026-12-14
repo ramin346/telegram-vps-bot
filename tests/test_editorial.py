@@ -58,3 +58,41 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         with patch.object(editorial, "generate", return_value="OK"):
             await editorial.check_model(self.db, cipher, self.bot, 7, "Gemini")
         self.assertIn("✅", self.bot.send_message.await_args.args[1])
+
+    async def test_google_pages(self):
+        import httpx
+        def serve(request):
+            self.assertEqual(request.headers["x-goog-api-key"], "dummy")
+            second = "pageToken" in request.url.params
+            item = {"name": "models/gemini-" + ("pro" if second else "flash"),
+                    "supportedGenerationMethods": ["generateContent"]}
+            return httpx.Response(200, json={"models": [item, {"name":"models/gemini-embed"},
+                dict(item, name="models/gemini-flash-image")], "nextPageToken": None if second else "next"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            self.assertEqual(await editorial.gemini_models(client, "dummy"), ["gemini-flash", "gemini-pro"])
+
+    async def test_picker(self):
+        from cryptography.fernet import Fernet
+        cipher = Fernet(Fernet.generate_key())
+        self.db.execute("INSERT INTO ai_keys VALUES(7,'Gemini','old',?)", (cipher.encrypt(b"dummy"),))
+        args = self.db, cipher, self.bot, 7, 1
+        with patch.object(editorial, "gemini_models", return_value=["gemini-new"]):
+            await editorial.gemini_picker(*args)
+            buttons = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            ref = buttons[0].callback_data.split(":")[-1]
+            with patch.object(editorial, "generate", return_value="OK") as generate:
+                await editorial.gemini_picker(*args, "try", ref)
+                self.assertEqual(generate.await_args.args[1], "gemini-new")
+            self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,1)), "old")
+            await editorial.gemini_picker(*args, "pick", ref)
+            self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,1)), "gemini-new")
+            self.assertEqual(editorial.active_model(self.db, 7, editorial.settings(self.db,7,2)), "old")
+
+    def test_billing_error(self):
+        import httpx
+        response = httpx.Response(402, text="secret", request=httpx.Request("GET", "https://example.org"))
+        with self.assertRaises(httpx.HTTPStatusError) as caught:
+            response.raise_for_status()
+        message = editorial.api_error(caught.exception)
+        self.assertIn("پرداخت", message)
+        self.assertNotIn("secret", message)
