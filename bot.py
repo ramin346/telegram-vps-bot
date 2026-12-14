@@ -4608,6 +4608,7 @@ def linode_account_menu(account_id):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("ساخت VPS", callback_data=f"li:new:{account_id}"),
          InlineKeyboardButton("سرورهای موجود", callback_data=f"li:servers:{account_id}")],
+        [InlineKeyboardButton("💳 بیلینگ و اعتبار تریال", callback_data=f"li:billing:{account_id}")],
         [InlineKeyboardButton("✏️ تغییر نام حساب", callback_data=f"li:rename:{account_id}"),
          InlineKeyboardButton("🔑 تعویض توکن", callback_data=f"li:key:{account_id}")],
         [InlineKeyboardButton("⬅️ حساب‌های Linode", callback_data="linode")],
@@ -5711,6 +5712,20 @@ async def linode_button(update, context):
     if not token:
         await message.reply_text("توکن این حساب Linode در دسترس نیست.")
         return
+    if action == "billing":
+        try:
+            report = await linode.billing(token)
+        except linode.APIError as error:
+            if error.status in {401, 403}:
+                report = "توکن و مجوز Account: Read Only را در Linode بررسی کن و در صورت نیاز توکن را تعویض کن."
+            else:
+                report = "دریافت اطلاعات مالی لینود ناموفق بود. دوباره تلاش کن."
+        for offset in range(0, len(report), 1800):
+            await message.reply_text(
+                f"💳 Linode · {accounts[account_id]}\n{report[offset:offset + 1800]}",
+                reply_markup=linode_account_menu(account_id),
+            )
+        return
     try:
         if action in {"new", "servers"}:
             if action == "new":
@@ -5870,7 +5885,7 @@ async def linode_pick(message, state, token, index):
 
 async def ask_linode_key(message):
     await message.reply_text(
-        "Personal Access Token با دسترسی Linodes: Read/Write را بفرست. "
+        "Personal Access Token با دسترسی Linodes: Read/Write را بفرست. برای بیلینگ، Account: Read Only را هم فعال کن. "
         "ربات تلاش می‌کند پیام را حذف کند. چت ربات رمزنگاری سرتاسری ندارد."
     )
 
@@ -9793,7 +9808,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:add|key|new|servers|(?:account|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
+        linode_button, pattern=r"^(?:linode|li:(?:add|key|new|servers|(?:account|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(

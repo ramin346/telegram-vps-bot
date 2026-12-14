@@ -102,3 +102,42 @@ async def resize(token, instance_id, plan_id):
         "type": plan_id,
         "allow_auto_disk_resize": False,
     })
+
+
+def dollars(value):
+    try:
+        return f"${float(value):,.2f}"
+    except (ValueError, TypeError, OverflowError):
+        return "نامشخص"
+
+
+async def billing(token):
+    account = await request("GET", "/account", token)
+    if not isinstance(account, dict):
+        raise APIError()
+    lines = [
+        f"ماندهٔ حساب: {dollars(account.get('balance'))}",
+        f"صورتحساب تخمینی فعلی: {dollars(account.get('balance_uninvoiced'))}",
+        "هزینهٔ انتقال داده در این تخمین لحاظ نشده است.",
+        "",
+        "🎁 اعتبارهای فعال و تریال",
+    ]
+    promotions = account.get("active_promotions")
+    if not isinstance(promotions, list):
+        lines.append("اطلاعات اعتبار در دسترس نیست.")
+    elif not promotions:
+        lines.append("لینود اعتبار فعالی گزارش نکرد.")
+    else:
+        for promotion in promotions:
+            if not isinstance(promotion, dict):
+                raise APIError()
+            expiry = str(promotion.get("expire_dt") or "نامشخص")[:10]
+            lines.extend([
+                "",
+                str(promotion.get("summary") or promotion.get("description") or "اعتبار فعال")[:150],
+                f"اعتبار اولیه: {dollars(promotion.get('credit_amount'))}",
+                f"باقی‌ماندهٔ کل: {dollars(promotion.get('credit_remaining'))}",
+                f"باقی‌ماندهٔ این ماه: {dollars(promotion.get('this_month_credit_remaining'))}",
+                f"تاریخ انقضا (UTC): {expiry}",
+            ])
+    return "\n".join(lines)
