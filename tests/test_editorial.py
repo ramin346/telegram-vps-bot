@@ -21,7 +21,7 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
 
     async def publish(self):
         editorial.save(self.db, 7, 1, self.cfg)
-        row = ("a"*16, "-1001234", "chat", "https://example.org", "body")
+        row = ("a"*16, "-1001234", "chat", "https://example.org", "کاربران امروز در دسترسی به فایل‌های خود با مشکل روبه‌رو شدند.")
         with patch.object(editorial, "compose", return_value=row), patch.object(
                 config_publish, "verify", return_value=row[1]), patch("asyncio.sleep"):
             await editorial.run(self.db, None, self.bot, 7, 1, lambda uid: True)
@@ -161,3 +161,31 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         msg = self.bot.send_message.await_args_list[1].args[1]
         self.assertIn("پیش‌نمایش", msg)
         self.assertNotIn("secret", msg)
+
+    def test_persian_prose(self):
+        good = "🔴 اختلال در Microsoft 365\n\nکاربران هنگام ورود به جلسات Teams و دسترسی به فایل‌های خود با مشکل روبه‌رو شدند."
+        self.assertEqual(editorial.clean_post("تیتر: " + good.replace("کاربران", "**اخبار:** کاربران")), good)
+        self.assertTrue(editorial.persian_post(good))
+        for bad in [" Microsoft new outage", " جاودata", " गिराया", " príčina", " partial recovery"]:
+            self.assertFalse(editorial.persian_post(good + bad))
+
+    async def test_regeneration(self):
+        self.db.execute("INSERT INTO ai_keys VALUES(7,'Gemini','test','dummy')")
+        old = ("a"*16, "-1001234", "news", "https://example.org", "old")
+        args = self.db, None, 7, 1, self.cfg, old[1], old
+        bad = "اخبار: Microsoft new outage خدمات را गिराया و جاودata کرد"
+        good = "تیتر: اختلال در Teams\n\nکاربران امروز برای دسترسی به فایل‌ها با مشکل روبه‌رو شدند."
+        with patch.object(editorial, "article", return_value="source " * 100), patch.object(
+                editorial, "generate_post", side_effect=[bad, good, bad, bad, bad]) as generate:
+            row = await editorial.compose(*args)
+            self.assertTrue(row[-1].startswith("اختلال"))
+            self.assertEqual(generate.await_count, 2)
+            with self.assertRaises(editorial.EditorialError):
+                await editorial.compose(*args)
+            self.assertEqual(generate.await_count, 5)
+
+    async def test_block_old_mixed_draft(self):
+        row = ("a"*16, "-1001234", "news", "https://example.org", "متن جاودata")
+        with self.assertRaises(editorial.EditorialError):
+            await editorial.deliver(self.db, self.bot, 7, 1, self.cfg, row, lambda uid: True, False)
+        self.bot.send_message.assert_not_called()
