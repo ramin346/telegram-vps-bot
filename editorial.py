@@ -163,6 +163,27 @@ async def article(client, url):
         return ""
 
 
+async def check_model(db, cipher, bot, uid, provider):
+    row = db.execute("SELECT model,secret FROM ai_keys WHERE uid=? AND provider=?", (uid, provider)).fetchone()
+    if not row:
+        await bot.send_message(uid, f"اول کلید {provider} را ثبت کن.")
+        return
+    model, secret = row
+    try:
+        answer = await generate(provider, model, cipher.decrypt(secret).decode(), "Reply with OK only.")
+        result = "✅ مدل پاسخ داد." if answer else "پاسخ مدل خالی بود."
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        reason = {400: "کلید، مدل یا درخواست نامعتبر", 401: "کلید نامعتبر", 402: "اعتبار ناکافی",
+                  403: "دسترسی غیرمجاز", 404: "مدل پیدا نشد", 429: "محدودیت درخواست یا سهمیه"}
+        result = f"HTTP {code} · " + reason.get(code, "خطای سرویس")
+    except httpx.HTTPError:
+        result = "خطای شبکه یا پایان مهلت اتصال"
+    except (ValueError, InvalidToken, TypeError, AttributeError, KeyError, IndexError):
+        result = "کلید ذخیره‌شده یا پاسخ مدل قابل خواندن نیست."
+    await bot.send_message(uid, f"{provider} · {model}\\n{result}")
+
+
 async def generate(provider, model, key, prompt):
     headers = {"Authorization": f"Bearer {key}"}
     messages = [{"role": "user", "content": prompt}]
@@ -346,7 +367,7 @@ async def run(db, cipher, bot, uid, slot, allowed, action="schedule", ref=""):
             await deliver(db, bot, uid, slot, cfg, row, allowed, True)
     except (ValueError, InvalidToken, httpx.HTTPError, KeyError, IndexError, AttributeError, TypeError, TelegramError) as exc:
         error = "اتصال، مجوز انتشار یا پاسخ سرویس را بررسی کن."
-        if isinstance(exc, EditorialError):
+        if isinstance(exc, (EditorialError, config_publish.DestinationError)):
             error = str(exc)
         if isinstance(exc, httpx.HTTPStatusError):
             error = f"خطای سرویس هوش مصنوعی HTTP {exc.response.status_code}؛ کلید و مدل را بررسی کن."
@@ -384,5 +405,5 @@ async def menu(db, bot, uid, slot):
         f"ساعت تهران {cfg['start']} تا {cfg['end']} · {times}\n"
         + "، ".join(TOPICS[t] for t in cfg["topics"]),
         reply_markup=InlineKeyboardMarkup([*markup.inline_keyboard,
-            [InlineKeyboardButton("تنظیم مقصد مشترک با کانفیگ", callback_data=f"publish:{slot}:destination"),
+            [InlineKeyboardButton("تنظیم مقصد مشترک با کانفیگ", callback_data=f"edu:{slot}:destination"),
              InlineKeyboardButton("کانال‌ها", callback_data="edu:menu")]]))

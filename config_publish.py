@@ -1,4 +1,5 @@
 import asyncio
+import re
 import base64
 import json
 import time
@@ -95,17 +96,39 @@ def save(db, uid, config, slot=1):
         db.execute("INSERT OR REPLACE INTO config_publish VALUES (?,?,?,?,?,?,?,?,?,?,?)", (uid, *config, slot))
 
 
+class DestinationError(ValueError):
+    pass
+
+
+def destination_id(value):
+    value = value.strip().strip("\u200e\u200f")
+    if re.fullmatch(r"-100[0-9]{5,16}", value):
+        return int(value)
+    match = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(?:s/)?([a-z][a-z0-9_]{3,31})(?:/\d+)?/?(?:\?[^\s]*)?", value, re.I)
+    if match:
+        return "@" + match[1]
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", value):
+        return "@" + value.lstrip("@")
+    raise DestinationError("آدرس معتبر نیست. لینک عمومی t.me/example یا @example بفرست. برای کانال خصوصی شناسهٔ عددی با پیشوند -100 لازم است.")
+
+
 async def verify(bot, uid, target):
-    chat = await bot.get_chat(target)
-    if chat.type != "channel":
-        raise ValueError
-    member = await bot.get_chat_member(chat.id, uid)
-    if member.status != "creator" and not getattr(member, "can_post_messages", False):
-        raise ValueError
-    me = await bot.get_chat_member(chat.id, bot.id)
-    if not getattr(me, "can_post_messages", False):
-        raise ValueError
+    try:
+        chat = await bot.get_chat(target)
+        if chat.type != "channel":
+            raise DestinationError("مقصد باید کانال تلگرام باشد.")
+        me = await bot.get_chat_member(chat.id, bot.id)
+        if not getattr(me, "can_post_messages", False):
+            raise DestinationError("هرمس را در کانال مدیر کن و مجوز ارسال پیام را به آن بده.")
+        member = await bot.get_chat_member(chat.id, uid)
+        if member.status != "creator" and not getattr(member, "can_post_messages", False):
+            raise DestinationError("حساب تلگرام خودت باید مالک کانال یا مدیر با مجوز ارسال پیام باشد.")
+    except (BadRequest, Forbidden) as exc:
+        raise DestinationError("تلگرام دسترسی به کانال یا مدیرانش را تأیید نکرد. آدرس و عضویت هرمس به‌عنوان مدیر را بررسی کن.") from exc
+    except TelegramError as exc:
+        raise DestinationError("ارتباط با تلگرام برقرار نشد. دوباره امتحان کن.") from exc
     return str(chat.id)
+
 
 
 def endpoint(link):

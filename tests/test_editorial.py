@@ -36,3 +36,25 @@ class Publishing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.publish(), [7])
         self.assertTrue(editorial.draft(self.db, 7, 1))
         self.assertIsNone(editorial.draft(self.db, 7, 2))
+
+    async def test_destination(self):
+        from types import SimpleNamespace
+        for text in ("https://t.me/example/12", "t.me/example", "@example", "example"):
+            self.assertEqual(config_publish.destination_id(text), "@example")
+        with self.assertRaises(config_publish.DestinationError):
+            config_publish.destination_id("https://t.me/+invite")
+        self.bot.get_chat.return_value = SimpleNamespace(id=-10012345, type="channel")
+        self.bot.get_chat_member.side_effect = [
+            SimpleNamespace(can_post_messages=True), SimpleNamespace(status="creator"),
+            SimpleNamespace(can_post_messages=False)]
+        self.assertEqual(await config_publish.verify(self.bot, 7, "@example"), "-10012345")
+        with self.assertRaises(config_publish.DestinationError):
+            await config_publish.verify(self.bot, 7, "@example")
+
+    async def test_model_without_channel(self):
+        from cryptography.fernet import Fernet
+        cipher = Fernet(Fernet.generate_key())
+        self.db.execute("INSERT INTO ai_keys VALUES(7,'Gemini','model',?)", (cipher.encrypt(b"dummy"),))
+        with patch.object(editorial, "generate", return_value="OK"):
+            await editorial.check_model(self.db, cipher, self.bot, 7, "Gemini")
+        self.assertIn("✅", self.bot.send_message.await_args.args[1])

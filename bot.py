@@ -2033,7 +2033,7 @@ async def port_tunnel_text(update, context):
 
 
 PUBLISH_PROMPTS = {
-    "destination": "آیدی کانال مقصد مثل @example یا شناسهٔ عددی کانال با پیشوند -100 را بفرست. شما و ربات باید مجوز انتشار داشته باشید.",
+    "destination": "لینک عمومی t.me/example، آیدی کانال مثل @example یا شناسهٔ عددی کانال با پیشوند -100 را بفرست. شما و ربات باید مجوز انتشار داشته باشید.",
     "hours": "فاصلهٔ انتشار را به ساعت از ۱ تا ۱۶۸ بفرست.",
     "count": "تعداد کانفیگ در هر نوبت را از ۱ تا ۲۰ بفرست.",
     "name": "نام مشترک کانفیگ‌ها را بفرست (حداکثر ۶۴ حرف).",
@@ -2075,9 +2075,18 @@ async def education_button(update, context):
         if not row or args != [row[0]]:
             await message.reply_text("این پیش‌نویس بسته شده.")
             return
+    if action == "destination":
+        context.user_data.update(publish_field=(slot, action), education_destination=True)
+        await message.reply_text(PUBLISH_PROMPTS[action] + "\nمقصد با بخش کانفیگ مشترک است. تغییر کانال، زمان‌بندی هر دو بخش این کانال را متوقف می‌کند.")
+        return
     if action == "models":
         rows = [[(name, f"{slot}:model:{name}"), ("ثبت کلید", f"{slot}:key:{name}")] for name in editorial.MODELS]
-        await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن.", reply_markup=editorial.keyboard(rows))
+        rows.append([(f"🔌 تست اتصال {cfg['provider']}", f"{slot}:check")])
+        await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن. تست یک درخواست کوتاه با احتمال هزینه می‌فرستد.", reply_markup=editorial.keyboard(rows))
+        return
+    if action == "check":
+        await message.reply_text("در حال بررسی اتصال مدل…")
+        context.application.create_task(editorial.check_model(ADMIN_DB, SERVER_CIPHER, context.bot, uid, cfg["provider"]))
         return
     if action == "key":
         prompts["key"] = f"کلید {args[0]} را بفرست. در خط دوم می‌توانی نام مدل را وارد کنی. پیش‌فرض {editorial.MODELS[args[0]]}"
@@ -2308,11 +2317,7 @@ async def publish_text(update, context):
     cfg = config_publish.settings(ADMIN_DB, uid, slot)
     try:
         if field == "destination":
-            if re.fullmatch(r"-100[0-9]{5,16}", value):
-                value = int(value)
-            elif not re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
-                raise ValueError
-            value = await config_publish.verify(context.bot, uid, value)
+            value = await config_publish.verify(context.bot, uid, config_publish.destination_id(value))
             if value == config_publish.settings(ADMIN_DB, uid, 3 - slot).destination:
                 await update.message.reply_text("این کانال قبلاً ثبت شده. کانال دیگری بفرست.")
                 return
@@ -2322,7 +2327,7 @@ async def publish_text(update, context):
                 editorial.save(ADMIN_DB, uid, slot, education)
                 with ADMIN_DB:
                     ADMIN_DB.execute("DELETE FROM ai_posts WHERE uid=? AND slot=? AND status='draft'", (uid, slot))
-            cfg = cfg._replace(due=0)
+                cfg = cfg._replace(due=0)
         elif field in {"hours", "count"}:
             value = int(value)
             if not 1 <= value <= (168 if field == "hours" else 20):
@@ -2336,11 +2341,19 @@ async def publish_text(update, context):
                 raise ValueError
             if value == "-":
                 value = ""
+    except config_publish.DestinationError as exc:
+        await update.message.reply_text(str(exc))
+        return
     except (ValueError, TelegramError):
         await update.message.reply_text("مقدار یا دسترسی تأیید نشد. " + PUBLISH_PROMPTS[field])
         return
     config_publish.save(ADMIN_DB, uid, cfg._replace(**{field: value}), slot)
+    education_target = context.user_data.get("education_destination")
     clear(context)
+    if field == "destination":
+        await update.message.reply_text(f"✅ کانال {slot} با شناسهٔ {value} تأیید شد و مجوز ارسال بررسی شد.")
+    if education_target:
+        return await editorial.menu(ADMIN_DB, context.bot, uid, slot)
     await publish_menu(update.message, uid, slot)
 
 
@@ -9924,7 +9937,7 @@ if __name__ == "__main__":
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
     ))
     add(CallbackQueryHandler(
-        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
+        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
     ))
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
