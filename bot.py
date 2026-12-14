@@ -41,6 +41,7 @@ import cloudflare
 import config_rename
 import channel_configs
 import config_publish
+import editorial
 import cloud_saved
 import database_backup
 import dns_rotation
@@ -414,6 +415,7 @@ def init_servers(db):
     cloud_saved.init(db)
     channel_configs.init(db)
     config_publish.init(db)
+    editorial.init(db)
     replacement.init(db)
     dns_rotation.init(db)
     host_monitor.init(db)
@@ -428,6 +430,7 @@ def init_servers(db):
         SELECT 1 FROM servers WHERE secret IS NOT NULL
         UNION ALL SELECT 1 FROM kamatera_accounts
         UNION ALL SELECT 1 FROM kamatera_profiles
+        UNION ALL SELECT 1 FROM ai_keys
         UNION ALL SELECT 1 FROM linode_accounts
         UNION ALL SELECT 1 FROM linode_profiles
         UNION ALL SELECT 1 FROM hetzner_projects
@@ -531,6 +534,7 @@ def menu(owner):
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
+    rows.append([colored_button("🧠 ادمین هوشمند کانال", "edu:menu")])
     rows.append([colored_button("🔍 جمع‌آوری کانفیگ", "collect:menu")])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
@@ -2038,6 +2042,175 @@ PUBLISH_PROMPTS = {
 }
 
 
+async def education_button(update, context):
+    query = update.callback_query
+    if query.data.startswith("edu:vote:"):
+        await editorial.vote(query, ADMIN_DB)
+        return
+    await query.answer()
+    if not private_admin(update):
+        return
+    clear(context)
+    uid = update.effective_user.id
+    message = query.message
+    if query.data == "edu:menu":
+        await message.reply_text("کانال آموزش و فناوری را انتخاب کن.", reply_markup=editorial.keyboard([
+            [("کانال اول", "1:menu"), ("کانال دوم", "2:menu")],
+        ]))
+        return
+    _, raw_slot, action, *args = query.data.split(":")
+    slot = int(raw_slot)
+    cfg = editorial.settings(ADMIN_DB, uid, slot)
+    prompts = {
+        "limit": "حداکثر پست روزانه از ۱ تا ۲۰",
+        "gap": "حداقل فاصلهٔ پست‌ها به دقیقه از ۱ تا ۱۴۴۰",
+        "window": "ساعت شروع و پایان به وقت تهران، مثلاً 9 23",
+        "times": "ساعت‌های ثابت را با فاصله بفرست، مثلاً 10:30 16:00 22:00 یا برای زمان تصادفی عدد 0 را بفرست.",
+        "length": "حداکثر طول کل پست از ۳۰۰ تا ۱۸۰۰ حرف",
+        "footer": "امضای آموزشی تا ۲۰۰ حرف یا - برای حذف",
+        "edit": f"متن کامل جایگزین همراه با منبع و امضا، تا {cfg['length']} حرف",
+    }
+    if action in {"send", "rewrite", "edit", "reject"}:
+        row = editorial.draft(ADMIN_DB, uid, slot)
+        if not row or args != [row[0]]:
+            await message.reply_text("این پیش‌نویس بسته شده.")
+            return
+    if action == "models":
+        rows = [[(name, f"{slot}:model:{name}"), ("ثبت کلید", f"{slot}:key:{name}")] for name in editorial.MODELS]
+        await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن.", reply_markup=editorial.keyboard(rows))
+        return
+    if action == "key":
+        prompts["key"] = f"کلید {args[0]} را بفرست. در خط دوم می‌توانی نام مدل را وارد کنی. پیش‌فرض {editorial.MODELS[args[0]]}"
+    if action in prompts:
+        context.user_data["education"] = (slot, action, args)
+        await message.reply_text(prompts[action])
+        return
+    if action == "model":
+        cfg["provider"] = args[0]
+    elif action in {"topics", "topic"}:
+        selected = list(cfg["topics"])
+        if args:
+            topic = args[0]
+            if topic not in editorial.TOPICS:
+                return
+            if topic in selected:
+                if len(selected) > 1:
+                    selected.remove(topic)
+            else:
+                selected.append(topic)
+            cfg["topics"] = selected
+            editorial.save(ADMIN_DB, uid, slot, cfg)
+        rows = [[(("✅ " if key in selected else "▫️ ") + label, f"{slot}:topic:{key}")]
+                for key, label in editorial.TOPICS.items()]
+        await message.reply_text("حداقل یک موضوع فعال بماند.", reply_markup=editorial.keyboard(
+            rows + [[("بازگشت", f"{slot}:menu")]]))
+        return
+    elif action == "free":
+        cfg["free"] = not cfg["free"]
+    elif action == "tone":
+        tones = ["خودمونی", "رسمی", "هیجانی"]
+        cfg["tone"] = tones[(tones.index(cfg["tone"]) + 1) % len(tones)]
+    elif action in {"manual", "auto", "review"}:
+        if action != "manual" and (not config_publish.settings(ADMIN_DB, uid, slot).destination or not ADMIN_DB.execute(
+                "SELECT 1 FROM ai_keys WHERE uid=? AND provider=?", (uid, cfg["provider"])).fetchone()):
+            await message.reply_text("اول مقصد و کلید سرویس را ثبت کن.")
+            return
+        cfg["mode"] = action
+        cfg["next"] = editorial.next_time(cfg, int(time.time()))
+    elif action == "reject":
+        with ADMIN_DB:
+            ADMIN_DB.execute("UPDATE ai_posts SET status='rejected' WHERE id=?", (row[0],))
+    elif action in {"make", "send", "rewrite"}:
+        if uid in editorial.BUSY:
+            await message.reply_text("درخواست قبلی در حال اجراست.")
+            return
+        await message.reply_text("در حال پردازش…")
+        context.application.create_task(editorial.run(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot,
+                                                      user_has_access, action, args[0] if args else ""))
+        return
+    editorial.save(ADMIN_DB, uid, slot, cfg)
+    await editorial.menu(ADMIN_DB, context.bot, uid, slot)
+
+
+async def education_text(update, context):
+    message = update.message
+    uid = update.effective_user.id
+    slot, field, args = context.user_data["education"]
+    cfg = editorial.settings(ADMIN_DB, uid, slot)
+    value = message.text.strip()
+    try:
+        if field == "key":
+            await delete_secret_message(message)
+            lines = value.splitlines()
+            provider = args[0]
+            model = lines[1].strip() if len(lines) == 2 else editorial.MODELS[provider]
+            if not 1 <= len(lines) <= 2 or not re.fullmatch(r"[!-~]{12,512}", lines[0]) or not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}", model):
+                raise ValueError
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT OR REPLACE INTO ai_keys VALUES(?,?,?,?)",
+                                 (uid, provider, model, SERVER_CIPHER.encrypt(lines[0].encode())))
+            cfg["provider"] = provider
+        elif field == "edit":
+            row = editorial.draft(ADMIN_DB, uid, slot)
+            if not row or row[0] != args[0] or not value or len(value) > cfg["length"]:
+                raise ValueError
+            with ADMIN_DB:
+                ADMIN_DB.execute("UPDATE ai_posts SET body=? WHERE id=?", (value, row[0]))
+            clear(context)
+            await editorial.preview(context.bot, uid, slot, editorial.draft(ADMIN_DB, uid, slot))
+            return
+        elif field == "window":
+            start, end = map(int, value.split())
+            if not 0 <= start < end <= 24:
+                raise ValueError
+            cfg.update(start=start, end=end)
+        elif field == "times":
+            times = set()
+            for item in ([] if value == "0" else value.split()):
+                hour, minute = map(int, item.split(":"))
+                if not 0 <= hour < 24 or not 0 <= minute < 60:
+                    raise ValueError
+                times.add(hour * 60 + minute)
+            cfg["times"] = sorted(times)
+        elif field == "footer":
+            if len(value) > 200:
+                raise ValueError
+            cfg["footer"] = "" if value == "-" else value
+        else:
+            low, high = {"limit": (1, 20), "length": (300, 1800), "gap": (1, 1440)}[field]
+            if not low <= int(value) <= high:
+                raise ValueError
+            cfg[field] = int(value)
+        if any(not cfg["start"] <= t // 60 < cfg["end"] for t in cfg["times"]):
+            raise ValueError
+    except ValueError:
+        await message.reply_text("ورودی معتبر نیست. زمان‌های ثابت باید در بازهٔ فعالیت باشند.")
+        return
+    if field in {"times", "window", "limit"}:
+        cfg["next"] = editorial.next_time(cfg, int(time.time()))
+    editorial.save(ADMIN_DB, uid, slot, cfg)
+    clear(context)
+    await editorial.menu(ADMIN_DB, context.bot, uid, slot)
+
+
+async def education_job(context):
+    now = int(time.time())
+    pending = set(editorial.BUSY)
+    for uid, slot, data in ADMIN_DB.execute("SELECT uid,slot,data FROM ai_settings").fetchall():
+        cfg = json.loads(data)
+        if not cfg["next"] or cfg["next"] > now or uid in pending or not user_has_access(uid):
+            continue
+        reason = editorial.blocked(ADMIN_DB, uid, slot, cfg, now, True)
+        if reason and not cfg["times"]:
+            cfg["next"] = now + 300
+        else:
+            cfg["next"] = editorial.next_time(cfg, now)
+        editorial.save(ADMIN_DB, uid, slot, cfg)
+        if not reason and not editorial.draft(ADMIN_DB, uid, slot):
+            pending.add(uid)
+            context.application.create_task(editorial.run(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, user_has_access))
+
+
 async def config_vote_button(update, context):
     query = update.callback_query
     message = query.message
@@ -2143,6 +2316,12 @@ async def publish_text(update, context):
             if value == config_publish.settings(ADMIN_DB, uid, 3 - slot).destination:
                 await update.message.reply_text("این کانال قبلاً ثبت شده. کانال دیگری بفرست.")
                 return
+            if value != cfg.destination:
+                education = editorial.settings(ADMIN_DB, uid, slot)
+                education.update(mode="manual", next=0)
+                editorial.save(ADMIN_DB, uid, slot, education)
+                with ADMIN_DB:
+                    ADMIN_DB.execute("DELETE FROM ai_posts WHERE uid=? AND slot=? AND status='draft'", (uid, slot))
             cfg = cfg._replace(due=0)
         elif field in {"hours", "count"}:
             value = int(value)
@@ -9498,6 +9677,9 @@ async def handle_text(update, context):
     if state.get("port_tunnel", {}).get("step") in {"target", "target_port", "listen_port", "move_port"}:
         await port_tunnel_text(update, context)
         return
+    if state.get("education"):
+        await education_text(update, context)
+        return
     if state.get("publish_field"):
         await publish_text(update, context)
         return
@@ -9738,6 +9920,12 @@ if __name__ == "__main__":
         handler.callback = navigation.track(handler.callback, user_has_access)
         application.add_handler(handler)
 
+    application.add_handler(CallbackQueryHandler(
+        education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
+    ))
+    add(CallbackQueryHandler(
+        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
+    ))
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
     add(CommandHandler(["start", "menu"], start))
@@ -9851,6 +10039,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
     application.job_queue.run_repeating(quality_job, interval=60, first=20)
     application.job_queue.run_repeating(resource_watch_job, interval=60, first=25)
+    application.job_queue.run_repeating(education_job, interval=60, first=35)
     application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)

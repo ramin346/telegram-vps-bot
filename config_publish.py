@@ -57,6 +57,7 @@ def init(db):
                 slot INTEGER CHECK(slot IN (1,2)), PRIMARY KEY(user_id, slot))""")
             db.execute("INSERT INTO config_publish SELECT *, 1 FROM config_publish_old")
             db.execute("DROP TABLE config_publish_old")
+        db.execute("CREATE TABLE IF NOT EXISTS config_last_post(dest TEXT PRIMARY KEY, stamp INTEGER)")
         db.execute("""CREATE TABLE IF NOT EXISTS config_votes (
             channel TEXT NOT NULL, post INTEGER NOT NULL, voter INTEGER NOT NULL,
             connected INTEGER NOT NULL CHECK(connected IN (0,1)),
@@ -234,6 +235,8 @@ async def publish(db, bot, uid, allowed, slot=1):
             except TelegramError:
                 note = "نتیجهٔ آخرین ارسال نامشخص است. برای جلوگیری از تکرار، ارسال مجدد انجام نمی‌شود."
                 break
+            with db:
+                db.execute("INSERT OR REPLACE INTO config_last_post VALUES(?,?)", (cfg.destination, int(time.time())))
             sent += len(batch)
             try:
                 link = post.link or f"https://t.me/c/{cfg.destination.removeprefix('-100')}/{post.message_id}"
