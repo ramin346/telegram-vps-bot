@@ -5676,6 +5676,9 @@ async def linode_button(update, context):
         else:
             clear(context)
         state = context.user_data["linode"] = {}
+        if action == "details":
+            raw_id, instance_id = raw_id.split(":")
+            state.update(instance=int(instance_id), choices=[])
         if raw_id:
             state["account_id"] = int(raw_id)
     await query.answer()
@@ -5727,7 +5730,10 @@ async def linode_button(update, context):
             )
         return
     try:
-        if action in {"new", "servers"}:
+        if action == "details":
+            await show_linode_details(message, state, token)
+            return
+        if action in {"new", "servers", "list"}:
             if action == "new":
                 rows = await linode.regions()
                 state.update(step="region", form={}, choices=[
@@ -5751,10 +5757,6 @@ async def linode_button(update, context):
             return
         if action.startswith("pick:"):
             await linode_pick(message, state, token, int(action.split(":")[1]))
-            return
-        if action == "list":
-            state["step"] = "servers"
-            await show_linode_picker(message, state)
             return
         if action == "refresh":
             await show_linode_details(message, state, token)
@@ -5792,7 +5794,11 @@ async def linode_button(update, context):
             )
             await message.reply_text(
                 f"درخواست ساخت Linode ثبت شد. شناسه: {result.get('id', '—')}. "
-                f"\n{storage}"
+                f"\n{storage}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🖥 جزئیات سرور", callback_data=f"li:details:{account_id}:{result['id']}")],
+                    [InlineKeyboardButton("⬅️ منوی حساب لینود", callback_data=f"li:account:{account_id}")],
+                ]),
             )
         elif step == "resize_confirm":
             current = await linode.details(token, state["instance"])
@@ -9808,7 +9814,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:add|key|new|servers|(?:account|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
+        linode_button, pattern=r"^(?:linode|li:(?:details:[0-9]{1,19}:[0-9]{1,19}|add|key|new|servers|(?:account|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(
