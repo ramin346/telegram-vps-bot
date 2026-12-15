@@ -49,6 +49,14 @@ async def catalog(token, resource, **filters):
     return rows
 
 
+def plan_label(plan):
+    def amount(field):
+        value = plan.get(field)
+        return f"{value:g}" if type(value) in (int, float) and value > 0 else "—"
+
+    return f"{plan.get('name') or '—'} · {amount('cores')} vCPU · {amount('memory')} GB RAM"
+
+
 def regional_price(plan, location):
     availability = plan.get("locations")
     if availability is not None and not any(

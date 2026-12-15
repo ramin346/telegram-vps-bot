@@ -30,3 +30,9 @@ class Usage(IsolatedAsyncioTestCase):
             text = await hetzner.usage_report("dummy")
         self.assertIn("0 B", text)
         self.assertIn("در دسترس نیست", text)
+
+    def test_plan_label_uses_catalog_specs(self):
+        plan = {"name": "cpx-test", "cores": 4, "memory": 8.0}
+        self.assertEqual(hetzner.plan_label(plan), "cpx-test · 4 vCPU · 8 GB RAM")
+        self.assertIn("1.5 GB RAM", hetzner.plan_label(dict(plan, memory=1.5)))
+        self.assertIn("— vCPU", hetzner.plan_label({"name": "cpx-test"}))

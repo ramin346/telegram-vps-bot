@@ -6240,6 +6240,8 @@ async def show_hetzner_picker(message, state, page=0):
         await show_cloud_picker(message, state, page, HETZNER_PROMPTS[step], "hp", "➕ افزودن حساب", "he:add")
     else:
         prompt = f"حساب: {state['account_name']}\n{HETZNER_PROMPTS[step]}"
+        if step in {"image", "ssh"} and state.get("plan_label"):
+            prompt = f"پلن انتخابی: {state['plan_label']}\n{prompt}"
         await show_cloud_picker(message, state, page, prompt, "hp", "تغییر حساب", "hetzner")
 
 
@@ -6262,7 +6264,7 @@ async def show_hetzner_server(message, state, token):
     addresses = [(net.get(key) or {}).get("ip") for key in ("ipv4", "ipv6")]
     loc = server.get("location") or (server.get("datacenter") or {}).get("location") or {}
     location = hetzner.location_label(loc.get("name"), loc.get("city"))
-    plan = (server.get("server_type") or {}).get("name")
+    plan = hetzner.plan_label(server.get("server_type") or {})
     rows = [[(label, operation) for operation, label in hetzner.POWER.items()]]
     if not (server.get("protection") or {}).get("delete"):
         rows.append([("🗑 حذف سرور", "delete")])
@@ -6697,7 +6699,7 @@ async def hetzner_pick(message, state, token, index):
     elif step == "location":
         form["location"] = value
         state.update(step="type", choices=[
-            (plan, f"{plan['name']} · €{price[1]}/mo")
+            (plan, f"{hetzner.plan_label(plan)} · €{price[1]}/mo")
             for plan in state["plans"] if (price := hetzner.regional_price(plan, value))
         ])
     elif step == "type":
@@ -6710,7 +6712,8 @@ async def hetzner_pick(message, state, token, index):
             await message.reply_text("ایمیج سازگار پیدا نشد. پلن دیگری انتخاب کن.")
             return
         form["server_type"] = value["name"]
-        state.update(step="image", choices=choices, price=hetzner.regional_price(value, form["location"]))
+        state.update(step="image", choices=choices, plan_label=hetzner.plan_label(value),
+                     price=hetzner.regional_price(value, form["location"]))
     elif step == "image":
         keys = await hetzner.catalog(token, "ssh_keys")
         form["image"] = value
@@ -6722,7 +6725,7 @@ async def hetzner_pick(message, state, token, index):
         form["ssh_keys"] = [value] if value is not None else []
         state.update(step="name", ssh_label=label)
         state.pop("nonce")
-        await message.reply_text("نام VPS را بفرست. برای لغو /cancel را بزن.")
+        await message.reply_text(f"پلن انتخابی: {state['plan_label']}\nنام VPS را بفرست. برای لغو /cancel را بزن.")
         return
     await show_hetzner_picker(message, state)
 
@@ -6865,7 +6868,7 @@ async def hetzner_text(update, context):
         form = state["form"]
         hourly, monthly = state["price"]
         await message.reply_text(
-            f"حساب: {state['account_name']}\nسرور: {value}\nلوکیشن: {form['location']}\nپلن: {form['server_type']}\n"
+            f"حساب: {state['account_name']}\nسرور: {value}\nلوکیشن: {form['location']}\nپلن: {state.get('plan_label', form['server_type'])}\n"
             f"ایمیج: {state['image']}\nورود: {state['ssh_label']}\n"
             f"قیمت پلن با مالیات: €{hourly}/ساعت، €{monthly}/ماه\n"
             "IPv4 عمومی فعال است و جداگانه طبق تعرفهٔ هتزنر حساب می‌شود.",
