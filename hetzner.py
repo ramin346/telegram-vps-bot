@@ -1,3 +1,7 @@
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from math import ceil
+
 import httpx
 
 BASE_URL = "https://api.hetzner.cloud/v1"
@@ -184,3 +188,68 @@ def location_label(code, city=None):
         return city or "—"
     city = city or LOCATION_CITIES.get(str(code).lower())
     return f"{city} · {code}" if city and city != code else str(code)
+
+
+def traffic_report(servers):
+    def total(field):
+        values = [s.get(field) for s in servers]
+        return sum(values) if all(type(v) is int and v >= 0 for v in values) else None
+
+    def volume(value):
+        if value is None:
+            return "نامشخص"
+        for unit, scale in (("TB", 10**12), ("GB", 10**9), ("MB", 10**6), ("KB", 1000)):
+            if value >= scale:
+                return f"{value / scale:,.2f} {unit}"
+        return f"{value} B"
+
+    incoming, outgoing, included = map(total, ("ingoing_traffic", "outgoing_traffic", "included_traffic"))
+    lines = ["📊 ترافیک ماه جاری", f"📥 ورودی: {volume(incoming)}", f"📤 خروجی: {volume(outgoing)}",
+             f"سهمیهٔ خروجی: {volume(included)}"]
+    if outgoing is not None and included:
+        lines.append(f"نسبت خروجی به سهمیه: {100 * outgoing / included:.1f}٪")
+        if len(servers) == 1:
+            label = "باقی‌مانده" if outgoing <= included else "بیش از سهمیه"
+            lines.append(f"{label}: {volume(abs(included - outgoing))}")
+    return "\n".join(lines)
+
+
+def estimate(servers, pricing, now):
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    plans = {p["id"]: p for p in pricing.get("server_types", []) if isinstance(p, dict) and "id" in p}
+    total, count = Decimal(0), 0
+    for server in servers:
+        location = server.get("location") or (server.get("datacenter") or {}).get("location") or {}
+        try:
+            plan = plans[server["server_type"]["id"]]
+            rates = regional_price(plan, location["name"])
+            if not rates:
+                continue
+            hourly, cap = map(Decimal, rates)
+            created = datetime.fromisoformat(server["created"].replace("Z", "+00:00"))
+            hours = ceil((now - max(created, start)).total_seconds() / 3600)
+            if hours < 0 or not all(x.is_finite() and x >= 0 for x in (hourly, cap)):
+                continue
+            total += min(hourly * hours, cap)
+            count += 1
+        except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation):
+            continue
+    if not count or not pricing.get("currency"):
+        return "تعرفه برای برآورد هزینه در دسترس نیست."
+    return (f"برآورد هزینهٔ پایه از اول ماه میلادی (UTC): {total:,.2f} {pricing['currency']}\n"
+            f"محاسبه‌شده برای {count} از {len(servers)} سرور با پلن فعلی")
+
+
+async def usage_report(token):
+    servers = await catalog(token, "servers")
+    if not servers:
+        return "این پروژه در حال حاضر سروری ندارد."
+    try:
+        pricing = (await request("GET", "/pricing", token)).get("pricing")
+    except APIError:
+        pricing = None
+    cost = estimate(servers, pricing if isinstance(pricing, dict) else {}, datetime.now(timezone.utc))
+    return (f"تعداد سرورهای فعلی: {len(servers)}\n{traffic_report(servers)}\n\n💳 {cost}\n"
+            "سهمیه‌ها جمع شده‌اند و مصرف هر سرور جدا حساب می‌شود.\n"
+            "برآورد شامل سرورهای حذف‌شده، تغییر پلن، IP، بکاپ، دیسک اضافه، ترافیک مازاد و اعتبار حساب نیست. "
+            "مبلغ قطعی را در پنل ببین.")

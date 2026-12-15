@@ -6271,6 +6271,7 @@ async def show_hetzner_server(message, state, token):
     await message.reply_text(
         f"حساب: {state['account_name']}\nسرور: {state['name']}\nوضعیت: {server.get('status') or '—'}\n"
         f"لوکیشن: {location or '—'}\nپلن: {plan or '—'}\nIP: {', '.join(ip for ip in addresses if ip) or '—'}"
+        + "\n\n" + hetzner.traffic_report([server])
         + ("\nمحافظت در برابر حذف فعال است." if (server.get("protection") or {}).get("delete") else ""),
         reply_markup=datacenter_node_controls(state, hetzner_keyboard(state, rows), cloud_saved.public_address(addresses)),
     )
@@ -6587,19 +6588,6 @@ async def hetzner_button(update, context):
             context.user_data["hetzner"] = state
             await show_hetzner_account(message, state)
         return
-    if action == "billing":
-        state["step"] = "billing"
-        back = hetzner_keyboard(state, [[("⬅️ بازگشت به حساب", "project_menu")]])
-        await message.reply_text(
-            f"💳 بیلینگ هتزنر · {state['account_name']}\n"
-            "مبلغ واقعی مصرف و ارز صورتحساب را در حساب هتزنر ببین. API پروژه فقط تعرفهٔ منابع را ارائه می‌کند.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("کنسول هتزنر", url="https://console.hetzner.cloud/")],
-                [InlineKeyboardButton("صورتحساب‌های هتزنر", url="https://accounts.hetzner.com/invoice")],
-                *back.inline_keyboard,
-            ]),
-        )
-        return
     if action == "project_menu" and state.get("step") == "billing":
         await show_hetzner_account(message, state)
         return
@@ -6611,6 +6599,20 @@ async def hetzner_button(update, context):
         await message.reply_text("اول توکن هتزنر را ثبت کن.")
         return
     try:
+        if action == "billing":
+            state["step"] = "billing"
+            report = await hetzner.usage_report(token)
+            back = hetzner_keyboard(state, [[("🔄 تازه‌سازی", "billing")], [("⬅️ بازگشت به حساب", "project_menu")]])
+            await message.reply_text(
+                f"💳 بیلینگ هتزنر · {state['account_name']}\n"
+                + report,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("کنسول هتزنر", url="https://console.hetzner.cloud/")],
+                    [InlineKeyboardButton("صورتحساب‌های هتزنر", url="https://accounts.hetzner.com/invoice")],
+                    *back.inline_keyboard,
+                ]),
+            )
+            return
         if action == "project_menu":
             await show_hetzner_account(message, state)
             return
