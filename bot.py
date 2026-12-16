@@ -5834,7 +5834,30 @@ async def panel_button(update, context):
 
 
 def linode_plan_specs(plan):
-    return f"{plan['vcpus']} vCPU · {plan['memory'] / 1024:g} GB RAM"
+    cores = plan.get("vcpus")
+    memory = plan.get("memory")
+    cpu = str(cores) if type(cores) is int and cores > 0 else "—"
+    ram = f"{memory / 1024:g}" if type(memory) in (int, float) and memory > 0 else "—"
+    return f"{cpu} vCPU · {ram} GB RAM"
+
+
+def linode_plan_label(plan, region):
+    price = linode.price(plan, region)["monthly"]
+    suffix = f" · {linode_plan_specs(plan)} · ${price:g}/mo"
+    return str(plan.get("label") or plan["id"])[:max(0, 64 - len(suffix))] + suffix
+
+
+def linode_server_label(instance):
+    name = str(instance.get("label") or instance["id"])
+    address = cloud_saved.instance_address("linode", instance)
+    specs = linode_plan_specs(instance.get("specs") or {})
+    status = instance.get("status") or "—"
+    suffix = " · " + " · ".join(filter(None, [address, specs, status]))
+    if len(suffix) > 56:
+        suffix = f" · {address} · {specs}" if address else f" · {specs}"
+    if len(suffix) >= 64:
+        return f"{address} · {specs.replace(' RAM', '')}"
+    return name[:64 - len(suffix)] + suffix
 
 
 async def show_linode_resize(message, state, token):
@@ -5871,7 +5894,7 @@ async def show_linode_details(message, state, token):
         ips = f"{ips}, {instance['ipv6']}" if ips else instance["ipv6"]
     await message.reply_text(
         f"سرور: {state['instance_label']}\nوضعیت: {instance.get('status', '—')}\n"
-        f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\nIP: {ips or '—'}",
+        f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\n{linode_plan_specs(instance.get('specs') or {})}\nIP: {ips or '—'}",
         reply_markup=datacenter_node_controls(state, linode_keyboard(state, [
             [(label, operation) for operation, label in linode.POWER.items()],
             [("⬆️ ارتقای RAM و CPU", "resize"), ("🗑 حذف سرور", "delete")],
@@ -5969,10 +5992,7 @@ async def linode_button(update, context):
             else:
                 rows = await linode.catalog("/linode/instances", token)
                 state.update(step="servers", choices=[
-                    (row["id"], datacenter_server_label(
-                        row.get("label") or row["id"], row.get("status", "—"),
-                        cloud_saved.instance_address("linode", row),
-                    )) for row in rows
+                    (row["id"], linode_server_label(row)) for row in rows
                 ])
             context.user_data["linode"] = state
             await show_linode_picker(message, state)
@@ -6105,7 +6125,7 @@ async def linode_pick(message, state, token, index):
             await message.reply_text("برای این ایمیج پلن سازگار پیدا نشد. ایمیج دیگری انتخاب کن.")
             return
         state.update(step="type", choices=[
-            (row, f"{row.get('label') or row['id']} · ${linode.price(row, form['region'])['monthly']:g}/mo")
+            (row, linode_plan_label(row, form["region"]))
             for row in plans
         ])
         await show_linode_picker(message, state)
@@ -6113,7 +6133,7 @@ async def linode_pick(message, state, token, index):
     form["type"] = value["id"]
     state.update(step="name", plan=value)
     state.pop("nonce")
-    await message.reply_text("نام VPS را بفرست. برای لغو /cancel را بزن.")
+    await message.reply_text(f"پلن انتخابی: {linode_plan_specs(value)}\nنام VPS را بفرست. برای لغو /cancel را بزن.")
 
 
 async def ask_linode_key(message):
@@ -6195,7 +6215,7 @@ async def linode_text(update, context):
         state["step"] = "create_confirm"
         await message.reply_text(
             f"سرور: {form['label']}\nمنطقه: {form['region']}\nایمیج: {state['image_label']}\n"
-            f"پلن: {state['plan'].get('label') or form['type']}\n"
+            f"پلن: {state['plan'].get('label') or form['type']}\n{linode_plan_specs(state['plan'])}\n"
             f"قیمت اعلام‌شده: ${price['hourly']:g}/ساعت، ${price['monthly']:g}/ماه (USD)",
             reply_markup=linode_keyboard(state, [[(replacement_confirm_label(context), "confirm")]]),
         )
