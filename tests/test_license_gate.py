@@ -55,8 +55,15 @@ class LicenseGate(IsolatedAsyncioTestCase):
         await self.blocked()
         self.assertTrue(self.ctx.user_data["enter_license_code"])
 
-    async def test_no_unlicensed_vote(self):
+    async def test_only_channel_votes_are_public(self):
         self.update.effective_chat.type = "channel"
-        self.update.callback_query = SimpleNamespace(data="cfgvote:1", answer=AsyncMock())
-        await self.blocked()
-        self.update.callback_query.answer.assert_awaited_once()
+        query = self.update.callback_query = SimpleNamespace(answer=AsyncMock())
+        for query.data in ("cfgvote:0", "cfgvote:1"):
+            await bot.license_gate(self.update, self.ctx)
+        query.answer.assert_not_awaited()
+        self.assertFalse(bot.user_has_access(2))
+        for query.data in ("cfgvote:2", "cfgvote:1:extra", "license_panel"):
+            await self.blocked()
+        query.data = "cfgvote:1"
+        for self.update.effective_chat.type in ("supergroup", "private"):
+            await self.blocked()

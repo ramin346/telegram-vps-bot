@@ -503,10 +503,17 @@ def user_has_access(user_id):
     return user_has_license(user_id)
 
 
+CHANNEL_VOTE = re.compile(r"^cfgvote:[01]\Z")
+
+
 async def license_gate(update, context):
     """Run before reactions, commands and callback handlers, including old keyboards."""
     try:
         user = update.effective_user
+        query = update.callback_query
+        if (user and query and update.effective_chat and update.effective_chat.type == "channel"
+                and isinstance(query.data, str) and CHANNEL_VOTE.fullmatch(query.data)):
+            return
         if user and user_has_access(user.id):
             return
         await license_prompt(update, context, user)
@@ -10373,7 +10380,7 @@ if __name__ == "__main__":
             r"|(?:(?:ds|vb)?(?:pick|try)|vbprice):[a-f0-9]{16}|(?:backup|key|model):(?:Vibi|DeepSeek|Gemini|Claude|OpenAI|OpenRouter)))$"
         ),
     ))
-    application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
+    application.add_handler(CallbackQueryHandler(config_vote_button, pattern=CHANNEL_VOTE))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
     add(CommandHandler(["start", "menu"], start))
     add(CommandHandler("servers", servers_command))
