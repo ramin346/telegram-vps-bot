@@ -10023,6 +10023,11 @@ if __name__ == "__main__":
     telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access)
     application = Application.builder().bot(telegram_bot).post_init(register_commands).build()
 
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & ~filters.StatusUpdate.ALL,
+        navigation.like_message, block=False,
+    ), group=-1)
+
     def add(handler):
         handler.callback = navigation.track(handler.callback, user_has_access)
         application.add_handler(handler)

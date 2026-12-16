@@ -1,0 +1,54 @@
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from telegram.error import BadRequest
+from telegram.ext import ExtBot
+import bot
+import navigation
+
+
+class MenuEffects(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.chat = SimpleNamespace(id=27, type="private")
+        self.update = SimpleNamespace(effective_chat=self.chat, callback_query=SimpleNamespace(data="datacenters"),
+                                      effective_message=SimpleNamespace(reply_markup=bot.menu(False)))
+        self.ctx = SimpleNamespace(bot=navigation.NavigationBot("123:dummy", lambda uid: True),
+                                   user_data={}, bot_data={})
+
+    async def test_order(self):
+        events = []
+
+        async def upload(*args, **kwargs):
+            events.append("sticker")
+            return SimpleNamespace(sticker=SimpleNamespace(file_id="cached"),
+                                   delete=AsyncMock(side_effect=lambda **kw: events.append("delete")))
+
+        async def submenu(update, ctx):
+            await ctx.bot.send_message(27, "menu")
+            events.append("done")
+
+        with patch.object(ExtBot, "send_sticker", side_effect=upload), patch.object(
+                ExtBot, "send_message", side_effect=lambda *a, **kw: events.append("menu")):
+            await navigation.track(submenu, lambda uid: True)(self.update, self.ctx)
+        self.assertEqual(events, ["sticker", "menu", "delete", "done"])
+        self.assertEqual(self.ctx.bot_data["menu_sticker"], "cached")
+
+    async def test_submenu_and_failure(self):
+        callback = AsyncMock()
+        with patch.object(ExtBot, "send_sticker", side_effect=BadRequest("failed")) as upload:
+            handle = navigation.track(callback, lambda uid: True)
+            await handle(self.update, self.ctx)
+            self.update.effective_message.reply_markup = None
+            await handle(self.update, self.ctx)
+            self.assertEqual(upload.await_count, 1)
+            self.assertEqual(callback.await_count, 2)
+
+    async def test_reaction(self):
+        msg = SimpleNamespace(chat=self.chat, from_user=SimpleNamespace(is_bot=False),
+                              set_reaction=AsyncMock(side_effect=BadRequest("deleted")))
+        await navigation.like_message(SimpleNamespace(message=msg), self.ctx)
+        self.chat.type = "group"
+        await navigation.like_message(SimpleNamespace(message=msg), self.ctx)
+        self.assertEqual(msg.set_reaction.await_count, 1)
+        self.assertEqual(msg.set_reaction.await_args.args, ("👍",))

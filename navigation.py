@@ -6,6 +6,8 @@ from functools import wraps
 from ipaddress import ip_interface
 import re
 import secrets
+from pathlib import Path
+from telegram.error import TelegramError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from telegram.ext import ExtBot
@@ -49,6 +51,7 @@ class Scope:
     state: dict
     candidate: Page | None = None
     active: bool = True
+    sticker: object | None = None
 
 
 def with_navigation(markup=None):
@@ -129,6 +132,38 @@ def reset(chat_id=None):
         HISTORY.pop(chat_id, None)
 
 
+async def like_message(update, context):
+    message = update.message
+    if message and message.chat.type == "private" and message.from_user and not message.from_user.is_bot:
+        try:
+            await message.set_reaction("👍", read_timeout=3, connect_timeout=3)
+        except TelegramError:
+            # The message may already have been deleted (e.g. a password).
+            pass
+
+
+async def show_sticker(context, chat_id):
+    try:
+        sticker = context.bot_data.get("menu_sticker") or Path(__file__).with_name("hermes.webp")
+        message = await context.bot.send_sticker(chat_id, sticker, disable_notification=True,
+                                                 read_timeout=3, write_timeout=3, connect_timeout=3)
+        if message.sticker:
+            context.bot_data["menu_sticker"] = message.sticker.file_id
+        return message
+    except (TelegramError, OSError):
+        context.bot_data.pop("menu_sticker", None)
+        return None
+
+
+async def remove_sticker(scope):
+    sticker, scope.sticker = scope.sticker, None
+    if sticker is not None:
+        try:
+            await sticker.delete(read_timeout=3, connect_timeout=3)
+        except TelegramError:
+            pass
+
+
 def track(callback, can_navigate):
     @wraps(callback)
     async def wrapped(update, context):
@@ -138,10 +173,17 @@ def track(callback, can_navigate):
         scope = Scope(chat.id, context.user_data)
         token = CURRENT.set(scope)
         try:
+            query = update.callback_query
+            markup = getattr(update.effective_message, "reply_markup", None)
+            if query and markup and query.data not in (BACK, MAIN):
+                keys = {b.callback_data for row in markup.inline_keyboard for b in row}
+                if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys:
+                    scope.sticker = await show_sticker(context, chat.id)
             return await callback(update, context)
         finally:
             scope.active = False
             CURRENT.reset(token)
+            await remove_sticker(scope)
             page = scope.candidate
             visit = HISTORY.get(chat.id)
             if page and page.state == scope.state:
@@ -250,6 +292,9 @@ class NavigationBot(ExtBot):
             kwargs["reply_markup"] = with_navigation(original)
         result = await super().send_message(chat_id, text, **with_ip_entities(text, kwargs))
         if enabled:
+            scope = CURRENT.get()
+            if scope and scope.chat_id == chat_id:
+                await remove_sticker(scope)
             remember(chat_id, text, original, kwargs)
         return result
 
@@ -262,6 +307,9 @@ class NavigationBot(ExtBot):
             text, chat_id=chat_id, message_id=message_id, **with_ip_entities(text, kwargs),
         )
         if enabled:
+            scope = CURRENT.get()
+            if scope and scope.chat_id == chat_id:
+                await remove_sticker(scope)
             remember(chat_id, text, original, kwargs)
         return result
 
