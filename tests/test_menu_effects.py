@@ -64,3 +64,33 @@ class MenuEffects(IsolatedAsyncioTestCase):
             upload.assert_not_called()
             callback.assert_awaited_once()
             self.ctx.job_queue.run_once.assert_not_called()
+
+    async def test_custom_sticker_keeps_default_cache(self):
+        self.ctx.bot_data["menu_sticker"] = "default"
+        with patch.object(ExtBot, "send_sticker", new_callable=AsyncMock) as send:
+            await navigation.show_sticker(self.ctx, 27, "custom")
+            self.assertEqual(send.await_args.args[1], "custom")
+            self.assertEqual(self.ctx.bot_data["menu_sticker"], "default")
+            send.side_effect = [BadRequest("invalid file id"), AsyncMock()]
+            await navigation.show_sticker(self.ctx, 27, "expired")
+            self.assertEqual(send.await_args.args[1], "default")
+
+    async def test_sticker_owner_and_reset(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE menu_sticker(id INTEGER PRIMARY KEY, file_id TEXT)")
+        msg = AsyncMock()
+        msg.sticker.file_id = "custom_sticker_123"
+        update = SimpleNamespace(message=msg, effective_chat=self.chat, effective_user=SimpleNamespace(id=28))
+        self.ctx.user_data["license"] = {"waiting_sticker": True}
+        with patch.object(bot, "ADMIN_DB", db, create=True), patch.object(
+                bot, "MAIN_OWNER_ID", 27, create=True), patch.object(bot, "license_panel"):
+            await bot.receive_menu_sticker(update, self.ctx)
+            self.assertIsNone(bot.custom_sticker())
+            update.effective_user.id = 27
+            await bot.receive_menu_sticker(update, self.ctx)
+            self.assertEqual(bot.custom_sticker(), msg.sticker.file_id)
+            update.callback_query = SimpleNamespace(message=msg, data="lic:sticker_reset", answer=AsyncMock())
+            await bot.license_button(update, self.ctx)
+            self.assertIsNone(bot.custom_sticker())

@@ -7,7 +7,7 @@ from ipaddress import ip_interface
 import re
 import secrets
 from pathlib import Path
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from telegram.ext import ExtBot
@@ -141,15 +141,17 @@ async def like_message(update, context):
             pass
 
 
-async def show_sticker(context, chat_id):
+async def show_sticker(context, chat_id, custom=None):
     try:
-        sticker = context.bot_data.get("menu_sticker") or Path(__file__).with_name("hermes.webp")
+        sticker = custom or context.bot_data.get("menu_sticker") or Path(__file__).with_name("hermes.webp")
         message = await context.bot.send_sticker(chat_id, sticker, disable_notification=True,
                                                  read_timeout=3, write_timeout=3, connect_timeout=3)
-        if message.sticker:
+        if not custom and message.sticker:
             context.bot_data["menu_sticker"] = message.sticker.file_id
         return message
-    except (TelegramError, OSError):
+    except (TelegramError, OSError) as exc:
+        if custom and isinstance(exc, BadRequest):
+            return await show_sticker(context, chat_id)
         context.bot_data.pop("menu_sticker", None)
         return None
 
@@ -161,7 +163,7 @@ async def remove_sticker(context):
         pass
 
 
-def track(callback, can_navigate, stickers_enabled=lambda: True):
+def track(callback, can_navigate, stickers_enabled=lambda: True, custom_sticker=lambda: None):
     @wraps(callback)
     async def wrapped(update, context):
         chat = update.effective_chat
@@ -175,7 +177,7 @@ def track(callback, can_navigate, stickers_enabled=lambda: True):
             if query and markup and query.data not in (BACK, MAIN):
                 keys = {b.callback_data for row in markup.inline_keyboard for b in row}
                 if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys and stickers_enabled():
-                    sticker = await show_sticker(context, chat.id)
+                    sticker = await show_sticker(context, chat.id, custom_sticker())
                     if sticker is not None:
                         context.job_queue.run_once(remove_sticker, 5, data=sticker)
             return await callback(update, context)
