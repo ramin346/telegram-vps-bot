@@ -539,6 +539,7 @@ def menu(owner):
          colored_button("🛡 پاسارگارد", "pg")],
         [colored_button("🔐 کدهای 2FA", "twofa")],
     ])
+    rows.append([colored_button("🔧 عیب‌یابی هوشمند", "edu:0:menu")])
     rows.append([colored_button("🧠 ادمین هوشمند کانال", "edu:menu")])
     rows.append([colored_button("🔍 جمع‌آوری کانفیگ", "collect:menu")])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
@@ -2085,11 +2086,25 @@ async def education_button(update, context):
         context.user_data.update(publish_field=(slot, action), education_destination=True)
         await message.reply_text(PUBLISH_PROMPTS[action] + "\nمقصد با بخش کانفیگ مشترک است. تغییر کانال، زمان‌بندی هر دو بخش این کانال را متوقف می‌کند.")
         return
-    if action in {"list", "pick", "try", "dslist", "dspick", "dstry", "dsbalance"}:
-        provider = "DeepSeek" if action.startswith("ds") else "Gemini"
+    if action == "ask" and slot == 0:
+        if uid in editorial.DIAG_BUSY:
+            await message.reply_text("بررسی قبلی هنوز تمام نشده.")
+            return
+        if editorial.active_model(ADMIN_DB, uid, cfg) == "بدون کلید":
+            await message.reply_text("اول کلید سرویس را در بخش مدل و کلید ثبت کن.",
+                                     reply_markup=editorial.keyboard([[("مدل و کلید", "0:models")]]))
+            return
+        context.user_data["education"] = (0, "ask", [cfg["provider"], cfg.get("fallback")])
+        await message.reply_text(f"شرح مشکل، سیستم‌عامل و متن خطا رو در یک پیام بفرست. فقط همین پیام به {cfg['provider']} "
+                                 f"ارسال می‌شه. جایگزین در صورت خطا: {cfg.get('fallback') or 'خاموش'}.\n"
+                                 "رمز، کلید، توکن و اطلاعات شخصی رو حذف کن. درخواست ممکنه هزینه داشته باشه.",
+                                 reply_markup=editorial.keyboard([[("انصراف", "0:menu")]]))
+        return
+    if action in {"list", "pick", "try", "dslist", "dspick", "dstry", "dsbalance", "vblist", "vbprice", "vbpick", "vbtry"}:
+        provider = {"ds": "DeepSeek", "vb": "Vibi"}.get(action[:2], "Gemini")
         await temporary_reply(message, f"در حال بررسی {provider}…")
         context.application.create_task(editorial.model_picker(
-            ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action.removeprefix("ds"),
+            ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action.removeprefix("ds").removeprefix("vb"),
             args[0] if args else "0", provider))
         return
     if action == "backup":
@@ -2111,10 +2126,12 @@ async def education_button(update, context):
         return
     if action == "models":
         rows = [[(name, f"{slot}:model:{name}"), ("ثبت کلید", f"{slot}:key:{name}")] for name in editorial.MODELS]
+        rows.insert(0, [("📋 مدل و تعرفه Vibi", f"{slot}:vblist:0")])
         rows.insert(0, [("📋 مدل Gemini", f"{slot}:list:0"), ("📋 مدل DeepSeek", f"{slot}:dslist:0")])
         rows.append([("💰 موجودی DeepSeek", f"{slot}:dsbalance"),
                      (f"جایگزین: {cfg.get('fallback') or 'خاموش'}", f"{slot}:backup")])
         rows.append([(f"🔌 تست اتصال {cfg['provider']}", f"{slot}:check")])
+        rows.append([("بازگشت", f"{slot}:menu")])
         await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن. تست یک درخواست کوتاه با احتمال هزینه می‌فرستد.", reply_markup=editorial.keyboard(rows))
         return
     if action == "check":
@@ -2182,6 +2199,23 @@ async def education_text(update, context):
     slot, field, args = context.user_data["education"]
     cfg = editorial.settings(ADMIN_DB, uid, slot)
     value = message.text.strip()
+    if field == "ask" and slot == 0:
+        if args != [cfg["provider"], cfg.get("fallback")] or uid in editorial.DIAG_BUSY:
+            clear(context)
+            await editorial.menu(ADMIN_DB, context.bot, uid, slot)
+            return
+        try:
+            prompt = editorial.diagnostic_prompt(value)
+        except editorial.EditorialError as exc:
+            await delete_secret_message(message)
+            await message.reply_text(str(exc))
+            return
+        clear(context)
+        await temporary_reply(message, "🔍 در حال بررسی مشکل…")
+        editorial.DIAG_BUSY.add(uid)
+        context.application.create_task(editorial.diagnose(ADMIN_DB, SERVER_CIPHER, context.bot, uid,
+                                                           cfg, prompt, user_has_access))
+        return
     try:
         if field == "key":
             await delete_secret_message(message)
@@ -2196,7 +2230,7 @@ async def education_text(update, context):
             cfg["provider"] = provider
             if cfg.get("fallback") == provider:
                 cfg.pop("fallback")
-            if provider in {"Gemini", "DeepSeek"} and len(lines) == 2:
+            if provider in {"Gemini", "DeepSeek", "Vibi"} and len(lines) == 2:
                 cfg[provider.lower() + "_model"] = model.removeprefix("models/")
         elif field == "edit":
             row = editorial.draft(ADMIN_DB, uid, slot)
@@ -2239,14 +2273,14 @@ async def education_text(update, context):
     editorial.save(ADMIN_DB, uid, slot, cfg)
     clear(context)
     await editorial.menu(ADMIN_DB, context.bot, uid, slot)
-    if field == "key" and args[0] in {"Gemini", "DeepSeek"}:
+    if field == "key" and args[0] in {"Gemini", "DeepSeek", "Vibi"}:
         context.application.create_task(editorial.model_picker(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, provider=args[0]))
 
 
 async def education_job(context):
     now = int(time.time())
     pending = set(editorial.BUSY)
-    for uid, slot, data in ADMIN_DB.execute("SELECT uid,slot,data FROM ai_settings").fetchall():
+    for uid, slot, data in ADMIN_DB.execute("SELECT uid,slot,data FROM ai_settings WHERE slot IN (1,2)").fetchall():
         cfg = json.loads(data)
         if not cfg["next"] or cfg["next"] > now or uid in pending or not user_has_access(uid):
             continue
@@ -10225,7 +10259,11 @@ if __name__ == "__main__":
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
     ))
     add(CallbackQueryHandler(
-        education_button, pattern=r"^edu:(?:menu|[12]:(?:menu|destination|check|dsbalance|backup(?::(?:off|DeepSeek|Gemini|Claude|OpenAI|OpenRouter))?|(?:ds)?list:[0-9]{1,4}|(?:ds)?(?:pick|try):[a-f0-9]{16}|models|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:key|model):(?:DeepSeek|Gemini|Claude|OpenAI|OpenRouter)|(?:send|edit|rewrite|reject):[a-f0-9]{16}))$",
+        education_button, pattern=(
+            r"^edu:(?:menu|0:ask|[12]:(?:destination|topics|manual|review|auto|make|free|tone|gap|limit|window|times|length|footer|topic:[a-z]+|(?:send|edit|rewrite|reject):[a-f0-9]{16})"
+            r"|[012]:(?:menu|check|dsbalance|models|backup(?::off)?|(?:ds|vb)?list:[0-9]{1,4}"
+            r"|(?:(?:ds|vb)?(?:pick|try)|vbprice):[a-f0-9]{16}|(?:backup|key|model):(?:Vibi|DeepSeek|Gemini|Claude|OpenAI|OpenRouter)))$"
+        ),
     ))
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
