@@ -58,6 +58,7 @@ import linode
 import mizbanertebat
 import license_codes
 import navigation
+import temporary_messages
 import node_quality
 import nocthost
 import pasarguard
@@ -418,6 +419,7 @@ def init_servers(db):
     config_publish.init(db)
     db.execute("CREATE TABLE IF NOT EXISTS menu_settings (id INTEGER PRIMARY KEY, stickers INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS menu_sticker (id INTEGER PRIMARY KEY, file_id TEXT NOT NULL)")
+    temporary_messages.init(db)
     editorial.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -2085,7 +2087,7 @@ async def education_button(update, context):
         return
     if action in {"list", "pick", "try", "dslist", "dspick", "dstry", "dsbalance"}:
         provider = "DeepSeek" if action.startswith("ds") else "Gemini"
-        await message.reply_text(f"در حال بررسی {provider}…")
+        await temporary_reply(message, f"در حال بررسی {provider}…")
         context.application.create_task(editorial.model_picker(
             ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, action.removeprefix("ds"),
             args[0] if args else "0", provider))
@@ -2116,7 +2118,7 @@ async def education_button(update, context):
         await message.reply_text("سرویس را انتخاب کن یا کلیدش را ثبت کن. تست یک درخواست کوتاه با احتمال هزینه می‌فرستد.", reply_markup=editorial.keyboard(rows))
         return
     if action == "check":
-        await message.reply_text("در حال بررسی اتصال مدل…")
+        await temporary_reply(message, "در حال بررسی اتصال مدل…")
         context.application.create_task(editorial.check_model(ADMIN_DB, SERVER_CIPHER, context.bot, uid, cfg["provider"], editorial.active_model(ADMIN_DB, uid, cfg)))
         return
     if action == "key":
@@ -2166,7 +2168,7 @@ async def education_button(update, context):
         if uid in editorial.BUSY:
             await message.reply_text("درخواست قبلی در حال اجراست.")
             return
-        await message.reply_text("در حال پردازش…")
+        await temporary_reply(message, "در حال پردازش…")
         context.application.create_task(editorial.run(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot,
                                                       user_has_access, action, args[0] if args else ""))
         return
@@ -2336,7 +2338,7 @@ async def publish_button(update, context):
     if action in {"start", "now"} and (not cfg.destination or not channel_configs.sources(ADMIN_DB, uid)):
         await message.reply_text("ابتدا کانال مقصد و منابع را ثبت کن.")
     elif action == "now":
-        await message.reply_text("بررسی و انتشار شروع شد. گزارش را همین‌جا می‌فرستم.")
+        await temporary_reply(message, "بررسی و انتشار شروع شد. گزارش را همین‌جا می‌فرستم.")
         context.application.create_task(publish_report(context.bot, uid, slot))
     elif action == "start" and not cfg.due:
         config_publish.save(ADMIN_DB, uid, cfg._replace(due=int(time.time()) + cfg.hours * 3600), slot)
@@ -2460,7 +2462,7 @@ async def collector_button(update, context):
         await message.reply_text("فاصلهٔ ارسال کانفیگ‌های جدید را انتخاب کن.", reply_markup=InlineKeyboardMarkup(rows))
         return
     if action in {"file", "text"}:
-        await message.reply_text("در حال بررسی پیش‌نمایش کانال‌ها…")
+        await temporary_reply(message, "در حال بررسی پیش‌نمایش کانال‌ها…")
         await channel_configs.collect(ADMIN_DB, context.bot, uid, action, user_has_access)
     with ADMIN_DB:
         if action == "remove":
@@ -5486,6 +5488,16 @@ PANEL_DISCONNECTED_STATES = {
 PANEL_BULK_DELETE_STATES = PANEL_DISCONNECTED_STATES.keys() - {"disabled"}
 
 
+async def temporary_reply(message, text, **kwargs):
+    sent = await message.reply_text(text, **kwargs)
+    if sent.chat.type == "private":
+        temporary_messages.schedule(ADMIN_DB, sent)
+
+
+async def cleanup_messages_job(context):
+    await temporary_messages.cleanup(ADMIN_DB, context.bot)
+
+
 async def show_disconnected_nodes(message, state, panel, page=0):
     nodes = [node for node in await panel.nodes() if node["status"] in PANEL_DISCONNECTED_STATES]
     nodes.sort(key=lambda node: (node["name"].casefold(), node["id"]))
@@ -5502,7 +5514,7 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     networks = await host_checks.node_networks([node["address"] for node in visible])
     for node in visible:
         node_id = node["id"]
-        await message.reply_text(
+        await temporary_reply(message,
             f"{node['name'][:256]}\nآدرس: {node['address'][:256]}\n"
             f"🏢 دیتاسنتر / شبکهٔ IP: {networks[node['address']]}\n"
             f"وضعیت: {PANEL_DISCONNECTED_STATES[node['status']]}",
@@ -5529,7 +5541,7 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     rows.append([InlineKeyboardButton("🔄 تازه‌سازی", callback_data=f"pn:{nonce}:page:{page}"),
                  InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")])
     text = f"نودهای قطع یا غیرفعال: {len(nodes)}" if nodes else "نود قطع یا غیرفعالی پیدا نشد."
-    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    await temporary_reply(message, text, reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def show_host_replacement_nodes(message, state, panel, page=0):
@@ -8406,7 +8418,7 @@ async def host_check_text(update, context):
         await message.reply_text("هنوز درخواست قبلی‌ات در حال اجراست.")
         return
     action = context.user_data["host_check"]
-    await message.reply_text("در حال بررسی…")
+    await temporary_reply(message, "در حال بررسی…")
     clear(context)
     HOST_CHECKS_ACTIVE.add(user_id)
     context.application.create_task(run_host_check(message, user_id, action, host), update=update)
@@ -8518,7 +8530,7 @@ async def host_monitor_button(update, context):
         if user_id in HOST_MONITORS_ACTIVE:
             await message.reply_text("یک بررسی در حال اجراست.")
             return
-        await message.reply_text("تست درجا شروع شد. گزارش در همین چت ارسال می‌شود.")
+        await temporary_reply(message, "تست درجا شروع شد. گزارش در همین چت ارسال می‌شود.")
         HOST_MONITORS_ACTIVE.add(user_id)
         context.application.create_task(run_host_monitor(context.bot, user_id, hosts), update=update)
     else:
@@ -9607,7 +9619,7 @@ async def dashboard_button(update, context):
             DASHBOARD_BUSY.discard(uid)
 
     try:
-        await query.message.reply_text("📡 در حال دریافت وضعیت حساب‌های متصل…")
+        await temporary_reply(query.message, "📡 در حال دریافت وضعیت حساب‌های متصل…")
     finally:
         context.application.create_task(send())
 
@@ -9860,7 +9872,7 @@ async def global_ip_text(update, context):
         return
     clear(context)
     user_id = update.effective_user.id
-    await message.reply_text(f"🔎 دارم {address} رو در حساب‌های متصل جست‌وجو می‌کنم…")
+    await temporary_reply(message, f"🔎 دارم {address} رو در حساب‌های متصل جست‌وجو می‌کنم…")
     db = ADMIN_DB
     saved = [server_label(host, port, username) for host, port, username in db.execute(
         "SELECT host, port, username FROM servers WHERE user_id = ?", (user_id,),
@@ -10329,6 +10341,7 @@ if __name__ == "__main__":
     add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))
     add(MessageHandler(filters.TEXT, handle_text))
     application.add_error_handler(report_error)
+    application.job_queue.run_repeating(cleanup_messages_job, interval=10, first=5)
     application.job_queue.run_repeating(dns_rotation_job, interval=15, first=1)
     application.job_queue.run_repeating(host_monitor_job, interval=60, first=5)
     application.job_queue.run_repeating(dns_watch_job, interval=60, first=10)
