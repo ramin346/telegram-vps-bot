@@ -164,6 +164,23 @@ async def article(client, url):
         return ""
 
 
+def parse_model_key(value, provider):
+    lines = [line.strip(" \t\u200e\u200f\u200b\ufeff\u2066\u2067\u2068\u2069`") for line in value.splitlines()]
+    lines = [line for line in lines if line]
+    if provider == "Vibi":
+        lines = [line for line in lines if line.casefold() not in {"claude kiro", "vibi_claude"}]
+    if not 1 <= len(lines) <= 2:
+        raise EditorialError("کلید را در یک خط بفرست. خط دوم اختیاری و فقط برای شناسهٔ مدل است.")
+    key = re.sub(r"^(?:authorization\s*:\s*)?bearer\s+", "", lines[0], flags=re.I).strip()
+    if not re.fullmatch(r"[!-~]{12,2048}", key) or key.startswith(("https://", "http://")):
+        raise EditorialError("قالب کلید معتبر نیست. مقدار کامل کلید را بدون فاصله و توضیح بفرست.")
+    model = lines[1] if len(lines) == 2 else None
+    if model and (not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}", model)
+                  or model.startswith(("sk-", "AIza")) or model == key):
+        raise EditorialError("شناسهٔ مدل در خط دوم معتبر نیست. فقط کلید را بفرست و مدل را جدا انتخاب کن.")
+    return key, model
+
+
 def active_model(db, uid, cfg):
     row = db.execute("SELECT model FROM ai_keys WHERE uid=? AND provider=?", (uid, cfg["provider"])).fetchone()
     if not row:

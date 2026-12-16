@@ -2140,6 +2140,8 @@ async def education_button(update, context):
         return
     if action == "key":
         prompts["key"] = f"کلید {args[0]} را بفرست. در خط دوم می‌توانی نام مدل را وارد کنی. پیش‌فرض {editorial.MODELS[args[0]]}"
+        if args[0] == "Vibi":
+            prompts["key"] = "فقط کلید API از Vibi را بفرست. Claude Kiro نام گروه است. مدل را بعد از ثبت کلید با دکمه انتخاب کن."
     if action in prompts:
         context.user_data["education"] = (slot, action, args)
         await message.reply_text(prompts[action])
@@ -2219,18 +2221,16 @@ async def education_text(update, context):
     try:
         if field == "key":
             await delete_secret_message(message)
-            lines = value.splitlines()
             provider = args[0]
-            model = lines[1].strip() if len(lines) == 2 else editorial.MODELS[provider]
-            if not 1 <= len(lines) <= 2 or not re.fullmatch(r"[!-~]{12,512}", lines[0]) or not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}", model):
-                raise ValueError
+            key, selected = editorial.parse_model_key(value, provider)
+            model = selected or editorial.MODELS[provider]
             with ADMIN_DB:
                 ADMIN_DB.execute("INSERT OR REPLACE INTO ai_keys VALUES(?,?,?,?)",
-                                 (uid, provider, model, SERVER_CIPHER.encrypt(lines[0].encode())))
+                                 (uid, provider, model, SERVER_CIPHER.encrypt(key.encode())))
             cfg["provider"] = provider
             if cfg.get("fallback") == provider:
                 cfg.pop("fallback")
-            if provider in {"Gemini", "DeepSeek", "Vibi"} and len(lines) == 2:
+            if provider in {"Gemini", "DeepSeek", "Vibi"} and selected:
                 cfg[provider.lower() + "_model"] = model.removeprefix("models/")
         elif field == "edit":
             row = editorial.draft(ADMIN_DB, uid, slot)
@@ -2263,15 +2263,22 @@ async def education_text(update, context):
             if not low <= int(value) <= high:
                 raise ValueError
             cfg[field] = int(value)
-        if any(not cfg["start"] <= t // 60 < cfg["end"] for t in cfg["times"]):
+        if field in {"times", "window"} and any(not cfg["start"] <= t // 60 < cfg["end"] for t in cfg["times"]):
             raise ValueError
+    except editorial.EditorialError as exc:
+        await message.reply_text(str(exc))
+        return
     except ValueError:
-        await message.reply_text("ورودی معتبر نیست. زمان‌های ثابت باید در بازهٔ فعالیت باشند.")
+        error = ("زمان‌های ثابت باید در بازهٔ فعالیت باشند." if field in {"times", "window"}
+                 else "ورودی برای این تنظیم معتبر نیست.")
+        await message.reply_text(error)
         return
     if field in {"times", "window", "limit"}:
         cfg["next"] = editorial.next_time(cfg, int(time.time()))
     editorial.save(ADMIN_DB, uid, slot, cfg)
     clear(context)
+    if field == "key":
+        await message.reply_text(f"کلید {provider} ذخیره شد. برای بررسی دسترسی، تست اتصال را بزن.")
     await editorial.menu(ADMIN_DB, context.bot, uid, slot)
     if field == "key" and args[0] in {"Gemini", "DeepSeek", "Vibi"}:
         context.application.create_task(editorial.model_picker(ADMIN_DB, SERVER_CIPHER, context.bot, uid, slot, provider=args[0]))

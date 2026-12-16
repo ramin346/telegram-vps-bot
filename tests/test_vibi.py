@@ -49,3 +49,18 @@ class VibiTests(IsolatedAsyncioTestCase):
                      "sk-abcdefgh123456789", "https://foo:bar@example.org"]:
             with self.assertRaises(editorial.EditorialError):
                 editorial.diagnostic_prompt(text)
+
+    def test_group_label_is_not_model(self):
+        key = "sk-dummy-example-1234"
+        for value in (key, f"{key}\nClaude kiro", f"Claude Kiro\nBearer {key}",
+                      f"\u200e{key}\u200f\n\nvibi_claude"):
+            self.assertEqual(editorial.parse_model_key(value, "Vibi"), (key, None))
+        self.assertEqual(editorial.parse_model_key(key+"\nclaude-sonnet-4-6", "Vibi"),
+                         (key, "claude-sonnet-4-6"))
+
+    def test_bad_key_error(self):
+        for value in ("Claude Kiro", "short", "sk-fake-token-123\nwrong model"):
+            with self.assertRaises(editorial.EditorialError) as err:
+                editorial.parse_model_key(value, "Vibi")
+            self.assertNotIn("زمان", str(err.exception))
+            self.assertNotIn("sk-fake", str(err.exception))
