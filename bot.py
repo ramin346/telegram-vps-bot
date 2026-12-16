@@ -28,12 +28,12 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
     BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, MenuButtonCommands,
-    LinkPreviewOptions,
+    Update, LinkPreviewOptions,
     CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
 )
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
+    Application, ApplicationHandlerStop, TypeHandler, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
 )
 
 import aws_ec2
@@ -430,6 +430,7 @@ def init_servers(db):
     resource_watch.init(db)
     port_tunnel.init(db)
     license_codes.init(db)
+    license_codes.set_required(db, True)
     totp_accounts.init(db)
     pasarguard.init(db)
     has_saved_secrets = db.execute("""
@@ -495,13 +496,51 @@ def private_operator(update):
 
 
 def user_has_license(user_id):
-    return user_id in OWNER_IDS or user_id in ADDED_ADMINS or license_codes.active(ADMIN_DB, user_id)
+    return user_id == MAIN_OWNER_ID or user_id in ADDED_ADMINS or license_codes.active(ADMIN_DB, user_id)
 
 
 def user_has_access(user_id):
-    return user_has_license(user_id) or (
-        not license_codes.required(ADMIN_DB) and not license_codes.individually_required(ADMIN_DB, user_id)
-    )
+    return user_has_license(user_id)
+
+
+async def license_gate(update, context):
+    """Run before reactions, commands and callback handlers, including old keyboards."""
+    try:
+        user = update.effective_user
+        if user and user_has_access(user.id):
+            return
+        await license_prompt(update, context, user)
+    except Exception as exc:
+        logging.warning("License gate blocked update (%s)", type(exc).__name__)
+    raise ApplicationHandlerStop
+
+
+async def license_prompt(update, context, user):
+    query = update.callback_query
+    chat = update.effective_chat
+    if not user or not chat or chat.type != "private":
+        if query:
+            await query.answer("برای استفاده، لایسنس را در چت خصوصی ربات فعال کن.", show_alert=True)
+        return
+
+    waiting = context.user_data.get("enter_license_code")
+    clear(context)
+    navigation.reset(chat.id)
+    if query:
+        if query.data == "redeem_license":
+            await redeem_license_entry(update, context)
+        else:
+            await query.answer("لایسنس معتبر لازم است. برای فعال‌سازی /license را بزن.", show_alert=True)
+    elif update.message:
+        text = (update.message.text or "").strip()
+        command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+        if command == "/license":
+            context.args = text.split()[1:]
+            await redeem_license_entry(update, context)
+        elif text and not text.startswith("/") and (waiting or license_codes.FORMAT.fullmatch(text.upper())):
+            await redeem_license(update, context, text)
+        else:
+            await start(update, context)
 
 
 def private_admin(update):
@@ -2671,8 +2710,6 @@ async def start(update, context):
         clear(context)
         user_id = update.effective_user.id
         rows = [[InlineKeyboardButton("🎟 وارد کردن کد لایسنس", callback_data="redeem_license")]]
-        if shared_totp_choices(user_id):
-            rows.insert(0, [InlineKeyboardButton("🤝 استفادهٔ چندنفره", callback_data="twofa:shared")])
         await update.message.reply_text(
             f"برای استفاده از امکانات مدیریت سرور به لایسنس نیاز داری. آیدی عددی تو: {update.effective_user.id}\n"
             "کد لایسنس را وارد کن یا آیدی‌ات را برای مدیر بفرست.",
@@ -3663,14 +3700,7 @@ async def receive_menu_sticker(update, context):
 
 async def license_panel(message):
     stickers = stickers_enabled()
-    requires_license = license_codes.required(ADMIN_DB)
-    mode = "فقط کاربران دارای لایسنس" if requires_license else "عمومی"
-    toggle = (
-        colored_button("🔓 غیرفعال‌کردن الزام لایسنس", "lic:open")
-        if requires_license else colored_button("🔒 فعال‌کردن الزام لایسنس", "lic:restrict")
-    )
-    await message.reply_text(f"👑 پنل مدیریت ربات\nحالت دسترسی: {mode}", reply_markup=InlineKeyboardMarkup([
-        [toggle],
+    await message.reply_text("👑 پنل مدیریت ربات\n🔒 ورود فقط با لایسنس معتبر", reply_markup=InlineKeyboardMarkup([
         [colored_button("🎨 رنگ دکمه‌ها", "lic:colors")],
         [colored_button("🤖 استیکر منو روشن است · خاموش کن", "lic:stickers_off") if stickers else
          colored_button("🤖 استیکر منو خاموش است · روشن کن", "lic:stickers_on")],
@@ -3730,14 +3760,7 @@ async def operator_user_profile(message, state, user_id):
         text += "\nهنوز تعاملی از این کاربر در ربات ثبت نشده."
     state.update(step="profile", recipient=user_id)
     buttons = []
-    if user_id not in OWNER_IDS:
-        individual = license_codes.individually_required(ADMIN_DB, user_id)
-        if individual:
-            text += "\nشرط لایسنس شخصی فعال است."
-            buttons.append([("🔓 بازگشت به تنظیم عمومی", "resetlicense")])
-        else:
-            text += "\nدسترسی تابع تنظیم عمومی است."
-            buttons.append([("🔒 اجبار لایسنس برای این کاربر", "requirelicense")])
+    if user_id != MAIN_OWNER_ID:
         if user_has_license(user_id):
             text += "\nکاربر لایسنس معتبر دارد."
         elif not user_has_access(user_id):
@@ -3778,12 +3801,6 @@ async def operator_users_button(update, context):
         if index < len(state["choices"]):
             user_id = state["choices"][index]
             await operator_user_profile(message, state, user_id)
-    elif action in {"requirelicense", "resetlicense"} and state.get("step") == "profile":
-        user_id = state["recipient"]
-        if user_id in OWNER_IDS:
-            return
-        license_codes.set_individual_requirement(ADMIN_DB, user_id, action == "requirelicense")
-        await operator_user_profile(message, state, user_id)
     elif action == "list" and state.get("step") == "profile":
         await operator_users_list(message, state, state["page"])
     elif action == "write" and state.get("step") == "profile":
@@ -3837,7 +3854,7 @@ async def operator_users_text(update, context):
 async def list_licenses(message, state, page=0):
     active = {user_id: license_expiry_label(expiry) for user_id, expiry in license_codes.list_active(ADMIN_DB)}
     active.update({user_id: "دائمی" for user_id in ADDED_ADMINS})
-    choices = [(user_id, f"{user_id} · {active[user_id]}") for user_id in sorted(active.keys() - OWNER_IDS)]
+    choices = [(user_id, f"{user_id} · {active[user_id]}") for user_id in sorted(active.keys() - {MAIN_OWNER_ID})]
     state["choices"] = choices
     await show_cloud_picker(message, state, page, "لایسنس فعال را انتخاب کن.", "licp", "پنل مدیریت", "license_panel")
 
@@ -3891,15 +3908,6 @@ async def license_button(update, context):
         with ADMIN_DB:
             ADMIN_DB.execute("INSERT OR REPLACE INTO menu_settings(id, stickers) VALUES (1, ?)",
                              (int(action == "lic:stickers_on"),))
-        await license_panel(message)
-    elif action in {"lic:open", "lic:restrict"}:
-        requires_license = action == "lic:restrict"
-        license_codes.set_required(ADMIN_DB, requires_license)
-        if requires_license:
-            for user_id, user_state in list(context.application.user_data.items()):
-                if not user_has_license(user_id):
-                    clear_user_data(user_state)
-                    navigation.reset(user_id)
         await license_panel(message)
     elif action == "lic:add":
         state["enter_id"] = True
@@ -3968,7 +3976,7 @@ async def redeem_license(update, context, code):
     user_id = update.effective_user.id
     if update.message:
         await delete_secret_message(message)
-    if user_id in OWNER_IDS or user_id in ADDED_ADMINS:
+    if user_id == MAIN_OWNER_ID or user_id in ADDED_ADMINS:
         await message.reply_text("دسترسی فعلی تو دائمی است و نیازی به مصرف کد نیست.")
         return
     expiry = license_codes.redeem(ADMIN_DB, code, user_id)
@@ -4002,7 +4010,7 @@ async def activate_license(update, context):
         await update.message.reply_text("فقط آیدی عددی معتبر تلگرام را بفرست.")
         return
     user_id = int(value)
-    if user_id in OWNER_IDS:
+    if user_id == MAIN_OWNER_ID:
         await update.message.reply_text("این کاربر از قبل دسترسی ادمین اصلی دارد. آیدی دیگری بفرست.")
         return
     with ADMIN_DB:
@@ -10320,6 +10328,7 @@ if __name__ == "__main__":
     telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0])
     application = Application.builder().bot(telegram_bot).post_init(register_commands).build()
 
+    application.add_handler(TypeHandler(Update, license_gate), group=-2)
     application.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE & ~filters.StatusUpdate.ALL,
         navigation.like_message, block=False,
@@ -10433,7 +10442,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         operator_users_button,
-        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|requirelicense|resetlicense|back|confirm))$",
+        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|back|confirm))$",
     ))
     add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
@@ -10445,7 +10454,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         license_button,
-        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict|colors|theme_(?:original|primary|success|danger|plain)|stickers_on|stickers_off|sticker_set|sticker_reset)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
+        pattern=r"^(?:license_panel|lic:(?:add|list|create|colors|theme_(?:original|primary|success|danger|plain)|stickers_on|stickers_off|sticker_set|sticker_reset)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
     add(CallbackQueryHandler(ssh_host_key_button, pattern=r"^ssh_host:[a-f0-9]{16}$"))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
