@@ -3709,6 +3709,7 @@ async def license_panel(message):
         [InlineKeyboardButton("🔀 مدیریت پورت تانل", callback_data="pt_admin")],
         [InlineKeyboardButton("👥 فهرست کاربران", callback_data="operator:users"),
          InlineKeyboardButton("✉️ ارسال پیام", callback_data="operator:compose")],
+        [InlineKeyboardButton("👥 کاربران دارای لایسنس", callback_data="operator:licensed")],
         [InlineKeyboardButton("🎟 ساخت کد لایسنس", callback_data="lic:create")],
         [InlineKeyboardButton("➕ فعال‌سازی با آیدی", callback_data="lic:add"),
          InlineKeyboardButton("📋 لایسنس‌های فعال", callback_data="lic:list")],
@@ -3720,18 +3721,34 @@ async def license_panel(message):
 
 async def operator_users_list(message, state, page=0):
     offset = page * 8
-    rows = ADMIN_DB.execute("""
-        SELECT ids.user_id, u.display_name, u.username FROM (
-            SELECT user_id FROM bot_users UNION SELECT user_id FROM admins
-            UNION SELECT user_id FROM timed_licenses
-        ) ids LEFT JOIN bot_users u ON u.user_id = ids.user_id
-        ORDER BY u.seen_at DESC, ids.user_id LIMIT 9 OFFSET ?
-    """, (offset,)).fetchall()
+    title = "👥 کاربران ربات"
+    active = {}
+    if state.get("licensed_only"):
+        active = active_license_labels()
+        title = f"👥 کاربران دارای لایسنس فعال · {len(active)} نفر\nزمان انقضا به وقت تهران است."
+        ids = sorted(active, key=lambda uid: (active[uid], uid))
+        if offset >= len(ids):
+            page = offset = 0
+        rows = []
+        for uid in ids[offset:offset + 9]:
+            info = ADMIN_DB.execute(
+                "SELECT display_name, username FROM bot_users WHERE user_id = ?", (uid,)
+            ).fetchone()
+            rows.append((uid, *(info or (None, None))))
+    else:
+        rows = ADMIN_DB.execute("""
+            SELECT ids.user_id, u.display_name, u.username FROM (
+                SELECT user_id FROM bot_users UNION SELECT user_id FROM admins
+                UNION SELECT user_id FROM timed_licenses
+            ) ids LEFT JOIN bot_users u ON u.user_id = ids.user_id
+            ORDER BY u.seen_at DESC, ids.user_id LIMIT 9 OFFSET ?
+        """, (offset,)).fetchall()
     state.update(step="list", page=page, choices=[row[0] for row in rows[:8]])
     keyboard = []
     for index, (user_id, name, username) in enumerate(rows[:8]):
         label = ("@" + username) if username else name or "کاربر"
-        keyboard.append([(f"{label[:35]} · {user_id}", f"pick:{index}")])
+        validity = f" · {active[user_id]}" if active else ""
+        keyboard.append([(f"{label[:35]} · {user_id}{validity}", f"pick:{index}")])
     pages = []
     if page:
         pages.append(("⬅️ قبلی", f"page:{page - 1}"))
@@ -3741,7 +3758,7 @@ async def operator_users_list(message, state, page=0):
         keyboard.append(pages)
     keyboard.append([("✉️ ارسال با آیدی عددی", "compose"), ("بازگشت به مدیریت", "back")])
     await message.reply_text(
-        "👥 کاربران ربات\nبرای دیدن مشخصات، روی آیدی کاربر بزن." if rows else "هنوز کاربری در فهرست ثبت نشده.",
+        title + ("\nبرای دیدن مشخصات، روی آیدی کاربر بزن." if rows else "\nفهرست خالی است."),
         reply_markup=nonce_keyboard(state, keyboard, "op"),
     )
 
@@ -3762,7 +3779,8 @@ async def operator_user_profile(message, state, user_id):
     buttons = []
     if user_id != MAIN_OWNER_ID:
         if user_has_license(user_id):
-            text += "\nکاربر لایسنس معتبر دارد."
+            validity = active_license_labels().get(user_id, "فعال")
+            text += f"\nاعتبار لایسنس: {validity}"
         elif not user_has_access(user_id):
             text += "\nبرای ورود به لایسنس نیاز دارد."
     buttons.append([("✉️ ارسال پیام", "write"), ("⬅️ فهرست کاربران", "list")])
@@ -3792,7 +3810,8 @@ async def operator_users_button(update, context):
         clear(context)
         state = context.user_data["operator_users"] = {}
         action = action.removeprefix("operator:")
-    if action == "users":
+    if action in {"users", "licensed"}:
+        state["licensed_only"] = action == "licensed"
         await operator_users_list(message, state)
     elif action.startswith("page:") and state.get("step") == "list":
         await operator_users_list(message, state, int(action.split(":")[1]))
@@ -3851,10 +3870,16 @@ async def operator_users_text(update, context):
     )
 
 
-async def list_licenses(message, state, page=0):
+def active_license_labels():
     active = {user_id: license_expiry_label(expiry) for user_id, expiry in license_codes.list_active(ADMIN_DB)}
     active.update({user_id: "دائمی" for user_id in ADDED_ADMINS})
-    choices = [(user_id, f"{user_id} · {active[user_id]}") for user_id in sorted(active.keys() - {MAIN_OWNER_ID})]
+    active.pop(MAIN_OWNER_ID, None)
+    return active
+
+
+async def list_licenses(message, state, page=0):
+    active = active_license_labels()
+    choices = [(user_id, f"{user_id} · {active[user_id]}") for user_id in sorted(active)]
     state["choices"] = choices
     await show_cloud_picker(message, state, page, "لایسنس فعال را انتخاب کن.", "licp", "پنل مدیریت", "license_panel")
 
@@ -10442,7 +10467,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         operator_users_button,
-        pattern=r"^(?:operator:(?:users|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|back|confirm))$",
+        pattern=r"^(?:operator:(?:users|licensed|compose)|op:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|compose|write|list|back|confirm))$",
     ))
     add(CallbackQueryHandler(global_ip_button, pattern=r"^global_ip$"))
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
