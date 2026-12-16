@@ -275,12 +275,30 @@ def with_ip_entities(text, kwargs):
     return {**kwargs, "entities": MessageEntity.adjust_message_entities_to_utf_16(text, entities)}
 
 
-class NavigationBot(ExtBot):
-    __slots__ = ("can_navigate",)
+def themed_markup(markup, theme):
+    if not isinstance(markup, InlineKeyboardMarkup) or theme not in ("primary", "success", "danger", "plain"):
+        return markup
 
-    def __init__(self, token, can_navigate):
+    def apply(button):
+        data = button.to_dict()
+        if data.get("style") in ("danger", "success") or str(button.callback_data).startswith("lic:theme_"):
+            return button
+        if theme == "plain":
+            data.pop("style", None)
+        else:
+            data["style"] = theme
+        return InlineKeyboardButton.de_json(data, None)
+
+    return InlineKeyboardMarkup([[apply(button) for button in row] for row in markup.inline_keyboard])
+
+
+class NavigationBot(ExtBot):
+    __slots__ = ("can_navigate", "theme")
+
+    def __init__(self, token, can_navigate, theme=lambda: "original"):
         super().__init__(token)
         object.__setattr__(self, "can_navigate", can_navigate)
+        object.__setattr__(self, "theme", theme)
 
     def navigation_enabled(self, chat_id):
         return type(chat_id) is int and chat_id > 0 and self.can_navigate(chat_id)
@@ -289,7 +307,7 @@ class NavigationBot(ExtBot):
         enabled = self.navigation_enabled(chat_id)
         original = kwargs.get("reply_markup")
         if enabled:
-            kwargs["reply_markup"] = with_navigation(original)
+            kwargs["reply_markup"] = themed_markup(with_navigation(original), self.theme())
         result = await super().send_message(chat_id, text, **with_ip_entities(text, kwargs))
         if enabled:
             remember(chat_id, text, original, kwargs)
@@ -299,7 +317,7 @@ class NavigationBot(ExtBot):
         enabled = self.navigation_enabled(chat_id)
         original = kwargs.get("reply_markup")
         if enabled:
-            kwargs["reply_markup"] = with_navigation(original)
+            kwargs["reply_markup"] = themed_markup(with_navigation(original), self.theme())
         result = await super().edit_message_text(
             text, chat_id=chat_id, message_id=message_id, **with_ip_entities(text, kwargs),
         )
@@ -312,5 +330,5 @@ class NavigationBot(ExtBot):
             scope = CURRENT.get()
             if scope and scope.active and scope.chat_id == chat_id:
                 scope.candidate = None
-            kwargs["reply_markup"] = with_navigation(kwargs.get("reply_markup"))
+            kwargs["reply_markup"] = themed_markup(with_navigation(kwargs.get("reply_markup")), self.theme())
         return await super().send_document(chat_id, document, **kwargs)

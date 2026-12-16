@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, time as datetime_time
 from decimal import Decimal, InvalidOperation
 import hashlib
 from html import escape
@@ -419,6 +419,7 @@ def init_servers(db):
     config_publish.init(db)
     db.execute("CREATE TABLE IF NOT EXISTS menu_settings (id INTEGER PRIMARY KEY, stickers INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS menu_sticker (id INTEGER PRIMARY KEY, file_id TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS bot_preferences (id INTEGER PRIMARY KEY, theme TEXT NOT NULL, nightly INTEGER NOT NULL)")
     temporary_messages.init(db)
     editorial.init(db)
     replacement.init(db)
@@ -3595,6 +3596,50 @@ async def host_resources_button(update, context):
     )
 
 
+BUTTON_THEMES = {"original": "پیش‌فرض هرمس", "primary": "🔵 آبی", "success": "🟢 سبز",
+                 "danger": "🔴 قرمز", "plain": "بدون رنگ"}
+BACKUP_TIME = datetime_time(0, 0, tzinfo=ZoneInfo("Asia/Tehran"))
+
+
+def bot_preferences():
+    row = ADMIN_DB.execute("SELECT theme, nightly FROM bot_preferences WHERE id=1").fetchone()
+    if not row:
+        return "original", True
+    return (row[0] if row[0] in BUTTON_THEMES else "original"), bool(row[1])
+
+
+def save_preferences(*, theme=None, nightly=None):
+    current, enabled = bot_preferences()
+    with ADMIN_DB:
+        ADMIN_DB.execute("INSERT OR REPLACE INTO bot_preferences VALUES(1,?,?)",
+                         (theme or current, int(enabled if nightly is None else nightly)))
+
+
+async def nightly_backup(context):
+    owner = MAIN_OWNER_ID
+    if owner <= 0 or not bot_preferences()[1]:
+        return
+    password = secrets.token_urlsafe(24)
+    day = datetime.now(BACKUP_TIME.tzinfo).date().isoformat()
+    try:
+        rows = database_backup.snapshot(ADMIN_DB)
+        data = await asyncio.to_thread(database_backup.export_file, rows, SERVER_CIPHER, password)
+        if not bot_preferences()[1]:
+            return
+        await context.bot.send_document(
+            chat_id=owner, document=data, filename=f"hermes-{day}.tvps",
+            caption=f"🌙 پشتیبان شبانهٔ هرمس · {day} تهران\nرمز بازیابی\n<code>{password}</code>\n"
+                    "فایل و رمز را جداگانه در جای امن نگه دار.",
+            parse_mode="HTML", disable_notification=True, write_timeout=90,
+        )
+    except Exception as exc:
+        logging.warning("Nightly backup failed (%s)", type(exc).__name__)
+        try:
+            await context.bot.send_message(owner, "⚠️ تحویل پشتیبان شبانه تأیید نشد. اگر فایل نرسیده، از پنل مدیریت پشتیبان دستی بگیر.")
+        except TelegramError:
+            pass
+
+
 def stickers_enabled():
     row = ADMIN_DB.execute("SELECT stickers FROM menu_settings WHERE id=1").fetchone()
     return row is None or bool(row[0])
@@ -3626,6 +3671,7 @@ async def license_panel(message):
     )
     await message.reply_text(f"👑 پنل مدیریت ربات\nحالت دسترسی: {mode}", reply_markup=InlineKeyboardMarkup([
         [toggle],
+        [colored_button("🎨 رنگ دکمه‌ها", "lic:colors")],
         [colored_button("🤖 استیکر منو روشن است · خاموش کن", "lic:stickers_off") if stickers else
          colored_button("🤖 استیکر منو خاموش است · روشن کن", "lic:stickers_on")],
         [colored_button("🎨 تغییر استیکر", "lic:sticker_set"),
@@ -3815,6 +3861,22 @@ async def license_button(update, context):
     await query.answer()
     if action == "license_panel":
         await license_panel(message)
+    elif action == "lic:colors":
+        current, _ = bot_preferences()
+        rows = []
+        for theme, label in BUTTON_THEMES.items():
+            text = ("✅ " if current == theme else "") + label
+            target = f"lic:theme_{theme}"
+            rows.append([colored_button(text, target, theme) if theme in {"primary", "danger", "success"}
+                         else InlineKeyboardButton(text, callback_data=target)])
+        rows.append([InlineKeyboardButton("بازگشت", callback_data="license_panel")])
+        await message.reply_text("رنگ منوهای جدید همهٔ کاربران را انتخاب کن. رنگ هشدار و تأیید حفظ می‌شود.",
+                                 reply_markup=InlineKeyboardMarkup(rows))
+    elif action.startswith("lic:theme_"):
+        theme = action.removeprefix("lic:theme_")
+        if theme in BUTTON_THEMES:
+            save_preferences(theme=theme)
+            await license_panel(message)
     elif action == "lic:sticker_set":
         state["waiting_sticker"] = True
         await message.reply_text(
@@ -7726,8 +7788,13 @@ async def backup_button(update, context):
         return
 
     clear(context)
-    if action == "backup":
-        await message.reply_text("پشتیبان‌گیری و بازیابی دیتابیس", reply_markup=InlineKeyboardMarkup([
+    if action in {"backup", "db:night_on", "db:night_off"}:
+        if action != "backup":
+            save_preferences(nightly=action == "db:night_on")
+        _, enabled = bot_preferences()
+        await message.reply_text("پشتیبان‌گیری و بازیابی دیتابیس\nهر شب ساعت ۰۰:۰۰ تهران فایل و رمز با هم به چت خصوصی مالک ارسال می‌شوند.", reply_markup=InlineKeyboardMarkup([
+            [colored_button("🌙 بک‌اپ شبانه روشن است · خاموش کن", "db:night_off") if enabled else
+             colored_button("🌙 بک‌اپ شبانه خاموش است · روشن کن", "db:night_on")],
             [InlineKeyboardButton("⬇️ دریافت فایل پشتیبان", callback_data="db:export")],
             [InlineKeyboardButton("⬆️ بازیابی از فایل", callback_data="db:import")],
             [InlineKeyboardButton("بازگشت", callback_data="cancel")],
@@ -10250,7 +10317,7 @@ if __name__ == "__main__":
     OWNER_IDS = set(configured_owners)
     ADMIN_DB, ADDED_ADMINS = load_admins()
     SERVER_CIPHER = init_servers(ADMIN_DB)
-    telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access)
+    telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0])
     application = Application.builder().bot(telegram_bot).post_init(register_commands).build()
 
     application.add_handler(MessageHandler(
@@ -10342,7 +10409,7 @@ if __name__ == "__main__":
         pattern=r"^(?:vultr|vu:(?:key|new|list)|vp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|start|halt|reboot|delete|password|refresh|list|confirm))$",
     ))
     add(CallbackQueryHandler(
-        backup_button, pattern=r"^(?:backup|db:(?:export|import|apply:[a-f0-9]{16}))$",
+        backup_button, pattern=r"^(?:backup|db:(?:night_on|night_off|export|import|apply:[a-f0-9]{16}))$",
     ))
     add(CallbackQueryHandler(
         cloudflare_button,
@@ -10378,7 +10445,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         license_button,
-        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict|stickers_on|stickers_off|sticker_set|sticker_reset)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
+        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict|colors|theme_(?:original|primary|success|danger|plain)|stickers_on|stickers_off|sticker_set|sticker_reset)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
     add(CallbackQueryHandler(ssh_host_key_button, pattern=r"^ssh_host:[a-f0-9]{16}$"))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))
@@ -10386,6 +10453,7 @@ if __name__ == "__main__":
     add(MessageHandler(filters.Document.ALL, ssh_or_backup_document))
     add(MessageHandler(filters.TEXT, handle_text))
     application.add_error_handler(report_error)
+    application.job_queue.run_daily(nightly_backup, time=BACKUP_TIME, job_kwargs={"misfire_grace_time": 3600})
     application.job_queue.run_repeating(cleanup_messages_job, interval=10, first=5)
     application.job_queue.run_repeating(dns_rotation_job, interval=15, first=1)
     application.job_queue.run_repeating(host_monitor_job, interval=60, first=5)
