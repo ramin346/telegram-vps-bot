@@ -51,6 +51,7 @@ class Scope:
     state: dict
     candidate: Page | None = None
     active: bool = True
+    main_message_id: int | None = None
 
 
 def with_navigation(markup=None):
@@ -174,9 +175,11 @@ def track(callback, can_navigate, stickers_enabled=lambda: True, custom_sticker=
         try:
             query = update.callback_query
             markup = getattr(update.effective_message, "reply_markup", None)
-            if query and markup and query.data not in (BACK, MAIN):
+            if query and markup:
                 keys = {b.callback_data for row in markup.inline_keyboard for b in row}
-                if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys and stickers_enabled():
+                if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys:
+                    scope.main_message_id = getattr(update.effective_message, "message_id", None)
+                if scope.main_message_id is not None and query.data not in (BACK, MAIN) and stickers_enabled():
                     sticker = await show_sticker(context, chat.id, custom_sticker())
                     if sticker is not None:
                         context.job_queue.run_once(remove_sticker, 5, data=sticker)
@@ -311,6 +314,17 @@ class NavigationBot(ExtBot):
         result = await super().send_message(chat_id, text, **with_ip_entities(text, kwargs))
         if enabled:
             remember(chat_id, text, original, kwargs)
+            scope = CURRENT.get()
+            if scope and scope.active and scope.chat_id == chat_id and scope.main_message_id:
+                old_id, scope.main_message_id = scope.main_message_id, None
+                try:
+                    await self.delete_message(chat_id, old_id)
+                except TelegramError:
+                    # Telegram may reject deletion of older menus.
+                    try:
+                        await self.edit_message_reply_markup(chat_id=chat_id, message_id=old_id, reply_markup=None)
+                    except TelegramError:
+                        pass
         return result
 
     async def edit_message_text(self, text, chat_id=None, message_id=None, **kwargs):

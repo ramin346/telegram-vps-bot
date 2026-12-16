@@ -12,7 +12,7 @@ class MenuEffects(IsolatedAsyncioTestCase):
     def setUp(self):
         self.chat = SimpleNamespace(id=27, type="private")
         self.update = SimpleNamespace(effective_chat=self.chat, callback_query=SimpleNamespace(data="datacenters"),
-                                      effective_message=SimpleNamespace(reply_markup=bot.menu(False)))
+                                      effective_message=SimpleNamespace(message_id=42, reply_markup=bot.menu(False)))
         self.ctx = SimpleNamespace(bot=navigation.NavigationBot("123:dummy", lambda uid: True),
                                    user_data={}, bot_data={}, job_queue=Mock())
 
@@ -28,9 +28,10 @@ class MenuEffects(IsolatedAsyncioTestCase):
             await ctx.bot.send_message(27, "menu")
             events.append("done")
 
-        with patch.object(ExtBot, "send_sticker", side_effect=upload), patch.object(
+        with patch.object(ExtBot, "delete_message") as delete, patch.object(ExtBot, "send_sticker", side_effect=upload), patch.object(
                 ExtBot, "send_message", side_effect=lambda *a, **kw: events.append("menu")):
             await navigation.track(submenu, lambda uid: True)(self.update, self.ctx)
+        delete.assert_awaited_once_with(27, 42)
         self.assertEqual(events, ["sticker", "menu", "done"])
         job = self.ctx.job_queue.run_once.call_args
         self.assertEqual(job.args[1], 5)
@@ -47,6 +48,24 @@ class MenuEffects(IsolatedAsyncioTestCase):
             await handle(self.update, self.ctx)
             self.assertEqual(upload.await_count, 1)
             self.assertEqual(callback.await_count, 2)
+
+    async def test_main_menu_cleanup_without_stickers(self):
+        async def submenu(update, ctx):
+            await ctx.bot.send_message(27, "menu")
+            await ctx.bot.send_message(27, "details")
+
+        handle = navigation.track(submenu, lambda uid: True, lambda: False)
+        with patch.object(ExtBot, "delete_message", side_effect=BadRequest("old")) as delete, \
+                patch.object(ExtBot, "edit_message_reply_markup") as hide, \
+                patch.object(ExtBot, "send_message") as send:
+            send.side_effect = BadRequest("failed")
+            with self.assertRaises(BadRequest):
+                await handle(self.update, self.ctx)
+            delete.assert_not_awaited()
+            send.side_effect = None
+            await handle(self.update, self.ctx)
+            delete.assert_awaited_once_with(27, 42)
+            hide.assert_awaited_once_with(chat_id=27, message_id=42, reply_markup=None)
 
     async def test_reaction(self):
         msg = SimpleNamespace(chat=self.chat, from_user=SimpleNamespace(is_bot=False),
