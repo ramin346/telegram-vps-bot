@@ -27,6 +27,7 @@ import paramiko
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet, InvalidToken
 from telegram import (
+    BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, MenuButtonCommands,
     LinkPreviewOptions,
     CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
 )
@@ -547,12 +548,12 @@ def menu(owner):
 
 
 async def datacenters_button(update, context):
-    query = update.callback_query
-    await query.answer()
+    if update.callback_query:
+        await update.callback_query.answer()
     if not private_admin(update):
         return
     clear(context)
-    await query.message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
+    await update.effective_message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
         [colored_button("💤 سرورهای کم‌مصرف", "idle_servers")],
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
@@ -2574,6 +2575,38 @@ async def navigation_button(update, context):
     await query.message.reply_text(page.text, reply_markup=markup)
 
 
+async def servers_command(update, context):
+    if private_admin(update):
+        clear(context)
+        await show_server_folders(update, context)
+
+
+async def register_commands(application):
+    public = [
+        BotCommand("start", "🏠 شروع و نمایش منوی اصلی"),
+        BotCommand("servers", "🖥 سرورهای من"),
+        BotCommand("datacenters", "☁️ دیتاسنترها"),
+        BotCommand("ip", "🔎 جست‌وجوی سراسری IP"),
+        BotCommand("license", "🎟 ثبت لایسنس"),
+        BotCommand("cancel", "❌ لغو عملیات جاری"),
+        BotCommand("menu", "🏠 بازگشت به منوی اصلی"),
+    ]
+    owner = public + [
+        BotCommand("resources", "📊 منابع میزبان ربات"),
+        BotCommand("update", "🔄 به‌روزرسانی هرمس"),
+    ]
+    for scope, commands in ((BotCommandScopeAllPrivateChats(), public),
+                            (BotCommandScopeChat(MAIN_OWNER_ID), owner)):
+        try:
+            await application.bot.set_my_commands(commands, scope=scope)
+        except TelegramError as exc:
+            logging.warning("Telegram command registration failed for %s (%s)", scope.type, type(exc).__name__)
+    try:
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except TelegramError as exc:
+        logging.warning("Telegram menu registration failed (%s)", type(exc).__name__)
+
+
 async def start(update, context):
     if update.effective_chat.type == "private":
         user = update.effective_user
@@ -3500,8 +3533,8 @@ def host_resource_report():
 
 
 async def host_resources_button(update, context):
-    query = update.callback_query
-    await query.answer()
+    if update.callback_query:
+        await update.callback_query.answer()
     if not private_operator(update):
         return
     clear(context)
@@ -3509,7 +3542,7 @@ async def host_resources_button(update, context):
         report = await asyncio.to_thread(host_resource_report)
     except (OSError, KeyError, ValueError, ZeroDivisionError):
         report = "خواندن منابع میزبان ربات ناموفق بود."
-    await query.message.reply_text(
+    await update.effective_message.reply_text(
         report, reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("🔄 تازه‌سازی", callback_data="host_resources"),
         ]]),
@@ -9619,12 +9652,13 @@ async def search_gcore_profiles(profiles, *, address=None, term=""):
 
 
 async def global_ip_button(update, context):
-    await update.callback_query.answer()
+    if update.callback_query:
+        await update.callback_query.answer()
     if not private_admin(update):
         return
     clear(context)
     context.user_data["global_ip_input"] = True
-    await update.callback_query.message.reply_text("IPv4 یا IPv6 رو برای جست‌وجو در حساب‌های متصل بفرست.")
+    await update.effective_message.reply_text("IPv4 یا IPv6 رو برای جست‌وجو در حساب‌های متصل بفرست.")
 
 
 async def global_ip_text(update, context):
@@ -9987,7 +10021,7 @@ if __name__ == "__main__":
     ADMIN_DB, ADDED_ADMINS = load_admins()
     SERVER_CIPHER = init_servers(ADMIN_DB)
     telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access)
-    application = Application.builder().bot(telegram_bot).build()
+    application = Application.builder().bot(telegram_bot).post_init(register_commands).build()
 
     def add(handler):
         handler.callback = navigation.track(handler.callback, user_has_access)
@@ -10002,6 +10036,10 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(config_vote_button, pattern=r"^cfgvote:[01]$"))
     application.add_handler(CallbackQueryHandler(navigation_button, pattern=r"^nav:(?:back|main)$"))
     add(CommandHandler(["start", "menu"], start))
+    add(CommandHandler("servers", servers_command))
+    add(CommandHandler("datacenters", datacenters_button))
+    add(CommandHandler("ip", global_ip_button))
+    add(CommandHandler("resources", host_resources_button))
     add(CommandHandler("cancel", cancel))
     add(CommandHandler("update", update_command))
     add(CommandHandler("license", redeem_license_entry))
