@@ -416,6 +416,7 @@ def init_servers(db):
     cloud_saved.init(db)
     channel_configs.init(db)
     config_publish.init(db)
+    db.execute("CREATE TABLE IF NOT EXISTS menu_settings (id INTEGER PRIMARY KEY, stickers INTEGER NOT NULL)")
     editorial.init(db)
     replacement.init(db)
     dns_rotation.init(db)
@@ -3549,7 +3550,13 @@ async def host_resources_button(update, context):
     )
 
 
+def stickers_enabled():
+    row = ADMIN_DB.execute("SELECT stickers FROM menu_settings WHERE id=1").fetchone()
+    return row is None or bool(row[0])
+
+
 async def license_panel(message):
+    stickers = stickers_enabled()
     requires_license = license_codes.required(ADMIN_DB)
     mode = "فقط کاربران دارای لایسنس" if requires_license else "عمومی"
     toggle = (
@@ -3558,6 +3565,8 @@ async def license_panel(message):
     )
     await message.reply_text(f"👑 پنل مدیریت ربات\nحالت دسترسی: {mode}", reply_markup=InlineKeyboardMarkup([
         [toggle],
+        [colored_button("🤖 استیکر منو روشن است · خاموش کن", "lic:stickers_off") if stickers else
+         colored_button("🤖 استیکر منو خاموش است · روشن کن", "lic:stickers_on")],
         [InlineKeyboardButton("🔀 مدیریت پورت تانل", callback_data="pt_admin")],
         [InlineKeyboardButton("👥 فهرست کاربران", callback_data="operator:users"),
          InlineKeyboardButton("✉️ ارسال پیام", callback_data="operator:compose")],
@@ -3742,6 +3751,11 @@ async def license_button(update, context):
         state = context.user_data["license"] = {}
     await query.answer()
     if action == "license_panel":
+        await license_panel(message)
+    elif action in {"lic:stickers_on", "lic:stickers_off"}:
+        with ADMIN_DB:
+            ADMIN_DB.execute("INSERT OR REPLACE INTO menu_settings(id, stickers) VALUES (1, ?)",
+                             (int(action == "lic:stickers_on"),))
         await license_panel(message)
     elif action in {"lic:open", "lic:restrict"}:
         requires_license = action == "lic:restrict"
@@ -10029,7 +10043,7 @@ if __name__ == "__main__":
     ), group=-1)
 
     def add(handler):
-        handler.callback = navigation.track(handler.callback, user_has_access)
+        handler.callback = navigation.track(handler.callback, user_has_access, stickers_enabled)
         application.add_handler(handler)
 
     application.add_handler(CallbackQueryHandler(
@@ -10143,7 +10157,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(
         license_button,
-        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
+        pattern=r"^(?:license_panel|lic:(?:add|list|create|open|restrict|stickers_on|stickers_off)|licp:[a-f0-9]{16}:(?:(?:page|pick):[0-9]{1,8}|back|revoke))$",
     ))
     add(CallbackQueryHandler(ssh_host_key_button, pattern=r"^ssh_host:[a-f0-9]{16}$"))
     add(CallbackQueryHandler(ssh_auth_button, pattern=r"^sa:[a-f0-9]{16}:(?:password|upload|local)$"))

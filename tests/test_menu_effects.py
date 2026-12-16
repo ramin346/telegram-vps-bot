@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from telegram.error import BadRequest
 from telegram.ext import ExtBot
@@ -14,7 +14,7 @@ class MenuEffects(IsolatedAsyncioTestCase):
         self.update = SimpleNamespace(effective_chat=self.chat, callback_query=SimpleNamespace(data="datacenters"),
                                       effective_message=SimpleNamespace(reply_markup=bot.menu(False)))
         self.ctx = SimpleNamespace(bot=navigation.NavigationBot("123:dummy", lambda uid: True),
-                                   user_data={}, bot_data={})
+                                   user_data={}, bot_data={}, job_queue=Mock())
 
     async def test_order(self):
         events = []
@@ -31,7 +31,11 @@ class MenuEffects(IsolatedAsyncioTestCase):
         with patch.object(ExtBot, "send_sticker", side_effect=upload), patch.object(
                 ExtBot, "send_message", side_effect=lambda *a, **kw: events.append("menu")):
             await navigation.track(submenu, lambda uid: True)(self.update, self.ctx)
-        self.assertEqual(events, ["sticker", "menu", "delete", "done"])
+        self.assertEqual(events, ["sticker", "menu", "done"])
+        job = self.ctx.job_queue.run_once.call_args
+        self.assertEqual(job.args[1], 5)
+        await job.args[0](SimpleNamespace(job=SimpleNamespace(data=job.kwargs["data"])))
+        self.assertEqual(events, ["sticker", "menu", "done", "delete"])
         self.assertEqual(self.ctx.bot_data["menu_sticker"], "cached")
 
     async def test_submenu_and_failure(self):
@@ -52,3 +56,11 @@ class MenuEffects(IsolatedAsyncioTestCase):
         await navigation.like_message(SimpleNamespace(message=msg), self.ctx)
         self.assertEqual(msg.set_reaction.await_count, 1)
         self.assertEqual(msg.set_reaction.await_args.args, ("👍",))
+
+    async def test_disabled(self):
+        callback = AsyncMock()
+        with patch.object(ExtBot, "send_sticker") as upload:
+            await navigation.track(callback, lambda uid: True, lambda: False)(self.update, self.ctx)
+            upload.assert_not_called()
+            callback.assert_awaited_once()
+            self.ctx.job_queue.run_once.assert_not_called()

@@ -51,7 +51,6 @@ class Scope:
     state: dict
     candidate: Page | None = None
     active: bool = True
-    sticker: object | None = None
 
 
 def with_navigation(markup=None):
@@ -155,16 +154,14 @@ async def show_sticker(context, chat_id):
         return None
 
 
-async def remove_sticker(scope):
-    sticker, scope.sticker = scope.sticker, None
-    if sticker is not None:
-        try:
-            await sticker.delete(read_timeout=3, connect_timeout=3)
-        except TelegramError:
-            pass
+async def remove_sticker(context):
+    try:
+        await context.job.data.delete(read_timeout=3, connect_timeout=3)
+    except TelegramError:
+        pass
 
 
-def track(callback, can_navigate):
+def track(callback, can_navigate, stickers_enabled=lambda: True):
     @wraps(callback)
     async def wrapped(update, context):
         chat = update.effective_chat
@@ -177,13 +174,14 @@ def track(callback, can_navigate):
             markup = getattr(update.effective_message, "reply_markup", None)
             if query and markup and query.data not in (BACK, MAIN):
                 keys = {b.callback_data for row in markup.inline_keyboard for b in row}
-                if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys:
-                    scope.sticker = await show_sticker(context, chat.id)
+                if {"my_servers", "datacenters", "global_ip"} <= keys and query.data in keys and stickers_enabled():
+                    sticker = await show_sticker(context, chat.id)
+                    if sticker is not None:
+                        context.job_queue.run_once(remove_sticker, 5, data=sticker)
             return await callback(update, context)
         finally:
             scope.active = False
             CURRENT.reset(token)
-            await remove_sticker(scope)
             page = scope.candidate
             visit = HISTORY.get(chat.id)
             if page and page.state == scope.state:
@@ -292,9 +290,6 @@ class NavigationBot(ExtBot):
             kwargs["reply_markup"] = with_navigation(original)
         result = await super().send_message(chat_id, text, **with_ip_entities(text, kwargs))
         if enabled:
-            scope = CURRENT.get()
-            if scope and scope.chat_id == chat_id:
-                await remove_sticker(scope)
             remember(chat_id, text, original, kwargs)
         return result
 
@@ -307,9 +302,6 @@ class NavigationBot(ExtBot):
             text, chat_id=chat_id, message_id=message_id, **with_ip_entities(text, kwargs),
         )
         if enabled:
-            scope = CURRENT.get()
-            if scope and scope.chat_id == chat_id:
-                await remove_sticker(scope)
             remember(chat_id, text, original, kwargs)
         return result
 
