@@ -556,6 +556,7 @@ async def datacenters_button(update, context):
         return
     clear(context)
     await update.effective_message.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=InlineKeyboardMarkup([
+        [colored_button("📊 داشبورد جامع دیتاسنترها", "dashboard")],
         [colored_button("💤 سرورهای کم‌مصرف", "idle_servers")],
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
@@ -9478,10 +9479,140 @@ def inventory_ip_matches(address, values):
     return False
 
 
+def inventory_accounts(db, user_id):
+    cloud_accounts = [(key, None, display) for key, display, table in (
+        ("vultr", "Vultr", "vultr_accounts"),
+        ("cherry", "Cherry Servers", "cherry_accounts"), ("aws", "AWS", "aws_accounts"),
+        ("doprax", "Doprax", "doprax_accounts"), ("nocthost", "NoctHost", "nocthost_accounts"),
+        ("kamatera", "کاماترا · حساب قبلی", "kamatera_accounts"),
+    ) if db.execute(f"SELECT 1 FROM {table} WHERE user_id = ?", (user_id,)).fetchone()]
+    for key, display, table in (("hetzner", "هتزنر", "hetzner_projects"), ("kamatera", "کاماترا", "kamatera_profiles")):
+        cloud_accounts.extend((key, aid, f"{display} · {name[:60]}") for aid, name in db.execute(
+            f"SELECT id, name FROM {table} WHERE user_id = ?", (user_id,),
+        ))
+    cloud_accounts.extend(("linode", aid, f"Linode · {name}") for aid, name in linode_accounts(user_id))
+    return cloud_accounts
+
+
+DASHBOARD_BUSY = set()
+
+
+def server_state(row):
+    value = next((row.get(k) for k in ("power_status", "power", "status", "state")
+                  if row.get(k) not in (None, "")), None)
+    state = str(value).strip().lower().replace("-", "_").replace(" ", "_")
+    if state in {"on", "running", "powered_on", "poweredon", "active", "started", "online", "true"}:
+        return "on"
+    if state in {"off", "stopped", "powered_off", "poweredoff", "offline", "shutdown", "shutoff", "false"}:
+        return "off"
+    if state in {"error", "failed", "disconnected", "down", "unreachable", "crashed", "fault"}:
+        return "fault"
+    if state in {"starting", "stopping", "pending", "provisioning", "booting", "rebooting",
+                 "shutting_down", "migrating", "initializing", "creating", "resizing", "rebuilding"}:
+        return "changing"
+    return "unknown"
+
+
+def dashboard_text(results):
+    states = [s for provider, _, rows, _ in results if provider != "gcore" for s in rows]
+    failed = sum(bool(errors) for _, _, _, errors in results)
+    now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+    lines = ["📊 داشبورد دیتاسنترها", f"🕒 {now} تهران",
+             f"حساب‌های کامل {len(results)-failed} از {len(results)}",
+             f"🖥 سرورهای گزارش‌شده {len(states)}",
+             "🟢 روشن   ⚫ خاموش   🔴 خطا یا قطع",
+             "🟡 در حال تغییر   ⚪ نامشخص",
+             "وضعیت از پنل دیتاسنتر است. پینگ بررسی نشده."]
+    if failed:
+        lines.append("⚠️ گزارش ناقص است. آمار فقط شامل پاسخ‌های دریافت‌شده است.")
+
+    def counts(rows):
+        return "  ".join(f"{icon} {rows.count(key)}" for icon, key in zip(
+            "🟢⚫🔴🟡⚪", ("on", "off", "fault", "changing", "unknown")))
+
+    lines.insert(4, counts(states))
+    for provider, label, rows, errors in results:
+        lines.append("")
+        lines.append(" ".join(label.split())[:90])
+        if rows or not errors:
+            if provider == "gcore":
+                lines.append(f"🌐 هاست CDN · {len(rows)}")
+            else:
+                lines.append(f"{len(rows)} سرور  ·  {counts(rows)}")
+        if errors:
+            lines.append("⚠️ دریافت ناموفق" + (f" در {len(errors)} بخش" if rows else ""))
+    return "\n".join(lines)
+
+
+async def dashboard_report(uid):
+    accounts = inventory_accounts(ADMIN_DB, uid)
+    if mizbanertebat_token(uid):
+        accounts.append(("mizbanertebat", None, "میزبان ارتباط"))
+    accounts.extend(("gcore", aid, f"Gcore · {name}") for aid, name, _ in gcore_profiles(uid))
+    if not accounts:
+        return "هنوز حسابی متصل نکردی. از منوی دیتاسنترها یک حساب اضافه کن."
+    limit = asyncio.Semaphore(5)
+
+    async def load(provider, aid, label):
+        if provider == "gcore":
+            _, encrypted = gcore_profile(uid, aid)
+            resources = await gcore.resources(SERVER_CIPHER.decrypt(encrypted).decode())
+            return [None] * len(resources), []
+        if provider == "mizbanertebat":
+            rows = await mizbanertebat.servers(SERVER_CIPHER.decrypt(mizbanertebat_token(uid)).decode())
+            return [server_state(row) for row in rows], []
+        return await inventory_datacenter(provider, aid, label, uid, None)
+
+    async def scan(provider, aid, label):
+        async with limit:
+            try:
+                rows, errors = await asyncio.wait_for(load(provider, aid, label), timeout=75)
+            except Exception as exc:
+                logging.warning("Dashboard %s failed (%s)", provider, type(exc).__name__)
+                rows, errors = [], [label]
+            return provider, label, rows, errors
+
+    return dashboard_text(await asyncio.gather(*(scan(*account) for account in accounts)))
+
+
+async def dashboard_button(update, context):
+    query = update.callback_query
+    if not private_admin(update):
+        await query.answer()
+        return
+    uid = update.effective_user.id
+    if uid in DASHBOARD_BUSY:
+        await query.answer("گزارش در حال آماده شدن است.")
+        return
+    await query.answer()
+    clear(context)
+    DASHBOARD_BUSY.add(uid)
+
+    async def send():
+        try:
+            report = await dashboard_report(uid)
+            if not user_has_access(uid):
+                return
+            markup = InlineKeyboardMarkup([[colored_button("🔄 تازه‌سازی", "dashboard"),
+                                           colored_button("☁️ دیتاسنترها", "datacenters")]])
+            while len(report) > 3500:
+                part = report.rfind("\n\n", 0, 3500)
+                await context.bot.send_message(uid, report[:part])
+                report = report[part+2:]
+            await context.bot.send_message(uid, report, reply_markup=markup)
+        finally:
+            DASHBOARD_BUSY.discard(uid)
+
+    try:
+        await query.message.reply_text("📡 در حال دریافت وضعیت حساب‌های متصل…")
+    finally:
+        context.application.create_task(send())
+
+
 async def inventory_scan(label, scan):
     try:
         return await asyncio.wait_for(scan(), timeout=70), []
-    except (TimeoutError, InvalidToken, KeyError, ValueError, TypeError, AttributeError,
+    except (asyncio.TimeoutError, TimeoutError, InvalidToken, KeyError, ValueError, TypeError, AttributeError,
             kamatera.APIError, hetzner.APIError, linode.APIError, vultr.APIError, cherry.APIError,
             aws_ec2.APIError, doprax.APIError, nocthost.APIError, cloudflare.APIError, pasarguard.PanelError):
         return [], [label]
@@ -9500,6 +9631,9 @@ async def inventory_children(items, scan):
 
 
 def inventory_server_lines(label, rows, address, addresses):
+    # None requests power states only, without filtering the inventory by IP.
+    if address is None:
+        return [server_state(row) for row in rows]
     return [f"{label} · {str(row.get('name') or row.get('label') or row.get('hostname') or row.get('id') or '—')[:100]}"
             f" · {row.get('status') or row.get('power') or '—'}"
             for row in rows if inventory_ip_matches(address, addresses(row))]
@@ -9530,10 +9664,13 @@ async def inventory_datacenter(provider, account_id, label, user_id, address):
             batch, more = await doprax.instances(token, page)
             signature = tuple(row[0] for row in batch)
             if signature in seen or not batch:
-                return rows, [label] if more else []
+                return rows, [label] if more or signature in seen else []
             seen.add(signature)
-            rows.extend(f"{label} · {name[:100]} · {status}" for _, name, status, ip in batch
-                        if inventory_ip_matches(address, [ip]))
+            if address is None:
+                rows.extend(server_state({"status": status}) for _, _, status, _ in batch)
+            else:
+                rows.extend(f"{label} · {name[:100]} · {status}" for _, name, status, ip in batch
+                            if inventory_ip_matches(address, [ip]))
             if not more:
                 return rows, []
             page += 1
@@ -9562,6 +9699,8 @@ async def inventory_datacenter(provider, account_id, label, user_id, address):
     if provider == "kamatera":
         token = await kamatera_token(user_id, account_id)
         rows = await kamatera.list_servers(token)
+        if address is None:
+            return [server_state(row) for row in rows], []
 
         async def scan(row):
             detail = await kamatera.server_details(token, row["id"])
@@ -9577,6 +9716,8 @@ async def inventory_datacenter(provider, account_id, label, user_id, address):
         matches = inventory_server_lines(label, rows, address, lambda row: [
             ((row.get("public_net") or {}).get(key) or {}).get("ip") for key in ("ipv4", "ipv6")
         ])
+        if address is None:
+            return matches, []
         floating, errors = await inventory_scan(f"{label} · IP شناور", lambda: hetzner.catalog(token, "floating_ips"))
         matches.extend(f"{label} · IP شناور · سرور {row.get('server') or '—'}" for row in floating
                        if inventory_ip_matches(address, [row.get("ip")]))
@@ -9721,17 +9862,7 @@ async def global_ip_text(update, context):
     saved = [server_label(host, port, username) for host, port, username in db.execute(
         "SELECT host, port, username FROM servers WHERE user_id = ?", (user_id,),
     ) if inventory_ip_matches(address, [host])]
-    cloud_accounts = [(key, None, display) for key, display, table in (
-        ("vultr", "Vultr", "vultr_accounts"),
-        ("cherry", "Cherry Servers", "cherry_accounts"), ("aws", "AWS", "aws_accounts"),
-        ("doprax", "Doprax", "doprax_accounts"), ("nocthost", "NoctHost", "nocthost_accounts"),
-        ("kamatera", "کاماترا · حساب قبلی", "kamatera_accounts"),
-    ) if db.execute(f"SELECT 1 FROM {table} WHERE user_id = ?", (user_id,)).fetchone()]
-    for key, display, table in (("hetzner", "هتزنر", "hetzner_projects"), ("kamatera", "کاماترا", "kamatera_profiles")):
-        cloud_accounts.extend((key, aid, f"{display} · {name[:60]}") for aid, name in db.execute(
-            f"SELECT id, name FROM {table} WHERE user_id = ?", (user_id,),
-        ))
-    cloud_accounts.extend(("linode", aid, f"Linode · {name}") for aid, name in linode_accounts(user_id))
+    cloud_accounts = inventory_accounts(db, user_id)
     dns_accounts = db.execute("SELECT id, name FROM cloudflare_profiles WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
     if db.execute("SELECT 1 FROM cloudflare_accounts WHERE user_id = ?", (user_id,)).fetchone():
         dns_accounts.insert(0, (None, "پیش‌فرض"))
@@ -10112,6 +10243,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(publish_button, pattern=r"^publish:(?:menu|[12]:(?:menu|group|single|destination|hours|count|name|header|footer|ping|start|stop|now))$"))
     add(CallbackQueryHandler(collector_button, pattern=r"^collect:(?:menu|sources|add|time|file|text|set:(?:0|1|3|6|12|24)|remove:[a-z0-9_]{4,32})$"))
     add(CallbackQueryHandler(config_rename_button, pattern=r"^config_rename$"))
+    add(CallbackQueryHandler(dashboard_button, pattern=r"^dashboard$"))
     add(CallbackQueryHandler(idle_servers_button, pattern=r"^idle_servers$"))
     add(CallbackQueryHandler(datacenters_button, pattern=r"^datacenters$"))
     add(CallbackQueryHandler(

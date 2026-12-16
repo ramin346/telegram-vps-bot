@@ -9,10 +9,10 @@ class APIError(Exception):
     pass
 
 
-async def check_token(token):
+async def _get(token, path):
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-            response = await client.get(f"{API_BASE}/me", headers={
+            response = await client.get(f"{API_BASE}/{path}", headers={
                 "Authorization": f"Bearer {token}", "Accept": "application/json",
             })
     except httpx.RequestError:
@@ -27,5 +27,23 @@ async def check_token(token):
         data = response.json()
     except ValueError:
         raise APIError("پاسخ API میزبان ارتباط JSON معتبر نبود.") from None
+    return data
+
+
+async def check_token(token):
+    data = await _get(token, "me")
     if not isinstance(data, dict) or not data or data.get("error") or data.get("success") is False:
         raise APIError("API میزبان ارتباط اطلاعات حساب را تأیید نکرد.")
+
+
+async def servers(token):
+    data = await _get(token, "servers")
+    if isinstance(data, dict):
+        if data.get("error") or data.get("success") is False:
+            raise APIError()
+        data = data.get("servers", data.get("data"))
+        if isinstance(data, dict):
+            data = data.get("servers")
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise APIError()
+    return data
