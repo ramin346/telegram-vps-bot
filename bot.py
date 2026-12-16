@@ -5498,10 +5498,13 @@ async def show_disconnected_nodes(message, state, panel, page=0):
     state.update(nonce=nonce, page=page, visible={
         node["id"]: (node["name"], node["address"]) for node in nodes[offset:offset + size]
     })
-    for node in nodes[offset:offset + size]:
+    visible = nodes[offset:offset + size]
+    networks = await host_checks.node_networks([node["address"] for node in visible])
+    for node in visible:
         node_id = node["id"]
         await message.reply_text(
             f"{node['name'][:256]}\nآدرس: {node['address'][:256]}\n"
+            f"🏢 دیتاسنتر / شبکهٔ IP: {networks[node['address']]}\n"
             f"وضعیت: {PANEL_DISCONNECTED_STATES[node['status']]}",
             reply_markup=InlineKeyboardMarkup([[
                 colored_button("🔄 اتصال مجدد", f"pn:{nonce}:reconnect:{node_id}"),

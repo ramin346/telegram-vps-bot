@@ -139,3 +139,47 @@ async def ip_information(host):
     async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
         data = await asyncio.gather(*(ip_metadata(client, ip) for ip in public))
     return list(zip(public, data))
+
+
+def network_label(info):
+    connection = info.get("connection")
+    if not isinstance(connection, dict):
+        return "نامشخص"
+    name = connection.get("org") or connection.get("isp") or connection.get("domain")
+    if not isinstance(name, str) or not name.strip():
+        return "نامشخص"
+    name = " ".join(name.split())[:80]
+    asn = str(connection.get("asn") or "")
+    return f"{name} (AS{asn})" if asn.isdigit() and len(asn) <= 10 else name
+
+
+async def node_networks(addresses):
+    """Resolve only the visible page, sharing IP lookups across aliases."""
+    if not addresses:
+        return {}
+
+    async def resolve(value):
+        try:
+            host = value.strip().removesuffix("/32").removesuffix("/128")
+            if host.startswith("["):
+                host = host[1:].split("]", 1)[0]
+            elif host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
+                host = host.rsplit(":", 1)[0]
+            return (await asyncio.wait_for(public_ips(parse_host(host)), 2))[:3]
+        except (CheckError, ValueError, OSError, asyncio.TimeoutError):
+            return []
+
+    hosts = list(dict.fromkeys(addresses))
+    resolved = await asyncio.gather(*(resolve(host) for host in hosts))
+    ips = sorted({ip for group in resolved for ip in group})
+    labels = {}
+    if ips:
+        async with httpx.AsyncClient(timeout=3, follow_redirects=False) as client:
+            async def lookup(ip):
+                try:
+                    return network_label(await asyncio.wait_for(ip_metadata(client, ip), 4))
+                except (asyncio.TimeoutError, CheckError, httpx.HTTPError, ValueError, OSError):
+                    return "نامشخص"
+            labels = dict(zip(ips, await asyncio.gather(*(lookup(ip) for ip in ips))))
+    return {host: " / ".join(dict.fromkeys(labels[ip] for ip in group)) or "نامشخص"
+            for host, group in zip(hosts, resolved)}
