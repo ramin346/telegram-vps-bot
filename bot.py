@@ -52,6 +52,7 @@ import hetzner
 import gcore
 import hetzner_floating_ssh
 import host_checks
+import hermes_downloader
 import host_monitor
 import kamatera
 import linode
@@ -591,6 +592,7 @@ def menu(owner):
     rows.append([colored_button("🔍 جمع‌آوری کانفیگ", "collect:menu")])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
+        rows.append([colored_button("📥 دانلود منیجر", "dl:menu")])
         rows.append([colored_button("🧩 نصب Sudoku", "sudoku_install")])
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
@@ -2685,6 +2687,7 @@ async def register_commands(application):
         BotCommand("menu", "🏠 بازگشت به منوی اصلی"),
     ]
     owner = public + [
+        BotCommand("downloads", "📥 دانلود منیجر"),
         BotCommand("resources", "📊 منابع میزبان ربات"),
         BotCommand("update", "🔄 به‌روزرسانی هرمس"),
     ]
@@ -10074,6 +10077,42 @@ async def global_ip_text(update, context):
         await message.reply_text("\n".join(lines[index:index + 10]), reply_markup=buttons)
 
 
+async def downloader_button(update, context):
+    query = update.callback_query
+    if query:
+        await query.answer()
+    if not private_operator(update):
+        return
+    clear(context)
+    manager = context.bot_data.get("downloader")
+    if not manager:
+        await update.effective_message.reply_text("دانلود منیجر در دسترس نیست. فضای دیسک و مجوز پوشه را بررسی کن.")
+    elif query:
+        await manager.action(query)
+    else:
+        await manager.menu(update.effective_message)
+
+
+async def start_services(application):
+    await register_commands(application)
+    try:
+        manager = hermes_downloader.Downloader(
+            Path.home() / ".local/share/telegram-vps-bot/downloads",
+            SERVER_CIPHER, application.bot, MAIN_OWNER_ID, local=LOCAL_TELEGRAM,
+            base=os.getenv("HERMES_DOWNLOAD_BASE", ""),
+        )
+        await manager.start()
+        application.bot_data["downloader"] = manager
+    except Exception as exc:
+        logging.warning("Downloader startup failed (%s)", type(exc).__name__)
+
+
+async def stop_services(application):
+    manager = application.bot_data.get("downloader")
+    if manager:
+        await manager.close()
+
+
 async def handle_text(update, context):
     state = context.user_data
     message = update.message
@@ -10085,6 +10124,23 @@ async def handle_text(update, context):
         await redeem_license(update, context, message.text)
         return
     if not private_admin(update):
+        return
+    if not state and private_operator(update) and re.fullmatch(r"https?://\S+", message.text.strip(), re.I):
+        manager = context.bot_data.get("downloader")
+        if not manager:
+            await message.reply_text("دانلود منیجر در دسترس نیست.")
+            return
+        await delete_secret_message(message)
+        try:
+            job = manager.enqueue(message.text.strip())
+        except hermes_downloader.Rejected as exc:
+            await message.reply_text(str(exc))
+            return
+        text, keyboard = manager.view(job)
+        sent = await message.reply_text(text, reply_markup=keyboard, protect_content=True)
+        if not job.message and job.key in manager.jobs:
+            job.message = sent.message_id
+            manager.save(job)
         return
     if private_operator(update) and state.get("ssh_host_change", {}).get("waiting"):
         await ssh_host_key_text(update, context)
@@ -10357,8 +10413,13 @@ if __name__ == "__main__":
     OWNER_IDS = set(configured_owners)
     ADMIN_DB, ADDED_ADMINS = load_admins()
     SERVER_CIPHER = init_servers(ADMIN_DB)
-    telegram_bot = navigation.NavigationBot(os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0])
-    application = Application.builder().bot(telegram_bot).post_init(register_commands).build()
+    LOCAL_TELEGRAM = os.getenv("HERMES_LOCAL_TELEGRAM") == "1"
+    api = hermes_downloader.LOCAL_API
+    options = dict(base_url=api + "/bot", base_file_url=api + "/file/bot", local_mode=True) if LOCAL_TELEGRAM else {}
+    telegram_bot = navigation.NavigationBot(
+        os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0], **options,
+    )
+    application = Application.builder().bot(telegram_bot).post_init(start_services).post_stop(stop_services).build()
 
     application.add_handler(TypeHandler(Update, license_gate), group=-2)
     application.add_handler(MessageHandler(
@@ -10370,6 +10431,10 @@ if __name__ == "__main__":
         handler.callback = navigation.track(handler.callback, user_has_access, stickers_enabled, custom_sticker)
         application.add_handler(handler)
 
+    add(CommandHandler("downloads", downloader_button))
+    add(CallbackQueryHandler(downloader_button, pattern=(
+        r"^dl:(?:menu|page:[0-9]|(?:pause|resume|cancel|delete|info|link|send):[a-f0-9]{20})\Z"
+    )))
     application.add_handler(CallbackQueryHandler(
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",
     ))

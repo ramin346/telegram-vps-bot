@@ -298,8 +298,8 @@ def themed_markup(markup, theme):
 class NavigationBot(ExtBot):
     __slots__ = ("can_navigate", "theme")
 
-    def __init__(self, token, can_navigate, theme=lambda: "original"):
-        super().__init__(token)
+    def __init__(self, token, can_navigate, theme=lambda: "original", **kwargs):
+        super().__init__(token, **kwargs)
         object.__setattr__(self, "can_navigate", can_navigate)
         object.__setattr__(self, "theme", theme)
 

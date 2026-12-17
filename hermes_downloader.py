@@ -1,0 +1,524 @@
+"""Owner-only direct HTTP downloads. Never execute or unpack downloaded content."""
+import asyncio
+import base64
+import json
+import math
+import logging
+import os
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import time
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from ipaddress import ip_address, ip_network
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+from cryptography.fernet import InvalidToken
+from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
+from telegram.error import TelegramError
+from yarl import URL
+
+DAY = 86400
+LIMIT = 20 * 1024**3
+RESERVE = 512 * 1024**2
+STATES = dict(queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
+              sending="در حال ارسال", done="تکمیل شد")
+TYPES = {
+    "mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm",
+    "mov": "video/quicktime", "avi": "video/x-msvideo", "m4v": "video/x-m4v",
+    "mp3": "audio/mpeg", "flac": "audio/flac", "ogg": "audio/ogg", "wav": "audio/wav",
+    "m4a": "audio/mp4", "aac": "audio/aac", "jpg": "image/jpeg", "png": "image/png",
+    "webp": "image/webp", "gif": "image/gif", "pdf": "application/pdf",
+    "txt": "text/plain", "srt": "application/x-subrip", "vtt": "text/vtt",
+}
+LOCAL_API = "http://127.0.0.1:8081"
+
+
+class Rejected(Exception):
+    pass
+
+
+def public_ip(address):
+    ip = ip_address(address)
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback
+            or ip.is_link_local or str(ip) == "168.63.129.16"
+            or (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
+                                    or ip in ip_network("64:ff9b::/96")))):
+        raise Rejected("اتصال به آدرس داخلی یا رزروشده مجاز نیست.")
+
+
+def public_socket(info):
+    # Check the actual connection address too, including literal IPs that bypass DNS.
+    family, kind, proto, _, address = info
+    public_ip(address[0])
+    return socket.socket(family, kind, proto)
+
+
+class PublicResolver(aiohttp.ThreadedResolver):
+    async def resolve(self, *args, **kwargs):
+        records = await super().resolve(*args, **kwargs)
+        for record in records:
+            public_ip(record["host"])
+        return records
+
+
+def checked(raw):
+    if not raw.isascii():
+        # Encode Unicode path components without rewriting already signed query bytes.
+        from urllib.parse import quote
+        raw = quote(raw, safe=":/?&=+%#@!$'()*,;[]~")
+    if len(raw) > 8192 or re.search(r"[\s\\\x00-\x1f\x7f]", raw):
+        raise Rejected("لینک نامعتبر است.")
+    try:
+        url = URL(raw, encoded=True)
+        if (url.scheme in ("https", "http") and url.raw_host and url.user is None
+                and url.password is None and url.port in (80, 443)
+                and "%" not in url.raw_host and url.raw_host.isascii()):
+            host = url.raw_host.lower().rstrip(".")
+            if host == "localhost" or host.endswith((".local", ".localhost", ".internal")):
+                raise Rejected("نام میزبان داخلی مجاز نیست.")
+            try:
+                address = ip_address(host)
+            except ValueError:
+                if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", host):
+                    raise Rejected("نشانی عددی داخلی یا نامعتبر است.")
+            else:
+                public_ip(address)
+            return url.with_fragment(None)
+    except (ValueError, UnicodeError):
+        pass
+    raise Rejected("فقط لینک مستقیم عمومی HTTP یا HTTPS روی پورت ۸۰ یا ۴۴۳ مجاز است.")
+
+
+def filename(response):
+    disposition = response.content_disposition
+    name = (disposition.filename if disposition else None) or response.url.name
+    ext = Path(name).suffix.lower().lstrip(".")
+    mime = response.content_type.lower()
+    if mime in ("text/html", "application/xhtml+xml", "application/javascript", "image/svg+xml"):
+        raise Rejected("این لینک صفحهٔ وب یا محتوای فعال است.")
+    if not ext or ext in ("php", "aspx"):
+        ext = next((k for k, v in TYPES.items() if v == mime), "")
+    if ext == "jpeg":
+        ext = "jpg"
+    if ext not in TYPES and not (os.getenv("HERMES_CLAM") == "1" and ext in ("zip", "7z", "rar", "gz")):
+        raise Rejected("نوع فایل مجاز یا قابل تشخیص نیست.")
+    stem = re.sub(r"[^\w -]", "_", Path(name).stem)[:48].strip()
+    return (stem or "file") + "." + ext
+
+
+def inspect_header(data, ext):
+    signatures = {
+        "mp4": b"ftyp", "m4v": b"ftyp", "m4a": b"ftyp", "mov": b"ftyp",
+        "mkv": b"\x1aE\xdf\xa3", "webm": b"\x1aE\xdf\xa3", "pdf": b"%PDF-",
+        "png": b"\x89PNG\r\n\x1a\n", "jpg": b"\xff\xd8\xff", "gif": b"GIF8",
+        "flac": b"fLaC", "ogg": b"OggS", "wav": b"WAVE", "avi": b"AVI ", "webp": b"WEBP",
+        "mp3": (b"ID3", b"\xff"), "aac": (b"ID3", b"\xff"),
+        "zip": b"PK", "gz": b"\x1f\x8b", "7z": b"7z\xbc\xaf", "rar": b"Rar!",
+    }
+    offset = 4 if ext in ("mp4", "m4v", "m4a", "mov") else 8 if ext in ("wav", "avi", "webp") else 0
+    if (not data or data.lstrip().lower().startswith((b"mz", b"\x7felf", b"#!", b"<html", b"<!doctype", b"<script"))
+            or b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in data
+            or (ext in signatures and not data[offset:].startswith(signatures[ext]))
+            or (ext not in signatures and b"\0" in data)):
+        raise Rejected("محتوای مشکوک یا ناسازگار با نوع فایل رد شد.")
+
+
+def size(n):
+    for unit in ("بایت", "کیلوبایت", "مگابایت", "گیگابایت"):
+        if n < 1024 or unit == "گیگابایت":
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+
+@dataclass
+class Job:
+    key: str
+    source: str
+    expires: float
+    state: str = "queue"
+    name: str = "فایل"
+    total: int = 0
+    validator: str = ""
+    note: str = ""
+    message: int = 0
+
+
+def button(label, action):
+    return Button(label, callback_data="dl:" + action)
+
+
+class Downloader:
+    def __init__(self, root, cipher, bot, owner, local=False, base=""):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.bot, self.owner, self.cipher = bot, owner, cipher
+        self.local, self.base = local, base.rstrip("/")
+        self.db = sqlite3.connect(self.root / "queue.sqlite")
+        self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT)")
+        self.jobs, self.tasks, self.rates = {}, {}, {}
+        self.runner = self.loop = None
+        for (raw,) in self.db.execute("SELECT payload FROM jobs"):
+            j = Job(**json.loads(raw))
+            if j.state == "running":
+                j.state = "queue"
+            elif j.state == "sending":
+                j.state, j.note = "done", "ارسال قطع شد؛ دوباره ارسال کن."
+            self.jobs[j.key] = j
+        self.expire()
+
+    def path(self, j):
+        return self.root / j.key
+
+    def save(self, j):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?)", (j.key, json.dumps(asdict(j))))
+        self.jobs[j.key] = j
+
+    def enqueue(self, raw):
+        checked(raw)
+        if len(self.jobs) >= 50:
+            raise Rejected("صف پر است. چند فایل را حذف کن.")
+        j = Job(secrets.token_hex(10), self.cipher.encrypt(raw.encode()).decode(), time.time() + DAY)
+        self.save(j)
+        return j
+
+    def remove(self, j):
+        self.path(j).unlink(missing_ok=True)
+        with self.db:
+            self.db.execute("DELETE FROM jobs WHERE id=?", (j.key,))
+        self.jobs.pop(j.key, None)
+        self.rates.pop(j.key, None)
+
+    def expire(self):
+        for j in list(self.jobs.values()):
+            if j.expires <= time.time() and j.key not in self.tasks:
+                self.remove(j)
+
+    async def start(self):
+        if self.base:
+            try:
+                url = checked(self.base)
+                if url.scheme != "https" or url.query_string or url.fragment:
+                    raise ValueError
+                app = web.Application()
+                app.router.add_get("/hermes/{token}", self.serve)
+                self.runner = web.AppRunner(app, access_log=None)
+                await self.runner.setup()
+                await web.TCPSite(self.runner, "127.0.0.1", 8791).start()
+            except (ValueError, OSError, Rejected):
+                self.base = ""
+                logging.warning("Hermes private download listener unavailable")
+        self.loop = asyncio.create_task(self.schedule())
+
+    async def close(self):
+        pending = [t for t in [self.loop, *self.tasks.values()] if t]
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if self.runner:
+            await self.runner.cleanup()
+        self.db.close()
+
+    def link(self, j):
+        token = self.cipher.encrypt(("hermes:" + j.key).encode()).decode()
+        return self.base + "/hermes/" + token
+
+    async def serve(self, request):
+        try:
+            token = request.match_info["token"].encode()
+            if len(token) > 256 or base64.urlsafe_b64encode(base64.urlsafe_b64decode(token)) != token:
+                raise ValueError
+            value = self.cipher.decrypt(token, ttl=3600).decode()
+            if not re.fullmatch("hermes:[a-f0-9]{20}", value):
+                raise ValueError
+            j = self.jobs[value[7:]]
+            if j.state != "done" or j.expires <= time.time():
+                raise ValueError
+        except (ValueError, InvalidToken, KeyError):
+            raise web.HTTPNotFound() from None
+        from urllib.parse import quote
+        return web.FileResponse(self.path(j), headers={
+            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(j.name),
+            "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+        })
+
+    async def schedule(self):
+        while True:
+            try:
+                self.expire()
+                for j in list(self.jobs.values()):
+                    if len(self.tasks) >= 2:
+                        break
+                    if j.state == "queue" and j.key not in self.tasks:
+                        self.tasks[j.key] = asyncio.create_task(self.run(j))
+            except Exception as exc:
+                logging.warning("Downloader queue: %s", type(exc).__name__)
+            await asyncio.sleep(1)
+
+    async def fetch(self, j, session):
+        url = checked(self.cipher.decrypt(j.source.encode()).decode())
+        path = self.path(j)
+        offset = path.stat().st_size if path.exists() and j.validator else 0
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers.update({"Range": f"bytes={offset}-", "If-Range": j.validator})
+        for _ in range(6):
+            async with session.get(url, headers=headers, allow_redirects=False) as r:
+                if r.status in (301, 302, 303, 307, 308):
+                    dest = checked(str(url.join(URL(r.headers.get("Location", ""), encoded=True))))
+                    if url.scheme == "https" and dest.scheme != "https":
+                        raise Rejected("تغییر مسیر ناامن بود.")
+                    url = dest
+                    continue
+                if r.status in (401, 403, 410):
+                    raise Rejected("دسترسی رد شد یا لینک منقضی شده. لینک تازه بفرست.")
+                if r.status == 416 and offset:
+                    j.validator = ""
+                    return await self.fetch(j, session)
+                if r.status not in (200, 206):
+                    raise Rejected(f"خطای سرور دانلود ({r.status})")
+                if r.headers.get("Content-Encoding", "identity") != "identity":
+                    raise Rejected("فشرده‌سازی انتقال پشتیبانی نمی‌شود.")
+                validator = r.headers.get("ETag", "")
+                if not validator or validator.startswith("W/"):
+                    validator = r.headers.get("Last-Modified", "")
+                if r.status == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+                    if (not offset or not match or int(match[1]) != offset or int(match[2])+1 != int(match[3])
+                            or (validator and validator != j.validator)):
+                        j.validator = ""
+                        raise Rejected("ادامهٔ فایل معتبر نیست. دوباره تلاش کن.")
+                    total = int(match[3])
+                else:
+                    offset, total = 0, r.content_length or 0
+                name = filename(r)
+                if total > LIMIT or total - offset > shutil.disk_usage(self.root).free - RESERVE:
+                    raise Rejected("فضای کافی نیست یا حجم بیشتر از ۲۰ گیگابایت است.")
+                with path.open("ab" if offset else "wb") as out:
+                    j.name, j.total, j.validator = name, total, validator
+                    self.save(j)
+                    start = time.monotonic()
+                    count = offset
+                    if not offset:
+                        first = await r.content.read(4096)
+                        while len(first) < 64 and not r.content.at_eof():
+                            first += await r.content.read(4096)
+                        inspect_header(first, name.rsplit(".", 1)[1])
+                        out.write(first)
+                        count += len(first)
+                    async for chunk in r.content.iter_chunked(256 * 1024):
+                        count += len(chunk)
+                        if count > LIMIT or shutil.disk_usage(self.root).free < RESERVE:
+                            raise Rejected("سقف حجم یا فضای آزاد سرور کافی نیست.")
+                        out.write(chunk)
+                        elapsed = time.monotonic() - start
+                        if elapsed >= 4:
+                            out.flush()
+                            self.rates[j.key] = (count - offset) / elapsed
+                            await self.report(j)
+                            start, offset = time.monotonic(), count
+                    if total and count != total:
+                        raise Rejected("فایل ناقص دریافت شد.")
+                    j.total = count
+                return
+        raise Rejected("تعداد تغییر مسیرها بیش از حد است.")
+
+    async def scan(self, j):
+        if os.getenv("HERMES_CLAM") != "1":
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "clamdscan", "--stream", "--no-summary", str(self.path(j)),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                result = await asyncio.wait_for(proc.wait(), 300)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            if result:
+                raise Rejected("فایل آلوده بود یا بررسی امنیتی کامل نشد.")
+        except (OSError, asyncio.TimeoutError):
+            raise Rejected("اسکن امنیتی در دسترس نیست.") from None
+
+    async def upload(self, j):
+        endpoint = LOCAL_API if self.local else "https://api.telegram.org"
+        with self.path(j).open("rb") as stream:
+            form = aiohttp.FormData()
+            form.add_field("chat_id", str(self.owner))
+            form.add_field("document", stream, filename=j.name, content_type="application/octet-stream")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as session:
+                async with session.post(f"{endpoint}/bot{self.bot.token}/sendDocument",
+                                        data=form, allow_redirects=False) as r:
+                    if r.status != 200 or not (await r.json()).get("ok"):
+                        raise Rejected("ارسال به تلگرام ممکن نشد.")
+
+    async def run(self, j):
+        try:
+            if j.state != "sending":
+                j.state, j.note = "running", ""
+                self.save(j)
+                await self.report(j)
+                timeout = aiohttp.ClientTimeout(total=12*3600, sock_connect=20, sock_read=60)
+                connector = aiohttp.TCPConnector(socket_factory=public_socket, resolver=PublicResolver(), force_close=True)
+                async with aiohttp.ClientSession(connector=connector, timeout=timeout,
+                        auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar()) as session:
+                    await self.fetch(j, session)
+                try:
+                    await self.scan(j)
+                except Rejected:
+                    self.path(j).unlink(missing_ok=True)
+                    raise
+                j.expires, j.source = time.time() + DAY, ""
+            if j.total <= (2000 if self.local else 50) * 1_000_000:
+                j.state, j.note = "sending", ""
+                self.save(j)
+                await self.report(j)
+                try:
+                    await self.upload(j)
+                    j.note = "فایل به تلگرام ارسال شد."
+                except Exception:
+                    j.note = "ارسال ناموفق بود. فایل روی سرور محفوظ است."
+            else:
+                j.note = "حجم فایل بیشتر از سقف ارسال تلگرام است."
+            j.state = "done"
+            self.save(j)
+            await self.report(j, final=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            j.state = "failed"
+            j.note = str(exc) if isinstance(exc, Rejected) else "دانلود قطع شد. لینک و اتصال را بررسی کن."
+            self.save(j)
+            await self.report(j, final=True)
+        finally:
+            self.rates.pop(j.key, None)
+            self.tasks.pop(j.key, None)
+
+    def view(self, j):
+        path = self.path(j)
+        n = path.stat().st_size if path.exists() else 0
+        speed = self.rates.get(j.key, 0) if j.state == "running" else 0
+        eta = "نامشخص"
+        if speed and j.total:
+            minutes, seconds = divmod(math.ceil(max(0, j.total-n)/speed), 60)
+            eta = f"{minutes//60:02}:{minutes%60:02}:{seconds:02}"
+        percent = f"{100*n/j.total:.1f}٪" if j.total else "نامشخص"
+        text = (f"📥 {j.name} · {STATES[j.state]}\nپیشرفت {percent} · {size(n)} از "
+                f"{size(j.total) if j.total else 'نامشخص'}\nسرعت {size(speed)}/ثانیه · زمان مانده {eta}"
+                f"\nفضای آزاد {size(shutil.disk_usage(self.root).free)}\n{j.note}")
+        rows = []
+        if j.state == "done":
+            text += f"\nحذف خودکار تا {max(0, int((j.expires-time.time())/60))} دقیقهٔ دیگر"
+            if self.base:
+                rows.append([button("🔗 لینک خصوصی یک‌ساعته", "link:"+j.key)])
+            elif j.total > (2000 if self.local else 50)*1_000_000:
+                text += "\nبرای لینک خصوصی، آدرس عمومی HTTPS را روی میزبان تنظیم کن."
+            if j.total <= (2000 if self.local else 50)*1_000_000:
+                rows.append([button("📤 ارسال دوباره", "send:"+j.key)])
+        if j.state in ("running", "queue"):
+            rows.append([button("⏸ توقف", "pause:"+j.key)])
+        if j.state in ("paused", "failed"):
+            rows.append([button("▶️ ادامه", "resume:"+j.key)])
+        if j.state != "sending":
+            rows.append([button("🗑 حذف فایل", "delete:"+j.key) if j.state == "done"
+                         else button("❌ لغو دانلود", "cancel:"+j.key)])
+        rows.append([button("📋 صف دانلود", "menu")])
+        return text, Keyboard(rows)
+
+    async def report(self, j, final=False):
+        text, markup = self.view(j)
+        try:
+            if final and j.message:
+                with suppress(TelegramError):
+                    await self.bot.edit_message_text(text, chat_id=self.owner, message_id=j.message,
+                                                     reply_markup=markup)
+            if final or not j.message:
+                if final and j.state == "done" and self.base and "ارسال شد" not in j.note:
+                    text += "\n🔗 لینک خصوصی تا یک ساعت یا حذف فایل\n" + self.link(j)
+                sent = await self.bot.send_message(self.owner, text, reply_markup=markup,
+                                                   disable_web_page_preview=True, protect_content=True)
+                j.message = sent.message_id
+                self.save(j)
+            else:
+                await self.bot.edit_message_text(text, chat_id=self.owner, message_id=j.message,
+                                                 reply_markup=markup)
+        except TelegramError:
+            pass
+
+    async def menu(self, message, page=0):
+        jobs = list(reversed(self.jobs.values()))
+        page = min(page, max(0, (len(jobs)-1)//8))
+        rows = [[button(f"{STATES[j.state]} · {j.name[:35]} · {j.key[:4]}", "info:"+j.key)]
+                for j in jobs[page*8:page*8+8]]
+        pages = []
+        if page:
+            pages.append(button("قبلی", f"page:{page-1}"))
+        if len(jobs) > (page+1)*8:
+            pages.append(button("بعدی", f"page:{page+1}"))
+        if pages:
+            rows.append(pages)
+        rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
+        await message.reply_text(
+            f"📥 دانلود منیجر هرمس\nلینک مستقیم مجاز را در یک پیام جدا بفرست.\n"
+            f"فضای آزاد {size(shutil.disk_usage(self.root).free)} · {len(jobs)} مورد\n"
+            f"۲ دانلود هم‌زمان · سقف ارسال {2000 if self.local else 50} مگابایت\n"
+            "حذف خودکار فایل‌ها پس از ۲۴ ساعت.\n"
+            + ("لینک خصوصی فعال است." if self.base else "لینک خصوصی تنظیم نشده است."),
+            reply_markup=Keyboard(rows))
+
+    async def action(self, query):
+        _, action, *args = query.data.split(":")
+        msg = query.message
+        if action in ("menu", "page"):
+            return await self.menu(msg, int(args[0]) if args else 0)
+        j = self.jobs.get(args[0])
+        if not j or j.expires <= time.time():
+            return await msg.reply_text("فایل حذف شده یا زمان آن گذشته است.")
+        if action == "link" and self.base and j.state == "done":
+            return await msg.reply_text("🔗 لینک خصوصی تا یک ساعت یا حذف فایل\n"+self.link(j),
+                                        disable_web_page_preview=True, protect_content=True)
+        if action == "pause" and j.state not in ("queue", "running"):
+            return await msg.reply_text("این دانلود در حال اجرا نیست.")
+        if action == "cancel" and j.state == "done":
+            return await msg.reply_text("دانلود قبلاً تمام شده. برای حذف، جزئیات فایل را باز کن.")
+        if action == "delete" and j.state != "done":
+            return await msg.reply_text("فایل در حال استفاده است.")
+        if action in ("pause", "cancel", "delete") and j.state != "sending":
+            task = self.tasks.get(j.key)
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                self.tasks.pop(j.key, None)
+            if action in ("cancel", "delete"):
+                self.remove(j)
+                return await msg.reply_text("دانلود و فایل آن حذف شد.")
+            if j.state in ("running", "queue"):
+                j.state = "paused"
+        elif action == "resume" and j.state in ("paused", "failed"):
+            j.state, j.note = "queue", ""
+        elif action == "send" and j.state == "done" and j.key not in self.tasks:
+            if len(self.tasks) >= 2:
+                return await msg.reply_text("هر دو جایگاه مشغول‌اند. کمی بعد تلاش کن.")
+            j.state = "sending"
+            self.tasks[j.key] = asyncio.create_task(self.run(j))
+        self.save(j)
+        text, markup = self.view(j)
+        if action in ("pause", "resume"):
+            try:
+                await query.edit_message_text(text, reply_markup=markup)
+                if j.state in ("paused", "queue"):
+                    j.message = msg.message_id
+                    self.save(j)
+                return
+            except TelegramError:
+                pass
+        await msg.reply_text(text, reply_markup=markup, protect_content=True)

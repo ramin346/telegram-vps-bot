@@ -14,7 +14,7 @@ class Commands(IsolatedAsyncioTestCase):
         self.assertEqual(public.kwargs["scope"].type, "all_private_chats")
         self.assertEqual(owner.kwargs["scope"].chat_id, 123)
         self.assertEqual({c.command for c in owner.args[0]} - {c.command for c in public.args[0]},
-                         {"resources", "update"})
+                         {"resources", "update", "downloads"})
         app.bot.set_chat_menu_button.assert_awaited_once()
 
     async def test_shortcuts(self):
