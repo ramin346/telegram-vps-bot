@@ -10417,7 +10417,7 @@ if __name__ == "__main__":
     api = hermes_downloader.LOCAL_API
     options = dict(base_url=api + "/bot", base_file_url=api + "/file/bot", local_mode=True) if LOCAL_TELEGRAM else {}
     telegram_bot = navigation.NavigationBot(
-        os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0], **options,
+        os.environ["TELEGRAM_BOT_TOKEN"], user_has_access, lambda: bot_preferences()[0], cleanup_db=ADMIN_DB, **options,
     )
     application = Application.builder().bot(telegram_bot).post_init(start_services).post_stop(stop_services).build()
 

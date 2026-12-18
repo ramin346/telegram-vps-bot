@@ -21,7 +21,7 @@ import social_media
 from aiohttp import web
 from cryptography.fernet import InvalidToken
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from yarl import URL
 
 DAY = 86400
@@ -541,6 +541,10 @@ class Downloader:
             else:
                 await self.bot.edit_message_text(text, chat_id=self.owner, message_id=j.message,
                                                  reply_markup=markup)
+        except BadRequest as exc:
+            if j.message and not final and "message to edit not found" in str(exc).lower():
+                j.message = 0
+                await self.report(j)
         except TelegramError:
             pass
 

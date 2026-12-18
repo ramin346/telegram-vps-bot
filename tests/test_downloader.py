@@ -253,3 +253,12 @@ class Downloads(IsolatedAsyncioTestCase):
             with patch.object(d.time, "time", return_value=2000000000):
                 await self.manager.run(j)
             self.assertEqual(j.expires, 2000000000 + d.DAY)
+
+    async def test_replace_expired_progress_card(self):
+        from telegram.error import BadRequest
+        job = self.manager.enqueue("https://example.org/a.mp4")
+        job.message = 77
+        self.telegram.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        await self.manager.report(job)
+        self.assertEqual(job.message, 123)
+        self.telegram.send_message.assert_awaited_once()

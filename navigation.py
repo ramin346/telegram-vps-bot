@@ -7,6 +7,7 @@ from ipaddress import ip_interface
 import re
 import secrets
 from pathlib import Path
+import temporary_messages
 from telegram.error import BadRequest, TelegramError
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
@@ -296,12 +297,13 @@ def themed_markup(markup, theme):
 
 
 class NavigationBot(ExtBot):
-    __slots__ = ("can_navigate", "theme")
+    __slots__ = ("can_navigate", "theme", "cleanup_db")
 
-    def __init__(self, token, can_navigate, theme=lambda: "original", **kwargs):
+    def __init__(self, token, can_navigate, theme=lambda: "original", cleanup_db=None, **kwargs):
         super().__init__(token, **kwargs)
         object.__setattr__(self, "can_navigate", can_navigate)
         object.__setattr__(self, "theme", theme)
+        object.__setattr__(self, "cleanup_db", cleanup_db)
 
     def navigation_enabled(self, chat_id):
         return type(chat_id) is int and chat_id > 0 and self.can_navigate(chat_id)
@@ -315,6 +317,10 @@ class NavigationBot(ExtBot):
         if enabled:
             remember(chat_id, text, original, kwargs)
             scope = CURRENT.get()
+            temporary_messages.track_reply(
+                self.cleanup_db, result, text, original,
+                bool(scope and scope.active and scope.chat_id == chat_id), kwargs.get("protect_content"),
+            )
             if scope and scope.active and scope.chat_id == chat_id and scope.main_message_id:
                 old_id, scope.main_message_id = scope.main_message_id, None
                 try:
@@ -337,6 +343,11 @@ class NavigationBot(ExtBot):
         )
         if enabled:
             remember(chat_id, text, original, kwargs)
+            scope = CURRENT.get()
+            temporary_messages.track_reply(
+                self.cleanup_db, result, text, original,
+                bool(scope and scope.active and scope.chat_id == chat_id), kwargs.get("protect_content"),
+            )
         return result
 
     async def send_document(self, chat_id, document, **kwargs):

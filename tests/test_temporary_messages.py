@@ -42,3 +42,34 @@ class Cleanup(IsolatedAsyncioTestCase):
             for _ in range(3):
                 await temp.cleanup(self.db, self.bot)
         self.assertEqual(self.bot.delete_messages.await_count, 2)
+
+    async def test_ui_timer_refresh_and_exceptions(self):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private", id=42), message_id=3,
+                              from_user=SimpleNamespace(id=12, is_bot=True))
+        def track(text, key=None, active=True, protected=False):
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("test", callback_data=key)]]) if key else None
+            temp.track_reply(self.db, msg, text, markup, active, protected)
+            return self.db.execute("SELECT due FROM temporary_messages").fetchone()
+        with patch.object(temp.time, "time", return_value=1000):
+            self.assertEqual(track("منو", "pg"), (1300,))
+        with patch.object(temp.time, "time", return_value=1200):
+            self.assertEqual(track("یک نام بفرست"), (1500,))
+            self.assertIsNone(track("رمز: x", "servers"))
+            self.assertIsNone(track("انتخاب کن", "pg", protected=True))
+            self.assertIsNone(track("انتخاب کن", "pg", active=False))
+            self.assertEqual(track("دانلود", "dl:menu", False, True), (1500,))
+            self.assertIsNone(track("https://example.org", "dl:menu", False, True))
+            msg.chat.type = "channel"
+            self.assertIsNone(track("انتخاب کن", "pg"))
+
+    async def test_failed_batch_falls_back_to_individual_messages(self):
+        from telegram.error import BadRequest
+        for mid in range(1, 4):
+            self.schedule(mid)
+        self.bot.delete_messages.side_effect = BadRequest("batch rejected")
+        self.bot.delete_message = AsyncMock(side_effect=[True, BadRequest("missing"), True])
+        with patch.object(temp.time, "time", return_value=1300):
+            await temp.cleanup(self.db, self.bot)
+        self.assertEqual(self.bot.delete_message.await_count, 3)
+        self.assertFalse(self.db.execute("SELECT * FROM temporary_messages").fetchall())
