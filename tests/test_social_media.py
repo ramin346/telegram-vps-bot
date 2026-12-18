@@ -1,0 +1,75 @@
+import asyncio
+import tempfile
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+import imageio_ffmpeg
+from cryptography.fernet import Fernet
+from yt_dlp.extractor.instagram import InstagramIE
+
+import hermes_downloader as d
+import social_media as media
+
+
+class Social(IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        bot = AsyncMock()
+        bot.send_message.return_value.message_id = 123
+        self.manager = d.Downloader(self.root, Fernet(Fernet.generate_key()), bot, 1)
+        self.addAsyncCleanup(self.manager.close)
+
+    def test_links(self):
+        for short in ("youtu.be/", "m.youtube.com/shorts/", "www.youtube.com/watch?v="):
+            self.assertEqual(media.canonical("https://"+short+"BaW_jenozKc"+("&list=abc" if "watch" in short else "?si=test")),
+                             "https://www.youtube.com/watch?v=BaW_jenozKc")
+        self.assertEqual(media.canonical("https://www.instagram.com/reel/Abc_123/?igsh=abc"),
+                         "https://www.instagram.com/p/Abc_123/")
+        self.assertIsNone(media.canonical("https://youtube.com.example.org/video.mp4"))
+        with self.assertRaises(d.Rejected):
+            self.manager.enqueue("https://youtube.com/playlist?list=xyz")
+        with self.assertRaises(ValueError):
+            media.select({"is_live": True}, False)
+
+    def test_formats(self):
+        video = dict(url="https://video.example.org/file", ext="mp4", height=720, acodec="aac")
+        audio = dict(url="https://video.example.org/audio", ext="m4a", vcodec="none")
+        hd = dict(video, height=1080, acodec="none", url="https://video.example.org/hd")
+        tracks = media.select({"formats": [video, audio, hd, dict(hd, has_drm=True, height=2160)]}, False)[0]
+        self.assertEqual([x["url"] for x in tracks], [hd["url"], audio["url"]])
+        self.assertEqual(media.select({"formats": [video, hd]}, False)[0][0]["url"], video["url"])
+
+    async def test_carousel(self):
+        def fake(ie, url):
+            return dict(entries=[ie._extract_product_media(
+                dict(pk="12345", media_type=1, image_versions2={"candidates": [
+                    dict(url="https://cdn.example.org/p.jpg", width=900, height=900)]})),
+                ie._extract_product_media(dict(pk="12346", media_type=2, video_versions=[
+                    dict(url="https://cdn.example.org/v.mp4", width=720, height=1280)]))])
+        with patch.object(InstagramIE, "_real_initialize", lambda self: None), patch.object(
+                InstagramIE, "_real_extract", fake):
+            items = await asyncio.to_thread(media.extract, "https://www.instagram.com/p/TEST123/")
+        j = self.manager.enqueue("https://instagram.com/p/TEST123")
+        self.manager.fetch = AsyncMock()
+        with patch.object(media, "resolve", return_value=items) as resolver:
+            await self.manager.download(j, None)
+            first, second = self.manager.jobs.values()
+            await self.manager.download(second, None)
+            resolver.assert_awaited_once()
+            self.assertEqual([c.args[2]["ext"] for c in self.manager.fetch.await_args_list], ["jpg", "mp4"])
+            await self.manager.download(first, None)
+            self.assertEqual(len(self.manager.jobs), 2)
+
+    async def test_mux_audio(self):
+        video, audio, result, track = (self.root / p for p in ("v.mp4", "a.m4a", "result", "track"))
+        await media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i",
+                          "color=size=64x64:duration=1", "-f", "lavfi", "-i", "sine=duration=1",
+                          "-map", "0:v", "-c:v", "mpeg4", str(video), "-map", "1:a", "-c:a", "aac", str(audio))
+        await media.merge(video, audio, result)
+        await media.audio_only(result, track)
+        d.inspect_header(result.read_bytes()[:64], "mp4")
+        d.inspect_header(track.read_bytes()[:64], "m4a")
+        self.assertGreater(track.stat().st_size, 1000)

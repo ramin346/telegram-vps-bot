@@ -215,3 +215,15 @@ class Downloads(IsolatedAsyncioTestCase):
         self.assertEqual(j.state, "failed")
         self.assertFalse(self.manager.path(j).exists())
         self.assertIsNone(self.uploaded)
+
+    async def test_youtube_signed_media_to_telegram(self):
+        media_url = await self.fixture()
+        job = self.manager.enqueue("https://youtu.be/BaW_jenozKc?si=test")
+        track = dict(url=media_url, ext="mp4", headers={})
+        with patch.object(d.social_media, "resolve", return_value=[[track]]) as resolve:
+            await self.manager.run(job)
+            resolve.assert_awaited_once_with("https://www.youtube.com/watch?v=BaW_jenozKc")
+        self.assertEqual(job.state, "done", job.note)
+        self.assertEqual(self.uploaded, self.file)
+        self.assertTrue(job.name.startswith("YouTube-"))
+        self.assertIn("audio", str(self.manager.view(job)[1]))

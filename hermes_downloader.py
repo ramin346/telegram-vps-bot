@@ -17,6 +17,7 @@ from ipaddress import ip_address, ip_network
 from pathlib import Path
 
 import aiohttp
+import social_media
 from aiohttp import web
 from cryptography.fernet import InvalidToken
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
@@ -147,6 +148,10 @@ class Job:
     validator: str = ""
     note: str = ""
     message: int = 0
+    slide: int = 0
+    expanded: bool = False
+    part: str = ""
+    audio_of: str = ""
 
 
 def button(label, action):
@@ -162,6 +167,7 @@ class Downloader:
         self.db = sqlite3.connect(self.root / "queue.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT)")
         self.jobs, self.tasks, self.rates = {}, {}, {}
+        self.media = {}
         self.runner = self.loop = None
         for (raw,) in self.db.execute("SELECT payload FROM jobs"):
             j = Job(**json.loads(raw))
@@ -182,6 +188,10 @@ class Downloader:
 
     def enqueue(self, raw):
         checked(raw)
+        try:
+            raw = social_media.canonical(raw) or raw
+        except ValueError as exc:
+            raise Rejected(str(exc)) from None
         if len(self.jobs) >= 50:
             raise Rejected("صف پر است. چند فایل را حذف کن.")
         j = Job(secrets.token_hex(10), self.cipher.encrypt(raw.encode()).decode(), time.time() + DAY)
@@ -189,7 +199,9 @@ class Downloader:
         return j
 
     def remove(self, j):
-        self.path(j).unlink(missing_ok=True)
+        for suffix in ("", ".audio", ".mux"):
+            self.path(j).with_suffix(suffix).unlink(missing_ok=True)
+        self.media.pop(j.key, None)
         with self.db:
             self.db.execute("DELETE FROM jobs WHERE id=?", (j.key,))
         self.jobs.pop(j.key, None)
@@ -262,11 +274,80 @@ class Downloader:
                 logging.warning("Downloader queue: %s", type(exc).__name__)
             await asyncio.sleep(1)
 
-    async def fetch(self, j, session):
-        url = checked(self.cipher.decrypt(j.source.encode()).decode())
+    async def download(self, j, session):
+        if j.audio_of:
+            parent = self.jobs.get(j.audio_of)
+            if not parent or parent.state not in ("done", "sending"):
+                raise Rejected("ویدیوی اصلی در دسترس نیست.")
+            if shutil.disk_usage(self.root).free < parent.total + RESERVE:
+                raise Rejected("فضای کافی برای استخراج صدا نیست.")
+            try:
+                await social_media.audio_only(self.path(parent), self.path(j))
+            except ValueError:
+                raise Rejected("این ویدیو صدای قابل استخراج ندارد.") from None
+            j.total = self.path(j).stat().st_size
+            return
+        url = social_media.canonical(self.cipher.decrypt(j.source.encode()).decode())
+        if not url:
+            return await self.fetch(j, session)
+        instagram = "instagram.com/" in url
+        site = "اینستاگرام" if instagram else "یوتیوب"
+        j.note = f"در حال بررسی لینک {site}…"
+        await self.report(j)
+        tracks = self.media.pop(j.key, None)
+        if not tracks:
+            try:
+                items = await social_media.resolve(url)
+                tracks = items[j.slide]
+            except (OSError, ValueError, IndexError, asyncio.TimeoutError):
+                raise Rejected(f"دریافت پست {site} ممکن نشد. عمومی بودن لینک، اتصال سرور و محدودیت ورود را بررسی کن.") from None
+            if not j.expanded and len(items) > 1:
+                if len(self.jobs) + len(items) - 1 > 50:
+                    raise Rejected("برای همهٔ اسلایدها در صف جا نیست.")
+                j.expanded = True
+                self.save(j)
+                for index, item in enumerate(items[1:], 1):
+                    other = Job(secrets.token_hex(10), j.source, j.expires, slide=index,
+                                expanded=True, name=f"اسلاید {index+1}")
+                    self.media[other.key] = item
+                    self.save(other)
+        title = ("Instagram-" + str(j.slide+1) if instagram else "YouTube") + "-" + j.key[:6]
         path = self.path(j)
+        audio, mux = path.with_suffix(".audio"), path.with_suffix(".mux")
+        try:
+            for index, track in enumerate(tracks):
+                ext = track["ext"]
+                if j.part != ext:
+                    j.validator = ""
+                j.part = ext
+                j.note = ("دریافت صدا" if index else "دریافت تصویر") if len(tracks) > 1 else ""
+                await self.fetch(j, session, track, title)
+            if len(tracks) == 2:
+                total = path.stat().st_size + audio.stat().st_size
+                if total > LIMIT or shutil.disk_usage(self.root).free < total + RESERVE:
+                    raise Rejected("فضای کافی برای ترکیب صدا و تصویر نیست.")
+                j.note = "در حال ترکیب صدا و تصویر…"
+                await self.report(j)
+                await social_media.merge(path, audio, mux)
+                j.total = mux.stat().st_size
+                if j.total > LIMIT:
+                    raise Rejected("حجم فایل ترکیبی بیش از حد مجاز است.")
+                mux.replace(path)
+                j.name = title + ".mp4"
+            j.note = j.part = j.validator = ""
+        finally:
+            audio.unlink(missing_ok=True)
+            mux.unlink(missing_ok=True)
+
+    async def fetch(self, j, session, track=None, title=""):
+        url = checked(track["url"] if track else self.cipher.decrypt(j.source.encode()).decode())
+        path = self.path(j)
+        if j.part == "m4a":
+            path = path.with_suffix(".audio")
         offset = path.stat().st_size if path.exists() and j.validator else 0
         headers = {"Accept-Encoding": "identity"}
+        if track:
+            headers.update(track["headers"])
         if offset:
             headers.update({"Range": f"bytes={offset}-", "If-Range": j.validator})
         for _ in range(6):
@@ -281,7 +362,7 @@ class Downloader:
                     raise Rejected("دسترسی رد شد یا لینک منقضی شده. لینک تازه بفرست.")
                 if r.status == 416 and offset:
                     j.validator = ""
-                    return await self.fetch(j, session)
+                    return await self.fetch(j, session, track, title)
                 if r.status not in (200, 206):
                     raise Rejected(f"خطای سرور دانلود ({r.status})")
                 if r.headers.get("Content-Encoding", "identity") != "identity":
@@ -298,7 +379,9 @@ class Downloader:
                     total = int(match[3])
                 else:
                     offset, total = 0, r.content_length or 0
-                name = filename(r)
+                name = title + "." + track["ext"] if track else filename(r)
+                if track and track["ext"] == "jpg" and r.content_type in ("image/webp", "image/png"):
+                    name = title + "." + r.content_type.split("/")[1]
                 if total > LIMIT or total - offset > shutil.disk_usage(self.root).free - RESERVE:
                     raise Rejected("فضای کافی نیست یا حجم بیشتر از ۲۰ گیگابایت است.")
                 with path.open("ab" if offset else "wb") as out:
@@ -370,7 +453,7 @@ class Downloader:
                 connector = aiohttp.TCPConnector(socket_factory=public_socket, resolver=PublicResolver(), force_close=True)
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout,
                         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar()) as session:
-                    await self.fetch(j, session)
+                    await self.download(j, session)
                 try:
                     await self.scan(j)
                 except Rejected:
@@ -404,6 +487,8 @@ class Downloader:
 
     def view(self, j):
         path = self.path(j)
+        if j.part == "m4a":
+            path = path.with_suffix(".audio")
         n = path.stat().st_size if path.exists() else 0
         speed = self.rates.get(j.key, 0) if j.state == "running" else 0
         eta = "نامشخص"
@@ -416,6 +501,8 @@ class Downloader:
                 f"\nفضای آزاد {size(shutil.disk_usage(self.root).free)}\n{j.note}")
         rows = []
         if j.state == "done":
+            if j.name.startswith(("Instagram-", "YouTube-")) and j.name.endswith(".mp4"):
+                rows.append([button("🎵 استخراج صدا", "audio:"+j.key)])
             text += f"\nحذف خودکار تا {max(0, int((j.expires-time.time())/60))} دقیقهٔ دیگر"
             if self.base:
                 rows.append([button("🔗 لینک خصوصی یک‌ساعته", "link:"+j.key)])
@@ -467,7 +554,7 @@ class Downloader:
             rows.append(pages)
         rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
         await message.reply_text(
-            f"📥 دانلود منیجر هرمس\nلینک مستقیم مجاز را در یک پیام جدا بفرست.\n"
+            f"📥 دانلود منیجر هرمس\nلینک مستقیم یا لینک عمومی اینستاگرام و یوتیوب را در یک پیام جدا بفرست.\n"
             f"فضای آزاد {size(shutil.disk_usage(self.root).free)} · {len(jobs)} مورد\n"
             f"۲ دانلود هم‌زمان · سقف ارسال {2000 if self.local else 50} مگابایت\n"
             "حذف خودکار فایل‌ها پس از ۲۴ ساعت.\n"
@@ -482,6 +569,13 @@ class Downloader:
         j = self.jobs.get(args[0])
         if not j or j.expires <= time.time():
             return await msg.reply_text("فایل حذف شده یا زمان آن گذشته است.")
+        if action == "audio" and j.state == "done" and j.name.endswith(".mp4"):
+            if len(self.jobs) >= 50:
+                return await msg.reply_text("صف پر است.")
+            item = Job(secrets.token_hex(10), "", time.time()+DAY,
+                       name=j.name[:-4]+".m4a", audio_of=j.key)
+            self.save(item)
+            return await msg.reply_text("🎵 استخراج صدا به صف اضافه شد.")
         if action == "link" and self.base and j.state == "done":
             return await msg.reply_text("🔗 لینک خصوصی تا یک ساعت یا حذف فایل\n"+self.link(j),
                                         disable_web_page_preview=True, protect_content=True)
