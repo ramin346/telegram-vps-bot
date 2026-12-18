@@ -25,6 +25,7 @@ from telegram.error import TelegramError
 from yarl import URL
 
 DAY = 86400
+VIDEO_RETENTION = 120
 LIMIT = 20 * 1024**3
 RESERVE = 512 * 1024**2
 STATES = dict(queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
@@ -467,6 +468,9 @@ class Downloader:
                 try:
                     await self.upload(j)
                     j.note = "فایل به تلگرام ارسال شد."
+                    if TYPES.get(Path(j.name).suffix[1:].lower(), "").startswith("video/"):
+                        j.expires = time.time() + VIDEO_RETENTION
+                        j.note += " نسخهٔ سرور پس از ۲ دقیقه حذف می‌شود."
                 except Exception:
                     j.note = "ارسال ناموفق بود. فایل روی سرور محفوظ است."
             else:
@@ -503,9 +507,9 @@ class Downloader:
         if j.state == "done":
             if j.name.startswith(("Instagram-", "YouTube-")) and j.name.endswith(".mp4"):
                 rows.append([button("🎵 استخراج صدا", "audio:"+j.key)])
-            text += f"\nحذف خودکار تا {max(0, int((j.expires-time.time())/60))} دقیقهٔ دیگر"
+            text += f"\nحذف خودکار تا {max(0, math.ceil((j.expires-time.time())/60))} دقیقهٔ دیگر"
             if self.base:
-                rows.append([button("🔗 لینک خصوصی یک‌ساعته", "link:"+j.key)])
+                rows.append([button("🔗 لینک خصوصی تا یک ساعت یا حذف فایل", "link:"+j.key)])
             elif j.total > (2000 if self.local else 50)*1_000_000:
                 text += "\nبرای لینک خصوصی، آدرس عمومی HTTPS را روی میزبان تنظیم کن."
             if j.total <= (2000 if self.local else 50)*1_000_000:
@@ -557,7 +561,7 @@ class Downloader:
             f"📥 دانلود منیجر هرمس\nلینک مستقیم یا لینک عمومی اینستاگرام و یوتیوب را در یک پیام جدا بفرست.\n"
             f"فضای آزاد {size(shutil.disk_usage(self.root).free)} · {len(jobs)} مورد\n"
             f"۲ دانلود هم‌زمان · سقف ارسال {2000 if self.local else 50} مگابایت\n"
-            "حذف خودکار فایل‌ها پس از ۲۴ ساعت.\n"
+            "حذف ویدیو از سرور ۲ دقیقه پس از ارسال موفق به تلگرام؛ سایر فایل‌ها پس از ۲۴ ساعت.\n"
             + ("لینک خصوصی فعال است." if self.base else "لینک خصوصی تنظیم نشده است."),
             reply_markup=Keyboard(rows))
 

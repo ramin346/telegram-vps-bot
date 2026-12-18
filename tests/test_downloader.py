@@ -227,3 +227,29 @@ class Downloads(IsolatedAsyncioTestCase):
         self.assertEqual(self.uploaded, self.file)
         self.assertTrue(job.name.startswith("YouTube-"))
         self.assertIn("audio", str(self.manager.view(job)[1]))
+
+    async def test_video_expiry_after_upload_survives_restart(self):
+        j = self.manager.enqueue(await self.fixture())
+        with patch.object(d.time, "time", return_value=2000000000):
+            await self.manager.run(j)
+            self.assertEqual(j.expires, 2000000120)
+            await self.manager.close()
+            self.manager = d.Downloader(self.root, self.key, self.telegram, 1)
+        with patch.object(d.time, "time", return_value=2000000119):
+            self.manager.expire()
+            self.assertTrue(self.manager.path(j).exists())
+        with patch.object(d.time, "time", return_value=2000000120):
+            self.manager.expire()
+            self.assertFalse(self.manager.path(j).exists())
+            self.assertNotIn(j.key, self.manager.jobs)
+
+    async def test_keep_nonvideo_failed_and_oversize(self):
+        for name, error, total in (("x.jpg", None, 50), ("x.mp4", OSError(), 50),
+                                   ("x.mkv", None, 50000001)):
+            j = self.manager.enqueue("https://example.org/" + name)
+            j.name, j.total = name, total
+            self.manager.fetch = AsyncMock()
+            self.manager.upload = AsyncMock(side_effect=error)
+            with patch.object(d.time, "time", return_value=2000000000):
+                await self.manager.run(j)
+            self.assertEqual(j.expires, 2000000000 + d.DAY)
