@@ -6246,6 +6246,9 @@ async def linode_button(update, context):
         clear(context)
         await message.reply_text("رمز پیش‌فرض حذف شد.", reply_markup=linode_account_menu(account_id))
         return
+    if action.startswith("count:") and state.get("step") == "count":
+        await linode_count(message, state, action.split(":")[1])
+        return
     if action == "use_default" and state.get("step") == "password":
         password = linode_default(user_id, account_id)
         if not password:
@@ -6310,7 +6313,8 @@ async def linode_button(update, context):
                 await show_linode_picker(message, state, page)
             return
         if action.startswith("pick:"):
-            await linode_pick(message, state, token, int(action.split(":")[1]))
+            await linode_pick(message, state, token, int(action.split(":")[1]),
+                              replacing=context.user_data.get("replacement", {}).get("provider") == "linode")
             return
         if action == "refresh":
             await show_linode_details(message, state, token)
@@ -6341,6 +6345,9 @@ async def linode_button(update, context):
             if await offer_replacement(message, context, user_id, "linode", form, token, account=account_id, image=state["image_label"]):
                 return
             clear(context)
+            if state.get("count", 1) > 1:
+                await create_linode_batch(message, user_id, account_id, token, form, state["count"])
+                return
             result = await linode.create(token, form)
             storage = store_created_server(
                 user_id, "linode", result["id"], form["region"], form["label"],
@@ -6392,7 +6399,7 @@ async def linode_button(update, context):
         await message.reply_text(text)
 
 
-async def linode_pick(message, state, token, index):
+async def linode_pick(message, state, token, index, *, replacing=False):
     choices = state["choices"]
     if index >= len(choices):
         return
@@ -6438,9 +6445,57 @@ async def linode_pick(message, state, token, index):
         await show_linode_picker(message, state)
         return
     form["type"] = value["id"]
-    state.update(step="name", plan=value)
-    state.pop("nonce")
-    await message.reply_text(f"پلن انتخابی: {linode_plan_specs(value)}\nنام VPS را بفرست. برای لغو /cancel را بزن.")
+    state.update(step="count", plan=value)
+    if replacing:
+        await linode_count(message, state, "1")
+        return
+    await message.reply_text(
+        f"پلن انتخابی: {linode_plan_specs(value)}\nچند سرور می‌خوای؟ عدد ۱ تا ۲۰ را بفرست یا انتخاب کن.",
+        reply_markup=linode_keyboard(state, [[(str(n), f"count:{n}") for n in (1, 2, 3, 5, 10)]]),
+    )
+
+
+async def linode_count(message, state, value):
+    if not re.fullmatch(r"\d{1,2}", value) or not 1 <= int(value) <= 20:
+        await message.reply_text("تعداد معتبر نیست. عدد صحیح بین ۱ تا ۲۰ بفرست.")
+        return
+    count = int(value)
+    state.update(step="name", count=count)
+    state.pop("nonce", None)
+    await message.reply_text(
+        "نام VPS را بفرست." if count == 1 else
+        f"نام پایهٔ {count} سرور را بفرست. مثلاً با web، نام‌ها از web-01 تا web-{count:02d} می‌شوند."
+    )
+
+
+def linode_labels(base, count):
+    return [base] if count == 1 else [f"{base}-{i:02d}" for i in range(1, count + 1)]
+
+
+async def create_linode_batch(message, user_id, account_id, token, form, count):
+    labels = linode_labels(form["label"], count)
+    results, rows = [], []
+    for index, label in enumerate(labels):
+        try:
+            server = await linode.create(token, dict(form, label=label))
+        except linode.APIError as exc:
+            if exc.status and 400 <= exc.status < 500 and exc.status != 408:
+                results.append(f"❌ {label} · درخواست رد شد (HTTP {exc.status})")
+            else:
+                results.append(f"⚠️ {label} · نتیجه نامشخص است. قبل از تکرار، فهرست سرورها را بررسی کن.")
+            results.append(f"ساخت متوقف شد. ارسال‌نشده: {count-index-1}")
+            break
+        sid = server["id"]
+        storage = store_created_server(user_id, "linode", sid, form["region"], label,
+                                       instance=server, password=form["root_pass"], account_id=account_id)
+        address = cloud_saved.instance_address("linode", server) or "در انتظار IP"
+        results.append(f"✅ {label} · {sid} · {address}\n{storage}")
+        rows.append([InlineKeyboardButton(f"🖥 {label}", callback_data=f"li:details:{account_id}:{sid}")])
+    rows.append([InlineKeyboardButton("سرورهای موجود", callback_data=f"li:servers:{account_id}")])
+    await message.reply_text(
+        f"درخواست‌های ثبت‌شده در Linode: {len(rows)-1} از {count}\n" + "\n".join(results),
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
 
 
 async def ask_linode_key(message):
@@ -6454,12 +6509,17 @@ async def confirm_linode_creation(message, context, state, value):
     form = state["form"]
     form["root_pass"] = value
     price = linode.price(state["plan"], form["region"])
+    count = state.get("count", 1)
+    labels = linode_labels(form["label"], count)
     state["step"] = "create_confirm"
+    button = replacement_confirm_label(context) if count == 1 else f"تأیید هزینه و ساخت {count} سرور"
     await message.reply_text(
-        f"سرور: {form['label']}\nمنطقه: {form['region']}\nایمیج: {state['image_label']}\n"
+        f"تعداد: {count}\nنام‌ها: {', '.join(labels)}\nمنطقه: {form['region']}\nایمیج: {state['image_label']}\n"
         f"پلن: {state['plan'].get('label') or form['type']}\n{linode_plan_specs(state['plan'])}\n"
-        f"قیمت اعلام‌شده: ${price['hourly']:g}/ساعت، ${price['monthly']:g}/ماه (USD)",
-        reply_markup=linode_keyboard(state, [[(replacement_confirm_label(context), "confirm")]]),
+        f"هر سرور: ${price['hourly']:g}/h · ${price['monthly']:g}/m\n"
+        f"مجموع: ${price['hourly']*count:g}/h · ${price['monthly']*count:g}/m (USD)"
+        + ("\nهمهٔ سرورها با یک رمز root ساخته می‌شوند." if count > 1 else ""),
+        reply_markup=linode_keyboard(state, [[(button, "confirm")]]),
     )
 
 
@@ -6517,7 +6577,12 @@ async def linode_text(update, context):
                 InlineKeyboardButton("ادامهٔ تنظیم جایگزینی", callback_data=f"li:new:{account_id}"),
             ]])
         await message.reply_text("توکن Linode تأیید و رمزگذاری شد.", reply_markup=markup)
+    elif step == "count":
+        await linode_count(message, state, value)
     elif step == "name":
+        if state.get("count", 1) > 1 and (len(value) > 61 or value.endswith("-")):
+            await message.reply_text("نام پایه حداکثر ۶۱ کاراکتر باشد و با خط تیره تمام نشود.")
+            return
         if not re.fullmatch(r"[A-Za-z](?:(?!--|__|\.\.)[A-Za-z0-9_.-]){2,63}", value):
             await message.reply_text("نامی بین ۳ تا ۶۴ کاراکتر بفرست که با حرف انگلیسی شروع شود. خط تیره، نقطه و زیرخطِ تکراری مجاز نیست.")
             return
@@ -10614,7 +10679,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:details:[0-9]{1,19}:[0-9]{1,19}|add|key|new|servers|(?:account|default|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm|forget|account|use_default))$",
+        linode_button, pattern=r"^(?:linode|li:(?:details:[0-9]{1,19}:[0-9]{1,19}|add|key|new|servers|(?:account|default|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|count:[0-9]{1,2}|boot|shutdown|reboot|refresh|list|delete|resize|confirm|forget|account|use_default))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(
