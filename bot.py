@@ -345,6 +345,9 @@ def init_servers(db):
             )
         """)
     with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS linode_passwords (
+            user_id INTEGER NOT NULL, account_id INTEGER NOT NULL, secret BLOB NOT NULL,
+            PRIMARY KEY(user_id, account_id))""")
         db.execute("CREATE TABLE IF NOT EXISTS linode_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         if "name" not in {row[1] for row in db.execute("PRAGMA table_info(linode_accounts)")}:
             db.execute("ALTER TABLE linode_accounts ADD COLUMN name TEXT NOT NULL DEFAULT 'پیش‌فرض'")
@@ -439,6 +442,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM kamatera_accounts
         UNION ALL SELECT 1 FROM kamatera_profiles
         UNION ALL SELECT 1 FROM ai_keys
+        UNION ALL SELECT 1 FROM linode_passwords
         UNION ALL SELECT 1 FROM linode_accounts
         UNION ALL SELECT 1 FROM linode_profiles
         UNION ALL SELECT 1 FROM hetzner_projects
@@ -5019,6 +5023,35 @@ LINODE_PICKERS = {
 }
 
 
+def linode_default(user_id, account_id):
+    row = ADMIN_DB.execute("SELECT secret FROM linode_passwords WHERE user_id=? AND account_id=?",
+                           (user_id, account_id)).fetchone()
+    if row:
+        try:
+            return SERVER_CIPHER.decrypt(row[0]).decode()
+        except (InvalidToken, UnicodeError):
+            return None
+
+
+def linode_saved_password(user_id, state, address):
+    row = ADMIN_DB.execute("""
+        SELECT secret FROM cloud_saved_pending WHERE user_id=? AND provider='linode'
+        AND account_id=? AND remote_id=? AND status='pending' AND username='root'
+        AND secret IS NOT NULL ORDER BY id DESC LIMIT 1
+    """, (user_id, state["account_id"], str(state["instance"]))).fetchone()
+    if not row and address:
+        row = ADMIN_DB.execute("""
+            SELECT secret FROM servers WHERE user_id=? AND host=? AND port=22 AND username='root'
+        """, (user_id, address)).fetchone()
+    if row and row[0]:
+        try:
+            data = SERVER_CIPHER.decrypt(row[0])
+            if not data.startswith(ssh_auth.KEY_PREFIX):
+                return data.decode()
+        except (InvalidToken, UnicodeError):
+            return None
+
+
 def linode_accounts(user_id):
     return ADMIN_DB.execute("""
         SELECT 0, name FROM linode_accounts WHERE user_id = ?
@@ -5061,6 +5094,7 @@ def linode_account_menu(account_id):
         [InlineKeyboardButton("ساخت VPS", callback_data=f"li:new:{account_id}"),
          InlineKeyboardButton("سرورهای موجود", callback_data=f"li:servers:{account_id}")],
         [InlineKeyboardButton("💳 بیلینگ و اعتبار تریال", callback_data=f"li:billing:{account_id}")],
+        [InlineKeyboardButton("🔐 رمز پیش‌فرض ساخت سرور", callback_data=f"li:default:{account_id}")],
         [InlineKeyboardButton("✏️ تغییر نام حساب", callback_data=f"li:rename:{account_id}"),
          InlineKeyboardButton("🔑 تعویض توکن", callback_data=f"li:key:{account_id}")],
         [InlineKeyboardButton("⬅️ حساب‌های Linode", callback_data="linode")],
@@ -6130,14 +6164,24 @@ async def show_linode_details(message, state, token):
     ips = ", ".join(str(ip) for ip in (instance.get("ipv4") or []))
     if instance.get("ipv6"):
         ips = f"{ips}, {instance['ipv6']}" if ips else instance["ipv6"]
-    await message.reply_text(
+    address = cloud_saved.instance_address("linode", instance)
+    password = linode_saved_password(state["viewer"], state, address) if "viewer" in state else None
+    text = (
         f"سرور: {state['instance_label']}\nوضعیت: {instance.get('status', '—')}\n"
-        f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\n{linode_plan_specs(instance.get('specs') or {})}\nIP: {ips or '—'}",
+        f"منطقه: {instance.get('region', '—')}\nپلن: {instance.get('type', '—')}\n{linode_plan_specs(instance.get('specs') or {})}"
+    )
+    text = escape(text) + f"\nIP: <code>{escape(ips or '—')}</code>"
+    if password:
+        text += f"\n🔑 رمز root ذخیره‌شده در هرمس: <code>{escape(password)}</code>"
+    else:
+        text += "\nرمز root در هرمس ذخیره نشده یا قابل خواندن نیست."
+    await temporary_reply(
+        message, text, parse_mode="HTML", protect_content=bool(password),
         reply_markup=datacenter_node_controls(state, linode_keyboard(state, [
             [(label, operation) for operation, label in linode.POWER.items()],
             [("⬆️ ارتقای RAM و CPU", "resize"), ("🗑 حذف سرور", "delete")],
             [("تازه‌سازی وضعیت", "refresh"), ("بازگشت به فهرست", "list")],
-        ]), cloud_saved.instance_address("linode", instance)),
+        ]), address),
     )
 
 
@@ -6185,7 +6229,32 @@ async def linode_button(update, context):
     if account_id not in accounts:
         await show_linode_accounts(message, user_id)
         return
+    state["viewer"] = user_id
+    if action == "default":
+        state["step"] = "default_password"
+        existing = linode_default(user_id, account_id)
+        rows = [[("🗑 حذف رمز پیش‌فرض", "forget")]] if existing else []
+        rows.append([("⬅️ منوی حساب", "account")])
+        await message.reply_text(
+            f"🔐 {accounts[account_id]} · رمز پیش‌فرض {'تنظیم شده' if existing else 'تنظیم نشده'} است.\n"
+            "برای ثبت یا تغییر، رمز قوی ۷ تا ۱۲۸ کاراکتری بفرست. این کار رمز سرورهای موجود را تغییر نمی‌دهد.",
+            reply_markup=linode_keyboard(state, rows))
+        return
+    if action == "forget" and state.get("step") == "default_password":
+        with ADMIN_DB:
+            ADMIN_DB.execute("DELETE FROM linode_passwords WHERE user_id=? AND account_id=?", (user_id, account_id))
+        clear(context)
+        await message.reply_text("رمز پیش‌فرض حذف شد.", reply_markup=linode_account_menu(account_id))
+        return
+    if action == "use_default" and state.get("step") == "password":
+        password = linode_default(user_id, account_id)
+        if not password:
+            await message.reply_text("رمز پیش‌فرض موجود نیست. رمز را دستی بفرست.")
+            return
+        await confirm_linode_creation(message, context, state, password)
+        return
     if action == "account":
+        clear(context)
         await message.reply_text(f"حساب Linode · {accounts[account_id]}", reply_markup=linode_account_menu(account_id))
         return
     if action == "rename":
@@ -6381,6 +6450,19 @@ async def ask_linode_key(message):
     )
 
 
+async def confirm_linode_creation(message, context, state, value):
+    form = state["form"]
+    form["root_pass"] = value
+    price = linode.price(state["plan"], form["region"])
+    state["step"] = "create_confirm"
+    await message.reply_text(
+        f"سرور: {form['label']}\nمنطقه: {form['region']}\nایمیج: {state['image_label']}\n"
+        f"پلن: {state['plan'].get('label') or form['type']}\n{linode_plan_specs(state['plan'])}\n"
+        f"قیمت اعلام‌شده: ${price['hourly']:g}/ساعت، ${price['monthly']:g}/ماه (USD)",
+        reply_markup=linode_keyboard(state, [[(replacement_confirm_label(context), "confirm")]]),
+    )
+
+
 async def linode_text(update, context):
     message = update.message
     state = context.user_data["linode"]
@@ -6441,22 +6523,28 @@ async def linode_text(update, context):
             return
         state["form"]["label"] = value
         state["step"] = "password"
-        await message.reply_text("رمز root را بفرست. یک رمز قوی بین ۷ تا ۱۲۸ کاراکتر انتخاب کن. ربات تلاش می‌کند پیام را حذف کند.")
-    elif step == "password":
+        keyboard = None
+        if linode_default(user_id, account_id):
+            keyboard = linode_keyboard(state, [[("🔐 استفاده از رمز پیش‌فرض این حساب", "use_default")]])
+        await message.reply_text("رمز root را بفرست (۷ تا ۱۲۸ کاراکتر). رمز پیش‌فرض را در منوی حساب تنظیم کن.",
+                                 reply_markup=keyboard)
+    elif step in ("password", "default_password"):
         await delete_secret_message(message)
-        if not 7 <= len(value) <= 128:
-            await message.reply_text("رمز باید بین ۷ و ۱۲۸ کاراکتر باشد.")
+        if not 7 <= len(value) <= 128 or not value.isprintable() or value != message.text:
+            await message.reply_text("رمز باید ۷ تا ۱۲۸ کاراکتر و بدون فاصله در ابتدا و انتها باشد.")
             return
-        form = state["form"]
-        form["root_pass"] = value
-        price = linode.price(state["plan"], form["region"])
-        state["step"] = "create_confirm"
-        await message.reply_text(
-            f"سرور: {form['label']}\nمنطقه: {form['region']}\nایمیج: {state['image_label']}\n"
-            f"پلن: {state['plan'].get('label') or form['type']}\n{linode_plan_specs(state['plan'])}\n"
-            f"قیمت اعلام‌شده: ${price['hourly']:g}/ساعت، ${price['monthly']:g}/ماه (USD)",
-            reply_markup=linode_keyboard(state, [[(replacement_confirm_label(context), "confirm")]]),
-        )
+        if step == "default_password":
+            if account_id not in dict(linode_accounts(user_id)):
+                clear(context)
+                await message.reply_text("حساب پیدا نشد.")
+                return
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT OR REPLACE INTO linode_passwords VALUES (?,?,?)",
+                                 (user_id, account_id, SERVER_CIPHER.encrypt(value.encode())))
+            clear(context)
+            await message.reply_text("رمز پیش‌فرض این حساب رمزگذاری و ذخیره شد.", reply_markup=linode_account_menu(account_id))
+            return
+        await confirm_linode_creation(message, context, state, value)
     else:
         await message.reply_text("از دکمه‌های همین مرحله استفاده کن یا /cancel را بزن.")
 
@@ -10526,7 +10614,7 @@ if __name__ == "__main__":
         pattern=r"^(?:hetzner|he:add|hp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|new|replace|accounts|project_menu|billing|floating|float_(?:new|list|ipv4|ipv6|delete|assign|status|guest|detach)|poweron|shutdown|reboot|refresh|list|delete|password|reset_status|confirm))$",
     ))
     add(CallbackQueryHandler(
-        linode_button, pattern=r"^(?:linode|li:(?:details:[0-9]{1,19}:[0-9]{1,19}|add|key|new|servers|(?:account|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm))$",
+        linode_button, pattern=r"^(?:linode|li:(?:details:[0-9]{1,19}:[0-9]{1,19}|add|key|new|servers|(?:account|default|billing|new|servers|key|rename|accounts|creation):[0-9]{1,19})|lp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|boot|shutdown|reboot|refresh|list|delete|resize|confirm|forget|account|use_default))$",
     ))
     add(CallbackQueryHandler(kamatera_button, pattern=r"^(?:kamatera|km:(?:key|new|(?:account|key|new|servers|status|accounts_page|create_page):[0-9]{1,18}|make:[a-f0-9]{16}))$"))
     add(CallbackQueryHandler(
