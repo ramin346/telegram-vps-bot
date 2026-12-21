@@ -313,3 +313,22 @@ class NanVPS(IsolatedAsyncioTestCase):
         self.assertEqual(nanvps.options(catalog, form)[2], [(2, "Debian")])
         plan["osFamilies"] = []
         self.assertEqual(nanvps.options(catalog, form)[2], [])
+
+    async def test_cycle_remaining(self):
+        order = dict(ORDER, serverTime="2026-12-31T23:13:00Z")
+        key = nanvps.save(self.db, self.cipher, 7, "nx_old", order, "8.8.8.8")
+        other = dict(order, orderId="next")
+        new = nanvps.save(self.db, self.cipher, 7, "nx_new", other, "1.1.1.1")
+        bot.cycle_save(7, dict(key=key, remote=order["orderId"], ip="8.8.8.8", new_key=new,
+            new_remote="next", new_ip="1.1.1.1", domain="web.example.com", city="Miami",
+            due=1900000000, version="test", cap="1", paused=False))
+        with patch.object(nanvps, "request", side_effect=[order, nanvps.APIError(), dict(order,
+                serverTime="2026-12-31T23:59:40Z"), dict(other,status="expired")]):
+            await self.click("nan:cycles")
+            text = self.msg.reply_text.await_args.args[0]
+            self.assertIn("۴۷ دقیقه تا انقضا", text)
+            self.assertIn("زمان انقضا نامشخص", text)
+            await self.click("cycles")
+            text = self.msg.reply_text.await_args.args[0]
+            self.assertIn("کمتر از یک دقیقه", text)
+            self.assertIn("منقضی شده", text)

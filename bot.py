@@ -792,22 +792,40 @@ async def cycle_input(update, context, state, value):
         await msg.reply_text("ورودی، اتصال کلودفلر و اطلاعات سرویس را بررسی کن.")
 
 
+async def cycle_remaining(uid, current, prefix):
+    label = "جایگزین" if prefix else "فعلی"
+    ip = current.get(prefix + "ip") or "در انتظار IP"
+    left = "زمان انقضا نامشخص است"
+    try:
+        remote, _, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, current[prefix + "key"])
+        if remote == current[prefix + "remote"]:
+            order = await nanvps.request(token)
+            if order["orderId"] == remote:
+                left = nanvps.remaining(order)
+    except (nanvps.APIError, InvalidToken):
+        pass
+    return f"سرور {label} · {ip}\n⏳ {left}"
+
+
 async def cycle_ui(msg, uid, state, action, key):
     current = cycle_load(uid)
     if action == "cycles":
         if not current:
             return await msg.reply_text("از جزئیات سرویس فعال NanVPS که IP آن روی ساب است، «ساخت چرخه» را بزن.")
         state.update(step="cycle_menu", key=current["key"], version=current["version"])
-        rows = [[("▶️ ادامه" if current["paused"] else "⏸ توقف", "toggle")],
+        rows = [[("🔄 تازه‌سازی زمان باقی‌مانده", "cycles")],
+                [("▶️ ادامه" if current["paused"] else "⏸ توقف", "toggle")],
                 [("حذف برنامه بدون تغییر DNS یا سرورها", "drop")], [("برگشت", "list")]]
         funds = "نامشخص"
         try:
             funds = await nanvps.balance(nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid))
         except nanvps.APIError:
             pass
+        prefixes = ("", "new_") if current.get("new_key") else ("",)
+        servers = "\n".join(await asyncio.gather(*(cycle_remaining(uid, current, x) for x in prefixes)))
         today = current.get("day") == cycle_day()
         due = datetime.fromtimestamp(current["due"], ZoneInfo("Asia/Tehran")).strftime("%m/%d %H:%M")
-        await msg.reply_text(f'{current["domain"]} · {current["city"]}\n{current["ip"]} · {current.get("new_ip","")}\n'
+        await msg.reply_text(f'{current["domain"]} · {current["city"]}\n{servers}\n'
             f'{"متوقف" if current["paused"] else "فعال"} · {current.get("note","انتظار برای خرید")}\n'
             f'موعد مرحله بعد به وقت تهران: {due}\n'
             f'امروز: {current.get("count",0) if today else 0} خرید · {current.get("spent","0") if today else 0} از {current["cap"]} دلار\n'
@@ -11538,7 +11556,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
         r"^(?:nan:(?:cycles|list|add|buy|balance|wallet|(?:view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|toggle|drop|extend|(?:pick|more)[0-9]{1,5}))$"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|extend|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))

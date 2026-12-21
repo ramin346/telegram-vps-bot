@@ -1,5 +1,5 @@
 """NanVPS public order API. Each order has a separate bearer token."""
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from zoneinfo import ZoneInfo
 
@@ -71,6 +71,24 @@ async def request(token, action=None):
     raise APIError("پاسخ NanVPS قابل پردازش نبود. وضعیت سفارش را بررسی کن.")
 
 
+def remaining(order):
+    if order.get("status") == "expired":
+        return "منقضی شده"
+    try:
+        expiry = datetime.fromisoformat(order["expiresAt"].replace("Z", "+00:00"))
+        clock = order.get("serverTime")
+        now = datetime.fromisoformat(clock.replace("Z", "+00:00")) if clock else datetime.now(timezone.utc)
+        seconds = (expiry - now).total_seconds()
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return "زمان انقضا نامشخص است"
+    if seconds <= 0:
+        return "منقضی شده"
+    if seconds < 60:
+        return "کمتر از یک دقیقه تا انقضا"
+    minutes = str(int(seconds // 60)).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+    return f"{minutes} دقیقه تا انقضا"
+
+
 def describe(order, name):
     server = order.get("server") or {}
     traffic = order.get("traffic") or {}
@@ -82,7 +100,7 @@ def describe(order, name):
         pass
     rows = [f"🖥 NanVPS · {name}", f"نوع: {order['type'].upper()} · سفارش: {order.get('status') or '—'}",
             f"وضعیت سرور: {server.get('state') or '—'}", f"IP: {server.get('ip') or '—'}",
-            f"انقضا: {expires}"]
+            f"انقضا: {expires}", f"⏳ {remaining(order)}"]
     for key, label in (("ipv6", "IPv6"), ("os", "سیستم‌عامل"), ("username", "کاربر SSH")):
         if server.get(key):
             rows.append(f"{label}: {server[key]}")
