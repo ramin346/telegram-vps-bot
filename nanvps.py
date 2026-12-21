@@ -149,8 +149,9 @@ def options(catalog, form):
         if "region" not in form:
             return "region", "شهر", [(r["id"], r["city"]) for r in catalog["regions"] if r["id"] in plan["regions"]]
         if "os" not in form:
+            families = plan.get("osFamilies")  # null means no family restriction
             return "os", "سیستم‌عامل", [(o["id"], o["name"]) for o in catalog["os"]
-                                         if o["family"] in plan["osFamilies"]]
+                                         if families is None or o["family"] in families]
         return "hours", "مدت", [(h, f"{h} ساعت") for h in catalog["periodsHours"]]
     except (TypeError, KeyError, StopIteration):
         raise APIError("فهرست پلن‌ها معتبر نیست.") from None

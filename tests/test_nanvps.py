@@ -282,3 +282,14 @@ class NanVPS(IsolatedAsyncioTestCase):
             result = subprocess.run(["bash","-c",stub.replace("active","inactive")+script],
                                     capture_output=True, text=True, check=True)
             self.assertEqual(result.stderr, "")
+
+    def test_catalog_nullable_os_families(self):
+        plan = dict(id="vc2-1c-1gb", osFamilies=None)
+        catalog = dict(plans=[plan], os=[dict(id=1, family="ubuntu", name="Ubuntu"),
+                                         dict(id=2, family="debian", name="Debian")])
+        form = dict(plan=plan["id"], region="ams")
+        self.assertEqual(nanvps.options(catalog, form)[2], [(1, "Ubuntu"), (2, "Debian")])
+        plan["osFamilies"] = ["debian"]
+        self.assertEqual(nanvps.options(catalog, form)[2], [(2, "Debian")])
+        plan["osFamilies"] = []
+        self.assertEqual(nanvps.options(catalog, form)[2], [])
