@@ -94,3 +94,69 @@ class NanVPS(IsolatedAsyncioTestCase):
             await click("confirm")
             api.assert_not_awaited()
             self.assertFalse(self.db.execute("SELECT * FROM nanvps_orders").fetchall())
+
+    async def click(self, action):
+        if not action.startswith("nan:"):
+            action = "nx:" + self.ctx.user_data["nanvps"]["nonce"] + ":" + action
+        self.query.data = action
+        await bot.nan_button(self.update, self.ctx)
+
+    async def prepare(self):
+        await self.click("nan:wallet")
+        self.msg.text = "nb_example"
+        await bot.handle_text(self.update, self.ctx)
+        self.assertEqual(nanvps.wallet(self.db, self.cipher, 7), "nb_example")
+        with self.assertRaises(nanvps.APIError):
+            nanvps.wallet(self.db, self.cipher, 9)
+        await self.click("nan:buy")
+        for _ in range(4):
+            await self.click("pick0")
+        self.assertNotIn("nb_example", str(self.ctx.user_data))
+
+    async def test_dual_save_and_restart(self):
+        catalog = dict(plans=[dict(id="small", vcpu=1, ramMb=512, diskGb=10, regions=["ewr"],
+                                   osFamilies=["debian"])], regions=[dict(id="ewr", city="Newark")],
+                       os=[dict(id=1, name="Debian", family="debian")], periodsHours=[24])
+        calls = []
+        async def api(path, **kw):
+            if path == "/buy":
+                calls.append(kw["body"])
+                return dict(orderId="test-order", token="nx_example")
+            return {"/catalog": {"vps": catalog}, "/price": {"priceUsd": 1}, "/balance": {"balanceUsd": 5}}[path]
+        with patch.object(nanvps, "commerce", api):
+            await self.prepare()
+            self.assertFalse(calls)
+            await self.click("confirm")
+            await bot.nan_button(self.update, self.ctx)
+            self.assertEqual(calls, [dict(plan="small", region="ewr", os=1, hours=24, type="vps",
+                                          payinCurrency="BALANCE", balanceToken="nb_example")])
+        archive = database_backup.export_file(database_backup.snapshot(self.db), self.cipher, "test-password")
+        database_backup.replace_data(self.db, database_backup.restore_file(archive, "test-password", self.cipher))
+        self.assertEqual(nanvps.credentials(self.db, self.cipher, 7, 1)[2], "nx_example")
+        self.ctx.bot = AsyncMock()
+        with patch.object(nanvps, "request", side_effect=[dict(ORDER, server=None), ORDER]):
+            await bot.nan_delivery_job(self.ctx)
+            self.ctx.bot.send_message.assert_not_awaited()
+            self.db.execute("UPDATE nanvps_pending SET due=0")
+            await bot.nan_delivery_job(self.ctx)
+            await bot.nan_delivery_job(self.ctx)
+        self.ctx.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.ctx.bot.send_message.await_args.kwargs["chat_id"], 7)
+        self.assertEqual(self.db.execute("SELECT host FROM servers").fetchall(), [("8.8.8.8",)])
+        self.assertEqual(self.db.execute("SELECT name FROM server_folders").fetchone()[0], "NanVPS")
+        self.assertFalse(self.db.execute("SELECT * FROM nanvps_pending").fetchall())
+
+    async def test_renew_rechecks_cost(self):
+        key = nanvps.save(self.db, self.cipher, 7, "nx_example", ORDER, "8.8.8.8")
+        self.db.execute("INSERT INTO nanvps_balances VALUES(7,?)", (self.cipher.encrypt(b"nb_example"),))
+        order = dict(ORDER, extend={"prices": {"24": 1}})
+        with patch.object(nanvps, "request", return_value=order), patch.object(nanvps, "balance", return_value=5), \
+                patch.object(nanvps, "commerce", return_value=ORDER) as api:
+            for price in (2, 2):
+                await self.click(f"nan:view:{key}")
+                await self.click("extend")
+                await self.click("pick0")
+                order["extend"]["prices"]["24"] = price
+                await self.click("confirm")
+            api.assert_awaited_once_with("/extend", bearer="nx_example",
+                                         body=dict(hours=24, balanceToken="nb_example", payinCurrency="BALANCE"))

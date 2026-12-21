@@ -456,6 +456,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM aws_accounts
         UNION ALL SELECT 1 FROM doprax_accounts
         UNION ALL SELECT 1 FROM nanvps_orders
+        UNION ALL SELECT 1 FROM nanvps_balances
         UNION ALL SELECT 1 FROM nocthost_accounts
         UNION ALL SELECT 1 FROM gcore_accounts
         UNION ALL SELECT 1 FROM gcore_profiles
@@ -646,7 +647,9 @@ async def nan_order(uid, key):
 async def nan_menu(message, uid, page=0):
     orders = ADMIN_DB.execute("SELECT id,name,ip FROM nanvps_orders WHERE user_id=? ORDER BY id DESC LIMIT 9 OFFSET ?",
                               (uid, page*8)).fetchall()
-    rows = [[colored_button("➕ افزودن سرور خریداری‌شده", "nan:add")]]
+    rows = [[colored_button("🛒 خرید VPS", "nan:buy"), colored_button("💰 موجودی", "nan:balance")],
+            [colored_button("🔑 ثبت یا تغییر کلید موجودی", "nan:wallet")],
+            [colored_button("➕ افزودن سرور خریداری‌شده", "nan:add")]]
     for key, name, ip in orders[:8]:
         rows.append([colored_button(f"{name[:23]} · {ip or 'بدون IP'}", f"nan:view:{key}")])
     pages = []
@@ -657,7 +660,7 @@ async def nan_menu(message, uid, page=0):
     if pages:
         rows.append(pages)
     rows.append([colored_button("☁️ دیتاسنترها", "datacenters")])
-    await message.reply_text("🖥 NanVPS\nبرای هر سرور، توکن سفارش خودش را یک‌بار اضافه کن.",
+    await message.reply_text("🖥 NanVPS\n📦 سرویس‌های من · خریدهای ربات خودکار اینجا ذخیره می‌شوند.",
                              reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -668,6 +671,8 @@ async def nan_details(message, state, key, name, order):
     state.update(step="details", key=key, name=name)
     rows = []
     if order.get("status") == "active":
+        if (order.get("extend") or {}).get("prices"):
+            rows.append([("📅 تمدید با موجودی", "extend")])
         actions = list(nanvps.POWER) if order["type"] == "vps" else ["reboot"]
         rows.append([(nanvps.POWER[action], action) for action in actions])
         if server.get("password"):
@@ -680,6 +685,147 @@ async def nan_details(message, state, key, name, order):
     if order["type"] == "vps" and order.get("status") == "active":
         markup = datacenter_node_controls(state, markup, address)
     await message.reply_text(nanvps.describe(order, name), reply_markup=markup)
+
+
+async def nan_picker(msg, state, page=0):
+    field, title, choices = state["choices"]
+    start = page * 8
+    if start >= len(choices):
+        raise nanvps.APIError("گزینه‌ای در دسترس نیست.")
+    rows = [[(label, f"pick{i}")] for i, (_, label) in enumerate(choices[start:start+8], start)]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"more{page-1}"))
+    if start + 8 < len(choices):
+        pages.append(("بعدی", f"more{page+1}"))
+    if pages:
+        rows.append(pages)
+    rows.append([("انصراف", "list")])
+    await msg.reply_text(f"NanVPS · {title} را انتخاب کن.", reply_markup=nonce_keyboard(state, rows, "nx"))
+
+
+async def nan_quote(uid, state):
+    form = state["form"]
+    if state["key"]:
+        _, order = await nan_order(uid, state["key"])
+        prices = (order.get("extend") or {}).get("prices") or {}
+        value = prices.get(str(form["hours"]))
+    else:
+        params = {k: v for k, v in form.items() if k != "os"}
+        value = (await nanvps.commerce("/price", params=params)).get("priceUsd")
+    price = nanvps.amount(value)
+    if price <= 0:
+        raise nanvps.APIError("قیمت قابل تأیید نیست.")
+    return price
+
+
+async def nan_checkout(msg, uid, state, action, key):
+    wallet = nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
+    fingerprint = hashlib.sha256(wallet.encode()).hexdigest()
+    if action in ("buy", "extend"):
+        state.clear()
+        state.update(step="choose", key=key, wallet_id=fingerprint, labels=[], form={})
+        if action == "extend":
+            name, order = await nan_order(uid, key)
+            prices = (order.get("extend") or {}).get("prices") or {}
+            state["labels"].append(name + " · " + (nan_address(order) or order["orderId"]))
+            state["choices"] = ("hours", "مدت تمدید", [
+                (int(h), f"{h} ساعت · {nanvps.amount(p)} USD") for h, p in prices.items() if h.isdigit()])
+        else:
+            state["form"]["type"] = "vps"
+            state["catalog"] = (await nanvps.commerce("/catalog")).get("vps")
+            state["choices"] = nanvps.options(state["catalog"], state["form"])
+        return await nan_picker(msg, state)
+    if fingerprint != state.get("wallet_id"):
+        raise nanvps.APIError("کلید موجودی تغییر کرده است. دوباره شروع کن.")
+    if action.startswith("more") and state.get("step") == "choose":
+        return await nan_picker(msg, state, int(action[4:]))
+    if action.startswith("pick") and state.get("step") == "choose":
+        field, _, choices = state["choices"]
+        index = int(action[4:])
+        if index >= len(choices):
+            raise nanvps.APIError("گزینه معتبر نیست.")
+        value, label = choices[index]
+        state["form"][field] = value
+        state["labels"].append(label)
+        if field != "hours":
+            state["choices"] = nanvps.options(state["catalog"], state["form"])
+            return await nan_picker(msg, state)
+        state.pop("catalog", None)
+        price = await nan_quote(uid, state)
+        funds = await nanvps.balance(wallet)
+        state.update(step="confirm_payment", price=price)
+        title = "تمدید" if key else "خرید"
+        rows = [[("انصراف", "list")]]
+        if funds >= price:
+            rows.insert(0, [(f"✅ تأیید {title} و پرداخت", "confirm")])
+        await msg.reply_text(f"{title} NanVPS\n" + "\n".join(state["labels"]) +
+                             f"\nهزینه: {price} دلار · موجودی: {funds} دلار" +
+                             ("\nموجودی کافی نیست." if funds < price else ""),
+                             reply_markup=nonce_keyboard(state, rows, "nx"))
+        return
+    if action != "confirm" or state.get("step") != "confirm_payment":
+        raise nanvps.APIError("انتخاب معتبر نیست.")
+    state.pop("nonce")
+    state["step"] = "paying"
+    if await nan_quote(uid, state) != state["price"] or await nanvps.balance(wallet) < state["price"]:
+        raise nanvps.APIError("قیمت تغییر کرده یا موجودی کافی نیست. دوباره بررسی کن.")
+    body = dict(state["form"], balanceToken=wallet, payinCurrency="BALANCE")
+    if key:
+        remote, _, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+        result = await nanvps.commerce("/extend", bearer=token, body=body)
+        if result.get("orderId") != remote:
+            raise nanvps.APIError("نتیجه تمدید مشخص نیست. انقضا را بررسی کن.")
+        text = "درخواست تمدید ثبت شد."
+    else:
+        result = await nanvps.commerce("/buy", body=body)
+        key = nanvps.store_purchase(ADMIN_DB, SERVER_CIPHER, uid, result)
+        text = "✅ سفارش در «سرویس‌های من» ذخیره شد. پس از آماده شدن، اطلاعات SSH را می‌فرستم."
+    state.clear()
+    await msg.reply_text(text, reply_markup=InlineKeyboardMarkup([[colored_button("مشاهده سرویس", f"nan:view:{key}")]]))
+
+
+async def nan_delivery_job(context):
+    now = int(time.time())
+    db = ADMIN_DB
+    tasks = db.execute("""SELECT o.id,o.user_id,p.attempts FROM nanvps_pending p
+        JOIN nanvps_orders o ON o.id=p.order_id WHERE p.due<=? ORDER BY p.due LIMIT 8""", (now,)).fetchall()
+    for key, uid, attempts in tasks:
+        with db:
+            db.execute("UPDATE nanvps_pending SET due=?,attempts=attempts+1 WHERE order_id=?",
+                       (now + min(300, 15 * (attempts + 1)), key))
+        if not user_has_access(uid):
+            continue
+        try:
+            name, order = await nan_order(uid, key)
+            if not db.execute("SELECT 1 FROM nanvps_orders WHERE id=? AND user_id=? AND remote=?",
+                              (key, uid, order["orderId"])).fetchone() or not user_has_access(uid):
+                continue
+            server = order.get("server") or {}
+            password, address = server.get("password"), nan_address(order)
+            if order.get("status") in ("expired", "destroyed", "refunded", "cancelled", "error"):
+                text = f"سفارش NanVPS · {escape(name)} به وضعیت {escape(order['status'])} رسید."
+            elif order.get("status") == "active" and server.get("state") == "running" and password and address:
+                username = server.get("username") or "root"
+                if db.execute("SELECT 1 FROM servers WHERE user_id=? AND host=? AND port=22 AND username=?",
+                              (uid, address, username)).fetchone():
+                    note = "ورودی SSH از قبل وجود داشت و تغییر نکرد."
+                else:
+                    cloud_saved.add(db, uid, "NanVPS", order["orderId"], "", name, username,
+                                    SERVER_CIPHER.encrypt(password.encode()), address=address)
+                    note = "در «سرورهای من» در پوشهٔ NanVPS ذخیره شد."
+                text = (f"✅ NanVPS · {escape(name)} آماده شد. {note}\nIP: <code>{address}</code>"
+                        f"\nکاربر: <code>{escape(username)}</code>\nرمز: <code>{escape(password)}</code>")
+            elif attempts >= 300:
+                text = "اطلاعات SSH هنوز کامل نیست. از جزئیات سرویس، ذخیره را دستی انجام بده."
+            else:
+                continue
+            await context.bot.send_message(chat_id=uid, text=text, parse_mode="HTML", protect_content=True,
+                reply_markup=InlineKeyboardMarkup([[colored_button("مشاهده سرویس", f"nan:view:{key}")]]))
+            with db:
+                db.execute("DELETE FROM nanvps_pending WHERE order_id=?", (key,))
+        except (TelegramError, nanvps.APIError, InvalidToken):
+            continue
 
 
 async def nan_button(update, context):
@@ -701,6 +847,16 @@ async def nan_button(update, context):
             state = context.user_data["nanvps"] = {}
             _, action, *args = q.data.split(":")
             key = int(args[0]) if args else 0
+        if action == "wallet":
+            state["step"] = "wallet"
+            return await msg.reply_text("کلید موجودی NanVPS با پیشوند nb_ را بفرست. این کلید اجازهٔ خرید و تمدید می‌دهد.")
+        if action == "balance":
+            funds = await nanvps.balance(nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid))
+            return await msg.reply_text(f"موجودی NanVPS: {funds} دلار", reply_markup=InlineKeyboardMarkup([
+                [colored_button("برگشت به NanVPS", "nan:list")]]))
+        if (action in ("buy", "extend") or action.startswith(("pick", "more"))
+                or (action == "confirm" and state.get("step") == "confirm_payment")):
+            return await nan_checkout(msg, uid, state, action, key)
         if action in ("list", "page"):
             clear(context)
             return await nan_menu(msg, uid, key if action == "page" else 0)
@@ -724,6 +880,7 @@ async def nan_button(update, context):
             state.clear()
             if operation == "forget":
                 with ADMIN_DB:
+                    ADMIN_DB.execute("DELETE FROM nanvps_pending WHERE order_id IN (SELECT id FROM nanvps_orders WHERE id=? AND user_id=?)", (key, uid))
                     ADMIN_DB.execute("DELETE FROM nanvps_orders WHERE id=? AND user_id=?", (key, uid))
                 return await nan_menu(msg, uid)
             _, _, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
@@ -771,6 +928,14 @@ async def nan_text(update, context):
         return await nan_menu(msg, uid)
     await delete_secret_message(msg)
     try:
+        if state["step"] == "wallet":
+            funds = await nanvps.balance(value)
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT OR REPLACE INTO nanvps_balances VALUES(?,?)",
+                                 (uid, SERVER_CIPHER.encrypt(value.encode())))
+            clear(context)
+            await msg.reply_text(f"کلید موجودی ذخیره شد. موجودی: {funds} دلار")
+            return await nan_menu(msg, uid)
         order = await nanvps.request(value)
     except nanvps.APIError as exc:
         await msg.reply_text(str(exc))
@@ -10643,7 +10808,7 @@ async def handle_text(update, context):
     if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
-    if state.get("nanvps", {}).get("step") in ("token", "rename"):
+    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename"):
         await nan_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -10948,8 +11113,8 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
-        r"^(?:nan:(?:list|add|(?:view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm))$"
+        r"^(?:nan:(?:list|add|buy|balance|wallet|(?:view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|extend|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
@@ -11055,6 +11220,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(education_job, interval=60, first=35)
     application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
+    application.job_queue.run_repeating(nan_delivery_job, interval=15, first=8)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
     pending_update = ADMIN_DB.execute(
