@@ -316,25 +316,36 @@ class Downloader:
         path = self.path(j)
         audio, mux = path.with_suffix(".audio"), path.with_suffix(".mux")
         try:
+            merged = False
             for index, track in enumerate(tracks):
+                if index:
+                    if await social_media.playable_audio(path):
+                        break
+                    merged = True
                 ext = track["ext"]
                 if j.part != ext:
                     j.validator = ""
                 j.part = ext
                 j.note = ("دریافت صدا" if index else "دریافت تصویر") if len(tracks) > 1 else ""
                 await self.fetch(j, session, track, title)
-            if len(tracks) == 2:
+            if merged:
                 total = path.stat().st_size + audio.stat().st_size
                 if total > LIMIT or shutil.disk_usage(self.root).free < total + RESERVE:
                     raise Rejected("فضای کافی برای ترکیب صدا و تصویر نیست.")
                 j.note = "در حال ترکیب صدا و تصویر…"
                 await self.report(j)
-                await social_media.merge(path, audio, mux)
+                try:
+                    await social_media.merge(path, audio, mux, tracks[1]["ext"])
+                except ValueError:
+                    raise Rejected("ترکیب صدای یوتیوب با تصویر ناموفق بود.") from None
                 j.total = mux.stat().st_size
                 if j.total > LIMIT:
                     raise Rejected("حجم فایل ترکیبی بیش از حد مجاز است.")
                 mux.replace(path)
                 j.name = title + ".mp4"
+            if not instagram and (merged or len(tracks) == 1) and not await social_media.playable_audio(path):
+                j.validator = ""
+                raise Rejected("صدای قابل پخش برای این ویدیوی یوتیوب پیدا نشد. فایل بی‌صدا ارسال نشد.")
             j.note = j.part = j.validator = ""
         finally:
             audio.unlink(missing_ok=True)
@@ -343,7 +354,7 @@ class Downloader:
     async def fetch(self, j, session, track=None, title=""):
         url = checked(track["url"] if track else self.cipher.decrypt(j.source.encode()).decode())
         path = self.path(j)
-        if j.part == "m4a":
+        if j.part in ("m4a", "webm"):
             path = path.with_suffix(".audio")
         offset = path.stat().st_size if path.exists() and j.validator else 0
         headers = {"Accept-Encoding": "identity"}
@@ -491,7 +502,7 @@ class Downloader:
 
     def view(self, j):
         path = self.path(j)
-        if j.part == "m4a":
+        if j.part in ("m4a", "webm"):
             path = path.with_suffix(".audio")
         n = path.stat().st_size if path.exists() else 0
         speed = self.rates.get(j.key, 0) if j.state == "running" else 0

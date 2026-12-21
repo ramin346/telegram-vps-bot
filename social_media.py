@@ -58,15 +58,22 @@ def select(data, instagram):
             items.append([track(best, "jpg" if best.get("photo") else "mp4")])
             continue
         videos = [f for f in formats if f.get("ext") == "mp4" and f.get("vcodec") != "none"]
-        audio = [f for f in formats if f.get("ext") == "m4a" and f.get("vcodec") == "none"]
+        audio = [f for f in formats if f.get("ext") in ("m4a", "mp4", "webm")
+                 and f.get("vcodec") == "none" and f.get("acodec") != "none"]
         videos = [f for f in videos if audio or f.get("acodec") != "none"]
         if not videos:
             raise ValueError
+
+        def has_audio(fmt):
+            return fmt.get("acodec") not in (None, "", "none", "unknown")
+
         best = max(videos, key=lambda f: (f.get("height") or 0, f.get("fps") or 0,
-                                         f.get("acodec") != "none", f.get("tbr") or 0))
+                                         has_audio(f), f.get("tbr") or 0))
         pair = [track(best, "mp4")]
-        if best.get("acodec") == "none":
-            pair.append(track(max(audio, key=lambda f: f.get("abr") or f.get("tbr") or 0), "m4a"))
+        if audio:
+            sound = max(audio, key=lambda f: (f.get("language_preference") or 0,
+                        f["ext"] != "webm", f.get("abr") or f.get("tbr") or 0))
+            pair.append(track(sound, "webm" if sound["ext"] == "webm" else "m4a"))
         items.append(pair)
     return items
 
@@ -131,12 +138,28 @@ async def audio_only(video, output):
                 "-f", "ipod", str(output), timeout=600)
 
 
-async def merge(video, audio, output):
+async def playable_audio(video):
+    """Require decoded samples, even when format metadata claims audio is present."""
     import imageio_ffmpeg
-    local = ("-protocol_whitelist", "file", "-f", "mov", "-i")
+    try:
+        pcm = await child(imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error",
+                          "-protocol_whitelist", "file", "-f", "mov", "-i", str(video),
+                          "-map", "0:a:0", "-frames:a", "1", "-ac", "1", "-ar", "8000",
+                          "-f", "s16le", "pipe:1", timeout=30)
+    except ValueError:
+        return False
+    return bool(pcm)
+
+
+async def merge(video, audio, output, audio_ext="m4a"):
+    import imageio_ffmpeg
+    local = ("-protocol_whitelist", "file", "-f")
+    container = "matroska" if audio_ext == "webm" else "mov"
+    codec = ("-c:a", "aac", "-b:a", "160k") if audio_ext == "webm" else ("-c:a", "copy")
     await child(imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
-                *local, str(video), *local, str(audio), "-map", "0:v:0", "-map", "1:a:0",
-                "-c", "copy", "-map_metadata", "-1", "-f", "mp4", str(output), timeout=900)
+                *local, "mov", "-i", str(video), *local, container, "-i", str(audio),
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", *codec,
+                "-map_metadata", "-1", "-f", "mp4", str(output), timeout=900)
 
 
 if __name__ == "__main__":

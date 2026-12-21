@@ -73,3 +73,35 @@ class Social(IsolatedAsyncioTestCase):
         d.inspect_header(result.read_bytes()[:64], "mp4")
         d.inspect_header(track.read_bytes()[:64], "m4a")
         self.assertGreater(track.stat().st_size, 1000)
+
+    async def test_youtube_missing_metadata_or_incorrect_audio(self):
+        video, audio = self.root / "silent.mp4", self.root / "sound.webm"
+        await media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i",
+                          "color=size=64x64:duration=1", "-f", "lavfi", "-i", "sine=duration=1",
+                          "-map", "0:v", "-c:v", "mpeg4", str(video), "-map", "1:a", "-c:a", "libopus", str(audio))
+        self.assertFalse(await media.playable_audio(video))
+        async def fetch(job, session, track, title):
+            target = self.manager.path(job)
+            if track["ext"] == "webm":
+                target = target.with_suffix(".audio")
+                target.write_bytes(audio.read_bytes())
+            else:
+                target.write_bytes(video.read_bytes())
+
+        self.manager.fetch = fetch
+        self.manager.upload = AsyncMock()
+        for codec in (None, "aac"):
+            formats = [dict(ext="mp4", acodec=codec, url="https://example.org/video"),
+                       dict(ext="webm", vcodec="none", acodec="opus", url="https://example.org/audio")]
+            items = media.select({"formats": formats}, False)
+            job = self.manager.enqueue("https://youtu.be/BaW_jenozKc")
+            with patch.object(media, "resolve", return_value=items):
+                await self.manager.run(job)
+            self.assertEqual(job.state, "done", job.note)
+            self.assertTrue(await media.playable_audio(self.manager.path(job)))
+        self.manager.upload.reset_mock()
+        job = self.manager.enqueue("https://youtu.be/BaW_jenozKc")
+        with patch.object(media, "resolve", return_value=[[items[0][0]]]):
+            await self.manager.run(job)
+        self.assertEqual(job.state, "failed")
+        self.manager.upload.assert_not_awaited()

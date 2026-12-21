@@ -217,6 +217,12 @@ class Downloads(IsolatedAsyncioTestCase):
         self.assertIsNone(self.uploaded)
 
     async def test_youtube_signed_media_to_telegram(self):
+        import imageio_ffmpeg
+        path = self.manager.root / "input.mp4"
+        await d.social_media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error",
+            "-f", "lavfi", "-i", "color=size=64x64:duration=1",
+            "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "mpeg4", "-c:a", "aac", str(path))
+        self.file = path.read_bytes()
         media_url = await self.fixture()
         job = self.manager.enqueue("https://youtu.be/BaW_jenozKc?si=test")
         track = dict(url=media_url, ext="mp4", headers={})
