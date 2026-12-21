@@ -124,6 +124,7 @@ class Social(IsolatedAsyncioTestCase):
         self.manager.fetch = fetch
         for fmt in ("mp3", "m4a"):
             job = self.manager.enqueue("https://youtu.be/BaW_jenozKc", choose=True)
+            await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=77), data=f"dl:pick:{job.key}:qualities"))
             with patch.object(media, "resolve", return_value=items):
                 await self.manager.run(job)
             self.assertEqual(job.state, "choose")
@@ -151,6 +152,7 @@ class Social(IsolatedAsyncioTestCase):
         items = media.select({"formats": formats}, False)
         job = self.manager.enqueue("https://youtu.be/BaW_jenozKc", choose=True)
         with patch.object(media, "resolve", return_value=items), patch.object(media, "playable_audio", return_value=True):
+            await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=77), data=f"dl:pick:{job.key}:qualities"))
             await self.manager.run(job)
             cipher = self.manager.cipher
             await self.manager.close()
@@ -162,3 +164,34 @@ class Social(IsolatedAsyncioTestCase):
             await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=77), data=f"dl:pick:{job.key}:360"))
             await self.manager.download(job, None)
             self.assertEqual(self.manager.fetch.await_args.args[2]["url"], "https://example.org/360")
+
+    async def test_first_reply_requires_choice_before_network(self):
+        from types import SimpleNamespace
+        import bot
+        msg = AsyncMock()
+        msg.reply_text.return_value.message_id = 12
+        ctx = SimpleNamespace(user_data={}, bot_data={"downloader": self.manager})
+        update = SimpleNamespace(message=msg, effective_chat=SimpleNamespace(type="private"),
+                                 effective_user=SimpleNamespace(id=1))
+        self.manager.fetch = AsyncMock()
+        with patch.object(bot, "MAIN_OWNER_ID", 1, create=True), patch.object(media, "resolve") as resolve:
+            for link in ("https://youtu.be/BaW_jenozKc", "https://www.instagram.com/reel/Test123/"):
+                msg.text = link
+                await bot.handle_text(update, ctx)
+                sent = msg.reply_text.await_args
+                self.assertNotIn("در حال دانلود", sent.args[0])
+                actions = {b.callback_data.split(":")[-1] for row in sent.kwargs["reply_markup"].inline_keyboard
+                           for b in row if b.callback_data.startswith("dl:pick:")}
+                self.assertEqual(actions, {"qualities", "best", "mp3", "m4a"})
+            await self.manager.start()
+            await asyncio.sleep(.05)
+            self.assertFalse(self.manager.tasks)
+            for job in self.manager.jobs.values():
+                self.assertEqual(job.state, "choose")
+                await self.manager.run(job)
+            resolve.assert_not_called()
+            self.manager.fetch.assert_not_called()
+            await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=12),
+                                                       data=f"dl:pick:{job.key}:mp3"))
+            self.assertEqual(job.output, "mp3")
+            self.assertEqual(job.state, "queue")

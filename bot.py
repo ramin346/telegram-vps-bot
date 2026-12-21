@@ -10592,7 +10592,7 @@ if __name__ == "__main__":
 
     add(CommandHandler("downloads", downloader_button))
     add(CallbackQueryHandler(downloader_button, pattern=(
-        r"^dl:(?:menu|page:[0-9]|pick:[a-f0-9]{20}:(?:best|mp3|m4a|[0-9]{1,5})|(?:pause|resume|cancel|delete|info|link|audio|send):[a-f0-9]{20})\Z"
+        r"^dl:(?:menu|page:[0-9]|pick:[a-f0-9]{20}:(?:qualities|photo|best|mp3|m4a|[0-9]{1,5})|(?:pause|resume|cancel|delete|info|link|audio|send):[a-f0-9]{20})\Z"
     )))
     application.add_handler(CallbackQueryHandler(
         education_button, pattern=r"^edu:vote:[0-9a-f]{16}:[01]$",

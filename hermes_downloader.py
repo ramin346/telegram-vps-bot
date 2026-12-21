@@ -200,7 +200,8 @@ class Downloader:
             raise Rejected("صف پر است. چند فایل را حذف کن.")
         j = Job(secrets.token_hex(10), self.cipher.encrypt(raw.encode()).decode(), time.time() + DAY)
         if choose and social:
-            j.output = ""
+            j.state, j.output = "choose", ""
+            j.options = ("qualities", "best", "mp3", "m4a")
             j.name = "Instagram" if "instagram.com/" in raw else "YouTube"
         elif choose and link.path.lower().endswith((".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")):
             j.output, j.state, j.options = "", "choose", ("best", "mp3", "m4a")
@@ -344,21 +345,34 @@ class Downloader:
         if not tracks:
             try:
                 items = await social_media.resolve(url)
+                if instagram and j.output in ("mp3", "m4a") and not j.expanded:
+                    videos = [(i, item) for i, item in enumerate(items) if item[0]["ext"] != "jpg"]
+                    if not videos:
+                        raise Rejected("این پست عکس است و صدا ندارد.")
+                    j.slide = videos[0][0]
                 tracks = items[j.slide]
             except (OSError, ValueError, IndexError, asyncio.TimeoutError):
                 raise Rejected(f"دریافت پست {site} ممکن نشد. عمومی بودن لینک، اتصال سرور و محدودیت ورود را بررسی کن.") from None
             if not j.expanded and len(items) > 1:
-                if len(self.jobs) + len(items) - 1 > 50:
+                remaining = [(i, item) for i, item in enumerate(items) if i != j.slide
+                             and not (j.output in ("mp3", "m4a") and item[0]["ext"] == "jpg")]
+                if len(self.jobs) + len(remaining) > 50:
                     raise Rejected("برای همهٔ اسلایدها در صف جا نیست.")
                 j.expanded = True
                 self.save(j)
-                for index, item in enumerate(items[1:], 1):
+                for index, item in remaining:
                     other = Job(secrets.token_hex(10), j.source, j.expires, slide=index,
                                 expanded=True, name=f"اسلاید {index+1}", output=j.output)
                     self.media[other.key] = item
                     self.save(other)
         title = ("Instagram-" + str(j.slide+1) if instagram else "YouTube") + "-" + j.key[:6]
         variants = tracks[0].get("variants", {})
+        if not j.output and tracks[0]["ext"] == "jpg":
+            j.options, j.state, j.name = ("photo",), "choose", title
+            j.note = "این اسلاید عکس است."
+            self.media[j.key] = tracks
+            self.save(j)
+            return
         if not j.output and tracks[0]["ext"] in ("mp4", "m4a", "webm"):
             video = ["best", *sorted(variants, key=int, reverse=True)[:16]] if tracks[0]["ext"] == "mp4" else []
             j.options = tuple(video + ["mp3", "m4a"])
@@ -522,6 +536,8 @@ class Downloader:
                         raise Rejected("ارسال به تلگرام ممکن نشد.")
 
     async def run(self, j):
+        if j.state == "choose":
+            return
         try:
             if j.state != "sending":
                 j.state, j.note = "running", ""
@@ -571,14 +587,23 @@ class Downloader:
 
     def view(self, j):
         if j.state == "choose":
-            labels = {"best": "🎬 بهترین کیفیت", "mp3": "🎵 فقط MP3", "m4a": "🎧 فقط M4A"}
+            labels = {"qualities": "🎞 انتخاب کیفیت", "photo": "📸 دانلود عکس", "best": "🎬 بهترین کیفیت", "mp3": "🎵 فقط MP3", "m4a": "🎧 فقط M4A"}
             choices = [button(labels.get(opt, f"🎬 {opt}p"), f"pick:{j.key}:{opt}")
                        for opt in j.options if opt not in ("mp3", "m4a")]
             rows = [choices[i:i+2] for i in range(0, len(choices), 2)]
-            rows.append([button(labels[opt], f"pick:{j.key}:{opt}") for opt in ("mp3", "m4a")])
+            if "mp3" in j.options:
+                rows.append([button(labels[opt], f"pick:{j.key}:{opt}") for opt in ("mp3", "m4a")])
             rows.append([button("❌ لغو", "cancel:"+j.key), button("📋 صف دانلود", "menu")])
+            if "qualities" in j.options:
+                return (f"📥 {j.name}\nچه فایلی می‌خوای؟\nبرای دیدن وضوح‌های موجود «انتخاب کیفیت» رو بزن."
+                        "\nبرای دریافت فقط صدا MP3 یا M4A رو انتخاب کن.", Keyboard(rows))
+            if "photo" in j.options:
+                return f"📸 {j.name}\n{j.note}", Keyboard(rows)
             hint = j.note or "برای جداسازی صدا، ویدیو موقتاً روی سرور دانلود می‌شود."
             return f"📥 {j.name}\nکیفیت تصویر یا فرمت صوتی را انتخاب کن.\n{hint}", Keyboard(rows)
+        if not j.output and j.state in ("queue", "running"):
+            return ("🔎 در حال بررسی کیفیت‌های موجود…\nدانلود فایل هنوز شروع نشده.", Keyboard([
+                [button("❌ لغو", "cancel:"+j.key), button("📋 صف دانلود", "menu")]]))
         path = self.path(j)
         if j.part in ("m4a", "webm"):
             path = path.with_suffix(".audio")
@@ -669,7 +694,8 @@ class Downloader:
         if action == "pick":
             if j.state != "choose" or len(args) != 2 or args[1] not in j.options:
                 return await msg.reply_text("این انتخاب دیگر فعال نیست.")
-            j.output, j.state, j.options, j.note = args[1], "queue", (), ""
+            j.output = "" if args[1] == "qualities" else args[1]
+            j.state, j.options, j.note = "queue", (), ""
             j.message = msg.message_id
             self.save(j)
             await self.report(j)
