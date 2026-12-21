@@ -1,6 +1,7 @@
 """Mizban Ertebat Cloud API."""
 
 import re
+from decimal import Decimal
 from html import escape
 
 import httpx
@@ -84,7 +85,7 @@ def field(row, *names, default="—"):
     return default
 
 
-async def account(token):
+async def account_data(token):
     raw = await _get(token, "me")
     root = unpack(raw)
     if not isinstance(root, dict):
@@ -98,6 +99,29 @@ async def account(token):
     unit = field(row, "currency", "currency_code", "unit", default="")
     if not unit and "balance" not in row:
         unit = "تومان" if "balance_toman" in row else "ریال" if "balance_irr" in row else ""
+    if not unit and isinstance(row.get("wallet"),dict):
+        unit = field(row["wallet"], "currency", "unit", default="")
+    return row, amount, unit
+
+
+async def balance(token):
+    _, raw, unit = await account_data(token)
+    text = raw.replace(",", "").replace("٬", "").replace("٫", ".").strip()
+    for suffix in ("تومان", "تومن", "ریال", "IRR", "IRT"):
+        if text.endswith(suffix):
+            unit, text = suffix, text[:-len(suffix)].strip()
+            break
+    if not re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        raise APIError("موجودی عددی دریافت نشد.")
+    if unit.upper() in ("IRR", "ریال", "ريال", "RIAL"):
+        return Decimal(text) / 10
+    if unit.upper() in ("", "IRT", "تومان", "تومن", "TOMAN", "TOMANS"):
+        return Decimal(text)
+    raise APIError("واحد موجودی شناخته نشد.")
+
+
+async def account(token):
+    row, amount, unit = await account_data(token)
     return f"👤 {field(row,'name','full_name','username','email',default='میزبان ارتباط')}\n💰 موجودی: {amount} {unit}".strip()
 
 

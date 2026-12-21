@@ -57,6 +57,7 @@ import host_monitor
 import kamatera
 import linode
 import mizbanertebat
+import shelter
 import license_codes
 import navigation
 import temporary_messages
@@ -426,6 +427,7 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS mizbanertebat_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+        shelter.init(db)
         nanvps.init(db)
         db.execute("CREATE TABLE IF NOT EXISTS nan_cycles(user_id INTEGER PRIMARY KEY,data TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
@@ -475,6 +477,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM nocthost_accounts
         UNION ALL SELECT 1 FROM gcore_accounts
         UNION ALL SELECT 1 FROM gcore_profiles
+        UNION ALL SELECT 1 FROM shelter_accounts
         UNION ALL SELECT 1 FROM mizbanertebat_accounts
         UNION ALL SELECT 1 FROM totp_accounts
         UNION ALL SELECT 1 FROM pasarguard_accounts
@@ -637,6 +640,7 @@ async def datacenters_button(update, context):
         [colored_button("کاماترا", "kamatera"), colored_button("Linode", "linode")],
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
+        [colored_button("🇮🇷 شلتر کلود", "sh:menu")],
         [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat"), colored_button("Doprax", "doprax")],
         [colored_button("🖥 NanVPS", "nan:list")],
         [colored_button("nocthost", "nocthost"), colored_button("Gcore CDN", "gcore")],
@@ -1838,6 +1842,224 @@ async def gcore_text(update, context):
         )
 
 
+def shelter_key(uid):
+    row = ADMIN_DB.execute("SELECT token FROM shelter_accounts WHERE user_id=?", (uid,)).fetchone()
+    return SERVER_CIPHER.decrypt(row[0]).decode() if row else None
+
+
+async def balance_alert_job(context):
+    db = ADMIN_DB
+    for provider, label, api in (("mizbanertebat", "میزبان ارتباط", mizbanertebat), ("shelter", "شلتر کلود", shelter)):
+        for uid, encrypted in db.execute(f"SELECT user_id,token FROM {provider}_accounts").fetchall():
+            if not user_has_access(uid):
+                continue
+            try:
+                value = await api.balance(SERVER_CIPHER.decrypt(encrypted).decode())
+                if not user_has_access(uid) or not db.execute(
+                        f"SELECT 1 FROM {provider}_accounts WHERE user_id=? AND token=?", (uid, encrypted)).fetchone():
+                    continue
+                row = db.execute("SELECT level FROM balance_levels WHERE user_id=? AND provider=?", (uid,provider)).fetchone()
+                previous = row[0] if row else 0
+                level = 2 if value < 100000 else 1 if value < 200000 else 0
+                if level == previous:
+                    continue
+                if level > previous:
+                    threshold = 100000 if level == 2 else 200000
+                    await context.bot.send_message(chat_id=uid, text=(
+                        f"⚠️ هشدار موجودی {label}\nموجودی از {threshold:,} تومان کمتر شده.\nموجودی فعلی: {value:,f} تومان"))
+                with db:
+                    db.execute("INSERT OR REPLACE INTO balance_levels VALUES(?,?,?)", (uid,provider,level))
+            except (InvalidToken, TelegramError, shelter.APIError, mizbanertebat.APIError,
+                    KeyError, ArithmeticError, TypeError, ValueError):
+                continue
+
+
+async def shelter_menu(msg, uid):
+    rows = [[colored_button("🔑 ثبت یا تغییر کلید", "sh:key")]]
+    if ADMIN_DB.execute("SELECT 1 FROM shelter_accounts WHERE user_id=?", (uid,)).fetchone():
+        rows[:0] = [[colored_button("🖥 سرورها", "sh:list"),colored_button("💰 موجودی", "sh:wallet")],
+                    [colored_button("ساخت ایران · ماهانه", "sh:monthly"),colored_button("ساخت ایران · ساعتی", "sh:hourly")]]
+    rows.append([colored_button("برگشت به دیتاسنترها", "datacenters")])
+    await msg.reply_text("🇮🇷 شلتر کلود\n🔔 هشدار زیر ۲۰۰ و ۱۰۰ هزار تومان", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def shelter_choices(msg, state, step, choices, page=0):
+    state.update(step=step, choices=choices)
+    start = page*8
+    rows = [[(label, f"pick{i}")] for i, (_,label) in enumerate(choices[start:start+8],start)]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"page{page-1}"))
+    if len(choices) > start+8:
+        pages.append(("بعدی", f"page{page+1}"))
+    if pages:
+        rows.append(pages)
+    rows.append([("⬅️ شلتر کلود","menu")])
+    title = {"servers":"سرورها","plan":"پلن","period":"دوره و هزینه","os":"سیستم‌عامل"}[step]
+    await msg.reply_text(f"شلتر کلود · {title} · {len(choices)} مورد", reply_markup=nonce_keyboard(state, rows,"shx"))
+
+
+async def shelter_text(update, context):
+    uid, msg = update.effective_user.id, update.message
+    state = context.user_data["shelter"]
+    value = msg.text.strip()
+    if state["step"] == "key":
+        await delete_secret_message(msg)
+        if not re.fullmatch(r"csk_[A-Za-z0-9_-]{43}",value):
+            return await msg.reply_text("کلید کامل با پیشوند csk_ را بفرست.")
+        try:
+            ping = await shelter.request(value,"/ping")
+            if not isinstance(ping,dict) or "customerNumber" not in ping:
+                raise shelter.APIError("پاسخ شلتر معتبر نیست.")
+        except shelter.APIError as exc:
+            return await msg.reply_text(str(exc))
+        try:
+            previous = shelter_key(uid)
+        except InvalidToken:
+            previous = None
+        if value != previous:
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT OR REPLACE INTO shelter_accounts VALUES(?,?)", (uid,SERVER_CIPHER.encrypt(value.encode())))
+                ADMIN_DB.execute("DELETE FROM balance_levels WHERE user_id=? AND provider='shelter'",(uid,))
+        clear(context)
+        await msg.reply_text(f"✅ اتصال شلتر تأیید شد · دسترسی {ping.get('keyScope','—')}")
+        return await shelter_menu(msg,uid)
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{2,62}",value):
+        return await msg.reply_text("نام ۳ تا ۶۳ حرفی مثل web-01 بفرست.")
+    state.update(step="confirm", operation="create", hostname=value, request_id=secrets.token_hex(16))
+    summary = f"ساخت سرور ایران · {value}\n{state['plan_label']}\n{state['os_label']}\n{state['cost']}"
+    if state["hourly"]:
+        summary += "\n" + shelter.HOURLY + "\nترافیک اضافه جداگانه محاسبه می‌شود."
+    await msg.reply_text(summary, reply_markup=nonce_keyboard(state,[[("تأیید ساخت و هزینه","confirm"),("لغو","menu")]],"shx"))
+
+
+async def shelter_button(update, context):
+    q = update.callback_query
+    await q.answer()
+    if not private_admin(update):
+        return
+    uid, msg = update.effective_user.id, q.message
+    try:
+        if q.data.startswith("sh:"):
+            clear(context)
+            state = context.user_data["shelter"] = {}
+            action = q.data.split(":")[1]
+            if action == "key":
+                state["step"] = "key"
+                return await msg.reply_text("کلید csk_ را بفرست. برای مدیریت و خرید، کلید Full بساز و IP خروجی ربات را در فهرست مجاز قرار بده.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("ساخت کلید شلتر",url="https://cloud.sheltertm.com/account/api")]]))
+        else:
+            _, nonce, action = q.data.split(":")
+            state = context.user_data.get("shelter",{})
+            if state.get("nonce") != nonce:
+                raise shelter.APIError("دکمه قدیمی است. دوباره انتخاب کن.")
+            state.pop("nonce")
+        if action == "menu":
+            clear(context)
+            return await shelter_menu(msg,uid)
+        token = shelter_key(uid)
+        if not token:
+            raise shelter.APIError("ابتدا کلید شلتر را ثبت کن.")
+        account = hashlib.sha256(token.encode()).hexdigest()
+        if state.setdefault("account",account) != account:
+            raise shelter.APIError("حساب تغییر کرد. دوباره انتخاب کن.")
+        if action == "wallet":
+            funds = await shelter.balance(token)
+            return await msg.reply_text(f"💰 موجودی شلتر: {funds:,f} تومان\nشارژ از پنل شلتر انجام می‌شود.",
+                reply_markup=InlineKeyboardMarkup([[colored_button("تازه‌سازی","sh:wallet"),colored_button("برگشت","sh:menu")]]))
+        if action == "list":
+            rows = await shelter.servers(token)
+            return await shelter_choices(msg,state,"servers",[(r["id"],datacenter_server_label(
+                r["hostname"],r["status"],next(iter(r.get("ips") or []),""))) for r in rows])
+        if action in ("monthly","hourly"):
+            state["hourly"] = action == "hourly"
+            return await shelter_choices(msg,state,"plan",await shelter.plans(token,state["hourly"]))
+        step = state.get("step")
+        if action.startswith("page"):
+            return await shelter_choices(msg,state,step,state["choices"],int(action[4:]))
+        if action.startswith("pick"):
+            value,label = state["choices"][int(action[4:])]
+            if step == "plan":
+                prices, images = await shelter.plan(token,state["hourly"],value)
+                state.update(slug=value,plan_label=label,images=images)
+                choices = [((months,irr), ("هر ساعت" if not months else f"{months} ماه") +
+                            f" · {shelter.toman(irr):,f} تومان") for months,irr in prices]
+                return await shelter_choices(msg,state,"period",choices)
+            if step == "period":
+                state.update(period=value,cost=label)
+                return await shelter_choices(msg,state,"os",state["images"])
+            if step == "os":
+                state.update(step="name",image=value,os_label=label)
+                return await msg.reply_text("نام سرور را بفرست. مثال web-01")
+            if step == "servers":
+                state["id"] = value
+                action = "detail"
+        if action == "confirm" and step == "confirm" and state["operation"] == "create":
+            clear(context)
+            prices, images = await shelter.plan(token,state["hourly"],state["slug"])
+            if tuple(state["period"]) not in prices or (state["image"],state["os_label"]) not in images:
+                raise shelter.APIError("قیمت یا سیستم‌عامل تغییر کرده. دوباره انتخاب کن.")
+            body = dict(planSlug=state["slug"], hostname=state["hostname"], osVirtId=state["image"])
+            if not state["hourly"]:
+                body["periodMonths"] = state["period"][0]
+            with ADMIN_DB:
+                ADMIN_DB.execute("INSERT INTO shelter_orders VALUES(?,?,?,?)",
+                    (uid,state["request_id"],state["hostname"],int(time.time())))
+            await shelter.request(token,"/servers/hourly" if state["hourly"] else "/servers",
+                                  body=body,purchase=state["request_id"])
+            return await msg.reply_text("✅ سفارش شلتر ثبت شد. رمز اولیه را از پنل شلتر بگیر.",
+                reply_markup=InlineKeyboardMarkup([[colored_button("مشاهده سرورها","sh:list")]]))
+        path = "/servers/"+shelter.path(state["id"])
+        if action == "detail":
+            row = await shelter.request(token,path)
+            if row["id"] != state["id"]:
+                raise shelter.APIError("شناسه سرور مطابقت ندارد.")
+            state.update(step="detail",hostname=row["hostname"],hourly=row["billing"]=="hourly")
+            ips = row.get("ips") or []
+            lines = [escape(row["hostname"]), f'{row["status"]} · {row["region"]} · {row["billing"]}',
+                     shelter.specs(row), escape(row["plan"]["name"])]
+            lines.extend(f"<code>{escape(ip)}</code>" for ip in ips)
+            if row.get("expiresAt"):
+                lines.append("انقضا: "+escape(row["expiresAt"]))
+            rows = []
+            if row["status"] == "active":
+                rows.append([(v,k) for k,v in shelter.POWER.items()])
+                rows.append([("📊 مصرف منابع و ترافیک","usage")])
+            if state["hourly"] and row["status"] != "ended":
+                lines.append(shelter.HOURLY)
+                rows.append([("🗑 حذف سرور ساعتی","delete")])
+            rows.append([("تازه‌سازی","detail"),("فهرست","list")])
+            markup = datacenter_node_controls(state,nonce_keyboard(state,rows,"shx"),cloud_saved.public_address(ips))
+            return await msg.reply_text("\n".join(lines),parse_mode="HTML",reply_markup=markup)
+        if action == "usage" and step == "detail":
+            usage = await shelter.request(token,path+"/usage")
+            traffic = usage["traffic"]
+            lines = [state["hostname"],str(usage["powerState"]),f'{traffic["usedGb"]} / {traffic["limitGb"]} GB']
+            for k in ("cpu","ram"):
+                if usage.get(k):
+                    lines.append(f'{k.upper()}: {usage[k][-1]["pct"]}%')
+            return await msg.reply_text("\n".join(lines),reply_markup=nonce_keyboard(state,[[("برگشت","detail")]],"shx"))
+        if step == "detail" and (action in shelter.POWER or (action=="delete" and state["hourly"])):
+            state.update(step="confirm",operation=action)
+            warning = shelter.POWER.get(action,"حذف همیشگی سرور و دیسک")
+            if action=="stop" and state["hourly"]:
+                warning += "\n"+shelter.HOURLY
+            return await msg.reply_text(f'{state["hostname"]}\n{warning}؟',
+                reply_markup=nonce_keyboard(state,[[("تأیید","confirm"),("لغو","detail")]],"shx"))
+        if step=="confirm" and action=="confirm":
+            clear(context)
+            if state["operation"]=="delete":
+                await shelter.request(token,path+"/delete",body={"hostname":state["hostname"]})
+            elif state["operation"] in shelter.POWER:
+                await shelter.request(token,path+"/power",body={"action":state["operation"]})
+            else:
+                raise shelter.APIError("عملیات معتبر نیست.")
+            return await msg.reply_text("درخواست ثبت شد.",reply_markup=InlineKeyboardMarkup([[colored_button("سرورها","sh:list")]]))
+    except (shelter.APIError, InvalidToken, ArithmeticError, KeyError, TypeError, IndexError, ValueError, sqlite3.IntegrityError) as exc:
+        await msg.reply_text(str(exc) if isinstance(exc,shelter.APIError) else "اطلاعات شلتر را بررسی کن. قبل از تکرار، فهرست سرورها را ببین.",
+                             reply_markup=InlineKeyboardMarkup([[colored_button("منوی شلتر","sh:menu")]]))
+
+
 def mizbanertebat_token(user_id):
     row = ADMIN_DB.execute(
         "SELECT token FROM mizbanertebat_accounts WHERE user_id = ?", (user_id,),
@@ -1853,7 +2075,7 @@ async def mizbanertebat_menu(message, user_id):
                     [colored_button("➕ ساخت سرور", "miz:create")]]
         rows.append([InlineKeyboardButton("🔄 آزمایش اتصال", callback_data="miz:test")])
     rows.append([InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")])
-    await message.reply_text("🇮🇷 میزبان ارتباط", reply_markup=InlineKeyboardMarkup(rows))
+    await message.reply_text("🇮🇷 میزبان ارتباط\n🔔 هشدار زیر ۲۰۰ و ۱۰۰ هزار تومان", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def miz_picker(message, state, page=0):
@@ -2019,6 +2241,13 @@ async def mizbanertebat_text(update, context):
         return
     user_id = update.effective_user.id
     with ADMIN_DB:
+        previous = mizbanertebat_token(user_id)
+        try:
+            unchanged = previous and SERVER_CIPHER.decrypt(previous).decode() == token
+        except InvalidToken:
+            unchanged = False
+        if not unchanged:
+            ADMIN_DB.execute("DELETE FROM balance_levels WHERE user_id=? AND provider='mizbanertebat'", (user_id,))
         ADMIN_DB.execute("""
             INSERT INTO mizbanertebat_accounts VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET token = excluded.token
@@ -10969,6 +11198,7 @@ def inventory_ip_matches(address, values):
 
 def inventory_accounts(db, user_id):
     cloud_accounts = [(key, None, display) for key, display, table in (
+        ("shelter", "شلتر کلود", "shelter_accounts"),
         ("vultr", "Vultr", "vultr_accounts"),
         ("cherry", "Cherry Servers", "cherry_accounts"), ("aws", "AWS", "aws_accounts"),
         ("doprax", "Doprax", "doprax_accounts"), ("nocthost", "NoctHost", "nocthost_accounts"),
@@ -11104,7 +11334,7 @@ async def inventory_scan(label, scan):
         return await asyncio.wait_for(scan(), timeout=70), []
     except (asyncio.TimeoutError, TimeoutError, InvalidToken, KeyError, ValueError, TypeError, AttributeError,
             kamatera.APIError, hetzner.APIError, linode.APIError, vultr.APIError, cherry.APIError,
-            aws_ec2.APIError, doprax.APIError, nocthost.APIError, nanvps.APIError, cloudflare.APIError, pasarguard.PanelError):
+            aws_ec2.APIError, doprax.APIError, nocthost.APIError, nanvps.APIError, shelter.APIError, cloudflare.APIError, pasarguard.PanelError):
         return [], [label]
 
 
@@ -11130,6 +11360,9 @@ def inventory_server_lines(label, rows, address, addresses):
 
 
 async def inventory_datacenter(provider, account_id, label, user_id, address):
+    if provider == "shelter":
+        servers = await shelter.servers(shelter_key(user_id))
+        return inventory_server_lines(label,servers,address,lambda row: row.get("ips") or []), []
     if provider == "aws":
         credentials = json.loads(SERVER_CIPHER.decrypt(aws_credentials(user_id)))
         regions = await asyncio.to_thread(aws_ec2.call, credentials, "us-east-1", aws_ec2.regions)
@@ -11521,6 +11754,8 @@ async def handle_text(update, context):
     if "config_rename" in state:
         await config_rename_text(update, context)
         return
+    if state.get("shelter", {}).get("step") in ("key","name"):
+        return await shelter_text(update,context)
     if state.get("miz", {}).get("step") == "name":
         return await miz_name(update, context)
     if state.get("mizbanertebat_key"):
@@ -11809,6 +12044,9 @@ if __name__ == "__main__":
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
+    add(CallbackQueryHandler(shelter_button, pattern=(
+        r"^(?:sh:(?:menu|wallet|key|list|monthly|hourly)|shx:[a-f0-9]{16}:"
+        r"(?:menu|list|confirm|usage|detail|delete|restart|start|stop|(?:pick|page)[0-9]{1,6}))$")))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test|list|balance|create)|mz:[a-f0-9]{16}:(?:menu|list|refresh|start|stop|reboot|delete|confirm|(?:pick|page)[0-9]{1,6}))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
@@ -11912,6 +12150,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
     application.job_queue.run_repeating(nan_cycle_job, interval=30, first=20)
+    application.job_queue.run_repeating(balance_alert_job, interval=900, first=35)
     application.job_queue.run_repeating(nan_topup_job, interval=60, first=25)
     application.job_queue.run_repeating(nan_delivery_job, interval=15, first=8)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
