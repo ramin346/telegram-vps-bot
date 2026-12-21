@@ -160,3 +160,84 @@ class NanVPS(IsolatedAsyncioTestCase):
                 await self.click("confirm")
             api.assert_awaited_once_with("/extend", bearer="nx_example",
                                          body=dict(hours=24, balanceToken="nb_example", payinCurrency="BALANCE"))
+
+    async def test_cycle_full(self):
+        from contextlib import ExitStack
+        old = dict(ORDER, expiresAt="2099-01-01T00:00:00Z")
+        new = dict(old, orderId="second", server=dict(old["server"], ip="1.1.1.1"))
+        key = nanvps.save(self.db, self.cipher, 7, "nx_old", old, "8.8.8.8")
+        self.db.execute("INSERT INTO nanvps_balances VALUES(7,?)", (self.cipher.encrypt(b"nb_test"),))
+        self.db.execute("INSERT INTO cloudflare_accounts VALUES(7,?)", (self.cipher.encrypt(b"cf"),))
+        records = [dict(id="r1", type="A", name="web1.example.com", content="8.8.8.8")]
+        async def change(method, path, token, **kw):
+            if method == "POST":
+                records.append(dict(kw["payload"], id="r2"))
+                return {"result":records[-1]}
+            self.assertEqual((method, path), ("DELETE","/zones/z/dns_records/r1"))
+            records.pop(0)
+        catalog = dict(plans=[dict(id="small",vcpu=1,ramMb=512,diskGb=10,regions=["ams"],osFamilies=["ubuntu"])],
+                       regions=[dict(id="ams",city="Amsterdam")], os=[dict(id=1,name="Ubuntu",family="ubuntu")])
+        buys = []
+        async def api(path, **kw):
+            if path == "/buy":
+                buys.append(kw["body"])
+                return dict(orderId="second",token="nx_new",priceUsd=1)
+            return {"/catalog":{"vps":catalog},"/price":{"priceUsd":1},"/balance":{"balanceUsd":4}}[path]
+        with ExitStack() as stack:
+            def mock(obj, name, **kw):
+                return stack.enter_context(patch.object(obj,name,**kw))
+            mock(bot,"cycle_panel",return_value=("panel","auth",2))
+            mock(bot.cloudflare,"zones",return_value=[dict(name="example.com",id="z")])
+            mock(bot.cloudflare,"records",return_value=records)
+            mock(bot.cloudflare,"request",side_effect=change)
+            mock(nanvps,"commerce",side_effect=api)
+            orders = mock(nanvps,"request",side_effect=lambda t,*a: old if t=="nx_old" else new)
+            mock(bot,"cycle_install",return_value={})
+            ping = mock(bot,"cycle_health")
+            panel = AsyncMock()
+            panel.nodes.return_value = [dict(address="1.1.1.1",status="connected",core_config_id=2)]
+            mock(bot.pasarguard,"connect").return_value.__aenter__.return_value = panel
+            await self.click(f"nan:view:{key}")
+            await self.click("cycle")
+            await self.click("pick0")
+            self.msg.text = "web1.example.com 3 1 4"
+            await bot.handle_text(self.update,self.ctx)
+            for _ in range(3):
+                await self.click("pick0")
+            await self.click("confirm")
+            self.assertFalse(buys)
+            self.ctx.bot = AsyncMock()
+            start = bot.cycle_load(7)["due"]
+            clock = mock(bot.time,"time",return_value=start)
+            for offset in (0,31,62):
+                clock.return_value = start + offset
+                await bot.nan_cycle_job(self.ctx)
+            self.assertEqual(len(buys),1)
+            self.assertEqual(buys[0]["region"],"ams")
+            self.assertEqual(len(records),2)
+            clock.return_value = start+3661
+            await bot.nan_cycle_job(self.ctx)
+            self.assertEqual(len(records),2)
+            clock.return_value += 2
+            await bot.nan_cycle_job(self.ctx)
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]["content"],"1.1.1.1")
+            orders.assert_awaited_with("nx_old","stop")
+            self.assertEqual(ping.await_count,3)
+            self.assertEqual(bot.cycle_load(7)["due"],start+10800)
+            records[0]["content"]="9.9.9.9"
+            clock.return_value = start+10800
+            await bot.nan_cycle_job(self.ctx)
+            self.assertTrue(bot.cycle_load(7)["paused"])
+            self.assertEqual(len(buys),1)
+
+    async def test_cycle_interrupted(self):
+        bot.cycle_save(7,dict(phase="locked",due=0,paused=False,domain="web.example.com"))
+        self.ctx.bot = AsyncMock()
+        with patch.object(nanvps,"commerce") as api:
+            await bot.nan_cycle_job(self.ctx)
+            self.assertTrue(bot.cycle_load(7)["paused"])
+            api.assert_not_awaited()
+        with patch.object(bot.host_checks,"ping_iran",return_value=({},{})):
+            with self.assertRaises(nanvps.APIError):
+                await bot.cycle_health("8.8.8.8")

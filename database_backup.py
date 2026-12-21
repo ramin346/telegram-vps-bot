@@ -264,6 +264,8 @@ def restore_rows(entries, columns, cipher):
 
 def replace_data(db, rows):
     with db:
+        # A restore must never replay authority to buy servers or retire live DNS.
+        db.execute("DELETE FROM nan_cycles")
         db.execute("DELETE FROM pasarguard_installs")
         for table in reversed(TABLES):
             db.execute(f"DELETE FROM {table}")
