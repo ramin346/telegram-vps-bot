@@ -332,3 +332,49 @@ class NanVPS(IsolatedAsyncioTestCase):
             text = self.msg.reply_text.await_args.args[0]
             self.assertIn("کمتر از یک دقیقه", text)
             self.assertIn("منقضی شده", text)
+
+    async def test_invoice_flow(self):
+        self.db.execute("INSERT INTO nanvps_balances VALUES(7,?)", (self.cipher.encrypt(b"nb_test"),))
+        waiting = dict(kind="topup", status="waiting", payinCurrency="USDT-BSC", payinAmount=3,
+                       invoiceUsd=3, payinAddress="test-address", expireAt="2099-01-01T00:00:00Z")
+        calls = []
+        async def api(path, **kw):
+            if path == "/catalog":
+                return dict(topup=dict(minUsd=0.01,maxUsd=1000),payinCurrencies=[dict(ticker="BTC")])
+            if path == "/payin-currencies":
+                return {"all":["BTC","USDT-BSC"]}
+            if path == "/balance/topup":
+                calls.append(kw["body"])
+                return dict(topupId="demo",payment=waiting)
+            self.assertEqual(path,"/balance/topup/demo")
+            self.assertEqual(kw["bearer"],"nb_test")
+            return dict(payment=dict(waiting,status="fulfilled"),balanceUsd=8)
+        with patch.object(nanvps,"commerce",side_effect=api):
+            await self.click("nan:topup")
+            for value in ("0","۲٫۵۰","USDT"):
+                self.msg.text = value
+                await bot.handle_text(self.update,self.ctx)
+            await self.click("pick0")
+            self.assertFalse(calls)
+            await self.click("confirm")
+            self.assertIn("test-address",self.msg.reply_text.await_args.args[0])
+            await bot.nan_button(self.update,self.ctx)
+            self.assertEqual(calls,[dict(amountUsd=2.5,payinCurrency="USDT-BSC",balanceToken="nb_test")])
+            with self.assertRaises(nanvps.APIError):
+                await bot.nan_invoice(8,1)
+            archive = database_backup.export_file(database_backup.snapshot(self.db),self.cipher,"test-password")
+            database_backup.replace_data(self.db,database_backup.restore_file(archive,"test-password",self.cipher))
+            self.db.execute("UPDATE nan_topups SET due=1")
+            self.ctx.bot = AsyncMock()
+            await bot.nan_topup_job(self.ctx)
+            await bot.nan_topup_job(self.ctx)
+            self.ctx.bot.send_message.assert_awaited_once()
+            self.assertIn("8 دلار",self.ctx.bot.send_message.await_args.kwargs["text"])
+
+    def test_payment_status(self):
+        for status in ("paid","failed","fulfilling","fulfill-error","expired","waiting"):
+            data = dict(payment=dict(status=status,payinAddress="fake",payinAmount=3,
+                                     payinCurrency="BTC",expireAt="2000-01-01T00:00:00Z"))
+            _, text = nanvps.invoice_text(data,"BTC","2")
+            self.assertNotIn("شارژ موفق",text)
+            self.assertNotIn("fake",text)

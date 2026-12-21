@@ -14,6 +14,10 @@ class APIError(Exception):
 
 
 def init(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS nan_topups(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, wallet TEXT NOT NULL,
+        remote TEXT NOT NULL, usd TEXT NOT NULL, ticker TEXT NOT NULL, due INTEGER NOT NULL,
+        until_at INTEGER NOT NULL, UNIQUE(user_id,remote))""")
     db.execute("CREATE TABLE IF NOT EXISTS nanvps_balances(user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS nanvps_pending(
         order_id INTEGER PRIMARY KEY REFERENCES nanvps_orders(id) ON DELETE CASCADE,
@@ -184,3 +188,57 @@ def store_purchase(db, cipher, uid, result):
                          (uid, remote, remote[:36], cipher.encrypt(token.encode()))).lastrowid
         db.execute("INSERT INTO nanvps_pending VALUES(?,0,0)", (key,))
     return key
+
+
+TOPUP_STATUS = {
+    "waiting": "منتظر پرداخت", "paid": "پرداخت دریافت شد، در انتظار شارژ",
+    "fulfilling": "در حال ثبت اعتبار", "fulfilled": "✅ شارژ موفق",
+    "fulfill-error": "⚠️ خطا در ثبت اعتبار؛ دوباره پرداخت نکن و با پشتیبانی تماس بگیر.",
+    "failed": "پرداخت ناموفق", "expired": "فاکتور منقضی شده",
+}
+
+
+def invoice_text(data, ticker, requested):
+    from urllib.parse import urlsplit
+    payment = data.get("payment") or {}
+    if not isinstance(payment, dict) or payment.get("kind", "topup") != "topup":
+        raise APIError("پاسخ فاکتور معتبر نیست.")
+    status = payment.get("status", "unknown")
+    rows = [f"💳 NanVPS · {ticker}", TOPUP_STATUS.get(status, "وضعیت نامشخص"),
+            f"درخواست شارژ: {requested} دلار"]
+    for key, title in (("invoiceUsd", "مبلغ فاکتور"), ("creditUsd", "اعتبار شارژ"),
+                       ("balanceUsd", "موجودی حساب")):
+        value = (data if key == "balanceUsd" else payment).get(key)
+        if value is not None:
+            rows.append(f"{title}: {amount(value)} دلار")
+    if status == "waiting":
+        if payment.get("depositDetectedAt"):
+            rows.append("واریز شناسایی شد. دوباره پرداخت نکن.")
+            return status, "\n".join(rows)
+        expiry = payment.get("expireAt")
+        if expiry:
+            try:
+                dt = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    raise ValueError
+                if dt <= datetime.now(timezone.utc):
+                    return status, "\n".join(rows[0:1] + ["مهلت پرداخت گذشت. وجه نفرست."])
+                rows.append(dt.astimezone(ZoneInfo("Asia/Tehran")).strftime("مهلت تهران: %Y-%m-%d %H:%M"))
+            except (AttributeError, ValueError):
+                raise APIError("مهلت پرداخت نامعتبر است.") from None
+        if payment.get("payinCurrency") not in (None, ticker):
+            raise APIError("ارز فاکتور مطابقت ندارد. پرداخت نکن.")
+        address, value = payment.get("payinAddress"), payment.get("payinAmount")
+        link = payment.get("paymentLink")
+        details_start = len(rows)
+        if expiry and address and value and amount(value) > 0 and payment.get("payinCurrency") == ticker:
+            rows.extend([f"مقدار دقیق: {amount(value):f} {ticker}", f"آدرس: {address}"])
+        if isinstance(link, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+/\S+", link):
+            host = urlsplit(link).hostname or ""
+            if any(host == site or host.endswith("." + site) for site in ("nanswap.com", "nanvps.com")):
+                rows.append(link)
+        if len(rows) == details_start:
+            rows.append("جزئیات پرداخت کامل نیست. فعلاً وجه نفرست و «بررسی پرداخت» را بزن.")
+            return status, "\n".join(rows)
+        rows.append("قبل از انتقال، مبلغ نهایی، شبکه و مهلت فاکتور را بررسی کن. پرداخت از کیف پول خودت انجام می‌شود.")
+    return status, "\n".join(rows)

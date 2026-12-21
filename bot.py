@@ -664,6 +664,7 @@ async def nan_menu(message, uid, page=0):
                               (uid, page*8)).fetchall()
     rows = [[colored_button("🔄 مدیریت چرخه نود", "nan:cycles")],
             [colored_button("🛒 خرید VPS", "nan:buy"), colored_button("💰 موجودی", "nan:balance")],
+            [colored_button("💳 شارژ موجودی", "nan:topup"), colored_button("🧾 فاکتورهای اخیر", "nan:bills")],
             [colored_button("🔑 ثبت یا تغییر کلید موجودی", "nan:wallet")],
             [colored_button("➕ افزودن سرور خریداری‌شده", "nan:add")]]
     for key, name, ip in orders[:8]:
@@ -1132,7 +1133,8 @@ async def nan_picker(msg, state, page=0):
     if pages:
         rows.append(pages)
     rows.append([("انصراف", "list")])
-    await msg.reply_text(f"NanVPS · {title} را انتخاب کن.", reply_markup=nonce_keyboard(state, rows, "nx"))
+    hint = " برای جست‌وجو نماد ارز مثل USDT را بفرست." if field == "coin" else ""
+    await msg.reply_text(f"NanVPS · {title} را انتخاب کن." + hint, reply_markup=nonce_keyboard(state, rows, "nx"))
 
 
 async def nan_quote(uid, state):
@@ -1259,6 +1261,111 @@ async def nan_delivery_job(context):
             continue
 
 
+def nan_invoice_buttons(key):
+    return InlineKeyboardMarkup([[colored_button("🔄 بررسی پرداخت", f"nan:invoice:{key}")],
+                                [colored_button("برگشت به NanVPS", "nan:list")]])
+
+
+async def nan_topup(msg, uid, state, action):
+    wallet = nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
+    identity = hashlib.sha256(wallet.encode()).hexdigest()
+    if action == "topup":
+        catalog = await nanvps.commerce("/catalog")
+        limits = catalog.get("topup") or {}
+        low, high = (nanvps.amount(limits.get(k)) for k in ("minUsd", "maxUsd"))
+        state.update(step="top_amount", key=0, wallet_id=identity, low=str(low), high=str(high),
+                     coins=catalog.get("payinCurrencies") or [])
+        return await msg.reply_text(f"💳 مبلغ شارژ به دلار را از {low} تا {high} بفرست. مثلاً ۲ یا ۵٫۵۰")
+    if identity != state.get("wallet_id"):
+        raise nanvps.APIError("کلید موجودی تغییر کرده. دوباره شروع کن.")
+    if action.startswith("more") and state.get("step") == "top_coin":
+        return await nan_picker(msg, state, int(action[4:]))
+    if action.startswith("pick") and state.get("step") == "top_coin":
+        index = int(action[4:])
+        choices = state["choices"][2]
+        if index >= len(choices):
+            raise nanvps.APIError("ارز معتبر نیست.")
+        ticker, label = choices[index]
+        state.update(step="top_confirm", ticker=ticker)
+        return await msg.reply_text(f"شارژ {state['usd']} دلار با {label}\nحداقل شبکه ممکن است مبلغ فاکتور را افزایش دهد. ساخت فاکتور برداشتی از کیف پول انجام نمی‌دهد.",
+            reply_markup=nonce_keyboard(state, [[("ساخت فاکتور", "confirm")], [("لغو", "list")]], "nx"))
+    if action != "confirm" or state.get("step") != "top_confirm":
+        raise nanvps.APIError("دوباره از بخش شارژ شروع کن.")
+    usd, ticker = state["usd"], state["ticker"]
+    state.clear()
+    data = await nanvps.commerce("/balance/topup", body=dict(amountUsd=float(usd), payinCurrency=ticker, balanceToken=wallet))
+    remote = data.get("topupId")
+    if not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", remote):
+        raise nanvps.APIError("شناسه فاکتور دریافت نشد. وضعیت را در NanVPS بررسی کن.")
+    with ADMIN_DB:
+        key = ADMIN_DB.execute("INSERT INTO nan_topups(user_id,wallet,remote,usd,ticker,due,until_at) VALUES(?,?,?,?,?,?,?)",
+            (uid, identity, remote, usd, ticker, int(time.time())+60, int(time.time())+86400)).lastrowid
+    _, text = nanvps.invoice_text(data, ticker, usd)
+    await msg.reply_text(text, protect_content=True, disable_web_page_preview=True, reply_markup=nan_invoice_buttons(key))
+
+
+async def nan_top_amount(msg, state, value):
+    value = value.replace("٫", ".")
+    if not re.fullmatch(r"\d{1,6}(?:\.\d{1,2})?", value):
+        return await msg.reply_text("مبلغ دلاری را با حداکثر دو رقم اعشار بفرست.")
+    usd = nanvps.amount(value)
+    if not nanvps.amount(state["low"]) <= usd <= nanvps.amount(state["high"]):
+        return await msg.reply_text(f"مبلغ باید بین {state['low']} و {state['high']} دلار باشد.")
+    choices = {}
+    for coin in state["coins"]:
+        ticker = coin["ticker"]
+        minimum = coin.get("minUsd")
+        choices[ticker] = ticker + (f" · حداقل {minimum} دلار" if minimum else "")
+    try:
+        currencies = await nanvps.commerce("/payin-currencies")
+        for ticker in currencies.get("all") or []:
+            if isinstance(ticker, str) and ticker != "BALANCE":
+                choices.setdefault(ticker, ticker)
+    except nanvps.APIError:
+        pass
+    state.update(step="top_coin", coins_all=list(choices.items()), usd=str(usd), choices=("coin", "ارز و شبکه", list(choices.items())))
+    await nan_picker(msg, state)
+
+
+async def nan_invoice(uid, key):
+    row = ADMIN_DB.execute("SELECT wallet,remote,usd,ticker FROM nan_topups WHERE user_id=? AND id=?", (uid,key)).fetchone()
+    if not row or row[0] != cycle_wallet(uid):
+        raise nanvps.APIError("فاکتور متعلق به حساب فعلی نیست.")
+    wallet = nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
+    data = await nanvps.commerce("/balance/topup/" + row[1], bearer=wallet)
+    if not user_has_access(uid) or cycle_wallet(uid) != row[0]:
+        raise nanvps.APIError("حساب تغییر کرده است.")
+    if not isinstance(data.get("payment"), dict):
+        raise nanvps.APIError("وضعیت فاکتور دریافت نشد.")
+    if data["payment"].get("status") == "fulfilled" and data.get("balanceUsd") is None:
+        data["balanceUsd"] = await nanvps.balance(wallet)
+    return nanvps.invoice_text(data, row[3], row[2])
+
+
+async def nan_topup_job(context):
+    now = int(time.time())
+    db = ADMIN_DB
+    for key, uid, until in db.execute("SELECT id,user_id,until_at FROM nan_topups WHERE due>0 AND due<=? ORDER BY due LIMIT 10", (now,)).fetchall():
+        with db:
+            db.execute("UPDATE nan_topups SET due=? WHERE id=?", (now+60,key))
+        if not user_has_access(uid):
+            continue
+        try:
+            status, text = await nan_invoice(uid,key)
+            if status not in ("fulfilled", "failed", "fulfill-error", "expired"):
+                if now < until:
+                    continue
+                text = "پیگیری خودکار ۲۴ساعته تمام شد. وضعیت فاکتور را دستی بررسی کن."
+            await context.bot.send_message(chat_id=uid, text=text, protect_content=True,
+                                           reply_markup=nan_invoice_buttons(key))
+            with db:
+                db.execute("UPDATE nan_topups SET due=0 WHERE id=?", (key,))
+        except (nanvps.APIError, InvalidToken, TelegramError):
+            if now >= until:
+                with db:
+                    db.execute("UPDATE nan_topups SET due=0 WHERE id=?", (key,))
+
+
 async def nan_button(update, context):
     q = update.callback_query
     await q.answer()
@@ -1278,6 +1385,18 @@ async def nan_button(update, context):
             state = context.user_data["nanvps"] = {}
             _, action, *args = q.data.split(":")
             key = int(args[0]) if args else 0
+        if action == "invoice":
+            _, text = await nan_invoice(uid, key)
+            return await msg.reply_text(text, protect_content=True, disable_web_page_preview=True,
+                                        reply_markup=nan_invoice_buttons(key))
+        if action == "bills":
+            bills = ADMIN_DB.execute("SELECT id,usd,ticker FROM nan_topups WHERE user_id=? AND wallet=? ORDER BY id DESC LIMIT 10",
+                                     (uid, cycle_wallet(uid))).fetchall()
+            rows = [[colored_button(f"#{i} · {usd} USD · {coin}", f"nan:invoice:{i}")] for i,usd,coin in bills]
+            rows.append([colored_button("برگشت", "nan:list")])
+            return await msg.reply_text("فاکتورهای اخیر" if bills else "هنوز فاکتوری نداری.", reply_markup=InlineKeyboardMarkup(rows))
+        if action == "topup" or (state.get("step") in ("top_coin","top_confirm") and action != "list"):
+            return await nan_topup(msg, uid, state, action)
         if (action in ("cycle", "cycles", "toggle", "drop") or
                 (state.get("step") in ("cycle_choose","cycle_confirm") and action != "list")):
             try:
@@ -1355,6 +1474,14 @@ async def nan_text(update, context):
     msg, uid = update.message, update.effective_user.id
     state = context.user_data["nanvps"]
     value = msg.text.strip()
+    if state["step"] == "top_amount":
+        return await nan_top_amount(msg, state, value)
+    if state["step"] == "top_coin":
+        matches = [item for item in state["coins_all"] if value.upper() in item[0].upper()]
+        if not matches:
+            return await msg.reply_text("ارز یافت نشد. نماد دیگری بفرست.")
+        state["choices"] = ("coin", "ارز و شبکه", matches)
+        return await nan_picker(msg, state)
     if state["step"] == "cycle_input":
         return await cycle_input(update, context, state, value)
     if state["step"] == "rename":
@@ -11250,7 +11377,7 @@ async def handle_text(update, context):
     if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
-    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input"):
+    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input", "top_amount", "top_coin"):
         await nan_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -11555,7 +11682,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
-        r"^(?:nan:(?:cycles|list|add|buy|balance|wallet|(?:view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
+        r"^(?:nan:(?:topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
         r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|extend|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
@@ -11663,6 +11790,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
     application.job_queue.run_repeating(nan_cycle_job, interval=30, first=20)
+    application.job_queue.run_repeating(nan_topup_job, interval=60, first=25)
     application.job_queue.run_repeating(nan_delivery_job, interval=15, first=8)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
