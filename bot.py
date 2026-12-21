@@ -64,6 +64,7 @@ import node_quality
 import nanvps
 import nocthost
 import pasarguard
+import panel_dns
 import port_tunnel
 import panel_install
 import replacement
@@ -5282,7 +5283,7 @@ async def show_linode_picker(message, state, page=0):
 
 async def show_cloud_picker(
     message, state, page, prompt, prefix, menu_label, menu_action, *,
-    extra_buttons=(), empty_prompt="گزینه‌ای برای نمایش پیدا نشد.",
+    extra_buttons=(), empty_prompt="گزینه‌ای برای نمایش پیدا نشد.", search=False,
 ):
     choices = state["choices"]
     offset = page * 8
@@ -5297,6 +5298,8 @@ async def show_cloud_picker(
         navigation.append(("بعدی", f"page:{page + 1}"))
     if navigation:
         rows.append(navigation)
+    if search:
+        rows.append([("🔍 جست‌وجوی ساب‌دامنه", "search")])
     markup = nonce_keyboard(state, rows, prefix)
     keyboard = [*markup.inline_keyboard, *extra_buttons, [InlineKeyboardButton(menu_label, callback_data=menu_action)]]
     await message.reply_text(
@@ -5648,10 +5651,109 @@ async def panel_picker(message, state, step, choices, prompt):
     await show_cloud_picker(message, state, 0, prompt, "pgp", "🛡 منوی پاسارگارد", "pg")
 
 
+async def pg_dns_list(message, state, page=0):
+    state.update(page=page)
+    await show_cloud_picker(
+        message, state, page, state["prompt"], "pgdns", "⬅️ انتخاب آدرس Host",
+        f"pg:address:{state['ticket']}", search=state["step"] == "dns_records",
+        empty_prompt="گزینه‌ای پیدا نشد. حساب، دامنه یا عبارت جست‌وجو را بررسی کن.",
+    )
+
+
+def pg_dns_token(uid, account):
+    token = cf_token(uid, account)
+    if not token:
+        raise pasarguard.PanelError("اتصال Cloudflare در دسترس نیست.")
+    return token
+
+
+async def pg_dns_records(message, state, uid, search=""):
+    token = pg_dns_token(uid, state["cf_id"])
+    records = await cloudflare.records(token, state["zone_id"], search)
+    state.update(step="dns_records", prompt=f"ساب‌دامنهٔ {state['kind']} را برای جایگزینی انتخاب کن.",
+                 choices=panel_dns.candidates(records, state["zone"], state["ip"]))
+    await pg_dns_list(message, state)
+
+
+async def pg_dns_input(update, context):
+    uid = update.effective_user.id
+    state = context.user_data.get("pasarguard", {})
+    message = update.effective_message
+    query = update.callback_query
+    if query:
+        await query.answer()
+    if not private_admin(update):
+        return
+    try:
+        ticket = state["ticket"]
+        draft = pasarguard.load_install(ADMIN_DB, SERVER_CIPHER, uid, ticket)
+        url, _, core, inbound = pasarguard.account(ADMIN_DB, SERVER_CIPHER, uid)
+        if draft.get("started") or draft.get("completed") or draft.get("target") != [url, core, inbound]:
+            raise pasarguard.PanelError("تنظیمات نود یا پنل تغییر کرده است.")
+        if not query:
+            if state["step"] == "dns_search":
+                await pg_dns_records(message, state, uid, message.text.strip().lower().rstrip("."))
+            return
+        _, nonce, action = query.data.split(":", 2)
+        if nonce != state.get("nonce"):
+            raise pasarguard.PanelError("دکمه قدیمی است. از آخرین پیام انتخاب کن.")
+        if action in ("new", "replace") and state["step"] == "host_address":
+            choices = cf_accounts(uid)
+            if not choices:
+                await message.reply_text("اول از بخش Cloudflare یک حساب اضافه کن.",
+                    reply_markup=InlineKeyboardMarkup([[colored_button("☁️ اتصال Cloudflare", "cloudflare")]]))
+                return
+            ip = str(ip_address(draft["node"]["address"]))
+            state.update(step="dns_account", mode=action, choices=choices, ip=ip, kind=panel_dns.kind(ip),
+                         prompt="حساب Cloudflare را انتخاب کن.")
+            await pg_dns_list(message, state)
+            return
+        if action.startswith("page:"):
+            await pg_dns_list(message, state, int(action.split(":")[1]))
+            return
+        if action == "search" and state["step"] == "dns_records":
+            state["step"] = "dns_search"
+            await message.reply_text("بخشی از نام ساب‌دامنه را بفرست. مثلاً web یا web583")
+            return
+        if not action.startswith("pick:"):
+            return
+        value, label = state["choices"][int(action.split(":")[1])]
+        if state["step"] == "dns_account":
+            zones = await cloudflare.zones(pg_dns_token(uid, value))
+            state.update(step="dns_zone", cf_id=value, cf_name=label, prompt="دامنه را انتخاب کن.",
+                         choices=[(z["id"], z["name"]) for z in zones])
+            await pg_dns_list(message, state)
+            return
+        if state["step"] == "dns_zone":
+            state.update(zone_id=value, zone=label)
+            if state["mode"] == "replace":
+                await pg_dns_records(message, state, uid)
+                return
+            records = await cloudflare.records(pg_dns_token(uid, state["cf_id"]), value, "web")
+            selected = {"name": panel_dns.available_name(label, records)}
+        elif state["step"] == "dns_records":
+            selected = value
+        else:
+            return
+        draft["dns"] = dict(selected, account=state["cf_id"], account_name=state["cf_name"],
+                            zone_id=state["zone_id"])
+        draft["host_address"] = selected["name"]
+        clear(context)
+        await show_panel_host_confirmation(message, uid, ticket, draft, inbound)
+    except (cloudflare.APIError, InvalidToken, pasarguard.PanelError, ValueError, KeyError, IndexError, TypeError) as exc:
+        await message.reply_text(str(exc) if isinstance(exc, pasarguard.PanelError) else
+                                 "انتخاب Cloudflare ناموفق بود. دسترسی خواندن دامنه و DNS و اعتبار مرحله را بررسی کن.")
+
+
 async def show_panel_host_confirmation(message, user_id, ticket, draft, inbound):
     nonce = draft["confirm_nonce"] = secrets.token_hex(8)
     pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
-    rows = [[InlineKeyboardButton("✅ ثبت نود و Host", callback_data=f"pg:confirm:{ticket}:{nonce}")]]
+    summary = ""
+    if plan := draft.get("dns"):
+        mode = ("تعویض IP از " + plan["old"] + " با حفظ تنظیمات رکورد" if plan.get("id")
+                else "ساخت رکورد جدید با پروکسی خاموش")
+        summary = f"☁️ {plan['account_name']} · {mode}\nIP مقصد: {draft['node']['address']}\n"
+    rows = [[InlineKeyboardButton("✅ ثبت DNS، نود و Host" if summary else "✅ ثبت نود و Host", callback_data=f"pg:confirm:{ticket}:{nonce}")]]
     if not draft.get("started"):
         rows.append([
             InlineKeyboardButton("✏️ تغییر اسم", callback_data=f"pg:rename:{ticket}"),
@@ -5660,21 +5762,28 @@ async def show_panel_host_confirmation(message, user_id, ticket, draft, inbound)
     await message.reply_text(
         f"نود: {draft['node']['address']}\n"
         f"نام Host: {draft['remark']}\nآدرس Host: {draft['host_address']}\n"
-        f"اینباند: {inbound}\nثبت شود؟",
+        f"اینباند: {inbound}\n{summary}ثبت شود؟",
         reply_markup=InlineKeyboardMarkup(rows),
     )
 
 
 async def ask_panel_host_address(message, state, user_id, ticket, draft):
+    draft.pop("dns", None)
+    draft.pop("host_address", None)
     draft.pop("confirm_nonce", None)
     pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
     state.update(step="host_address", ticket=ticket)
     ip = draft["node"]["address"]
+    buttons = nonce_keyboard(state, [
+        [("☁️ ساخت ساب‌دامنهٔ Cloudflare", "new")],
+        [("🔄 جایگزینی IP ساب‌دامنه", "replace")],
+    ], "pgdns")
     await message.reply_text(
         "آدرس Host رو انتخاب کن. برای تونل، IP یا ساب‌دامنهٔ دیگه رو همین‌جا بفرست.",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton(f"🌐 استفاده از IP نود ({ip})", callback_data=f"pg:nodeip:{ticket}"),
-        ]]),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"🌐 استفاده از IP نود ({ip})", callback_data=f"pg:nodeip:{ticket}")],
+            *buttons.inline_keyboard,
+        ]),
     )
 
 
@@ -5714,6 +5823,7 @@ async def panel_host_text(update, context):
             draft.pop("host_address", None)
             await ask_panel_host_address(message, state, user_id, ticket, draft)
         else:
+            draft.pop("dns", None)
             draft["host_address"] = value
             clear(context)
             await show_panel_host_confirmation(message, user_id, ticket, draft, inbound)
@@ -6159,6 +6269,7 @@ async def panel_button(update, context):
             if operation == "nodeip":
                 if state.get("step") != "host_address" or state.get("ticket") != ticket or draft.get("started"):
                     raise pasarguard.PanelError("این دکمه قدیمی است. مرحلهٔ انتخاب آدرس Host را دوباره باز کن.")
+                draft.pop("dns", None)
                 draft["host_address"] = node["address"]
                 clear(context)
                 await show_panel_host_confirmation(message, user_id, ticket, draft, inbound)
@@ -6183,20 +6294,56 @@ async def panel_button(update, context):
                 if inbound not in await panel.inbounds(core_id):
                     raise pasarguard.PanelError("اینباند پیش‌فرض دیگر روی Core انتخابی در دسترس نیست.")
                 hosts = await panel.hosts()
-                panel.host_exists(draft["remark"], draft["host_address"], inbound, hosts)
+                plan, address = draft.get("dns"), draft["host_address"]
+                existing = panel_dns.existing_host(hosts, address, inbound) if plan else None
+                if existing is None:
+                    panel.host_exists(draft["remark"], address, inbound, hosts)
+                else:
+                    draft["remark"] = existing["remark"]
+                if plan:
+                    if plan["name"] != address:
+                        raise pasarguard.PanelError("آدرس Host تغییر کرده است. دوباره انتخاب کن.")
+                    dns_token = pg_dns_token(user_id, plan["account"])
+                    if plan.get("id") and ADMIN_DB.execute(
+                        "SELECT 1 FROM dns_rotations WHERE zone_id=? AND record_id=? AND status='active'",
+                        (plan["zone_id"], plan["id"]),
+                    ).fetchone():
+                        raise pasarguard.PanelError("این رکورد برنامهٔ تعویض IP فعال دارد. ابتدا برنامه را متوقف کن.")
+                    try:
+                        await panel_dns.apply(dns_token, plan, node["address"], preview=True,
+                                              retry=bool(draft.get("started")))
+                    except (cloudflare.APIError, ValueError):
+                        raise pasarguard.PanelError("بررسی رکورد Cloudflare ناموفق بود. دسترسی DNS را بررسی کن.") from None
                 await panel.ensure_node(dict(node, core_config_id=core_id))
+                retry = bool(draft.get("started"))
                 draft["started"] = True
                 pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
+                if plan:
+                    try:
+                        rid = await panel_dns.apply(dns_token, plan, node["address"], retry=retry)
+                    except (cloudflare.APIError, pasarguard.PanelError, ValueError) as exc:
+                        detail = str(exc) if isinstance(exc, pasarguard.PanelError) else "رکورد و مجوز ویرایش DNS را بررسی کن."
+                        raise pasarguard.PanelError(
+                            f"نود ثبت شد، اما تغییر DNS تأیید نشد. {detail} برای ادامه دوباره ثبت را بزن."
+                        ) from None
+                    plan.update(id=rid, old=node["address"], proxied=plan.get("proxied", False))
+                    pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
                 try:
-                    await panel.ensure_host(draft["remark"], draft["host_address"], inbound, hosts)
+                    if existing is None:
+                        await panel.ensure_host(draft["remark"], address, inbound, hosts)
                 except pasarguard.PanelError as error:
+                    done = "نود و DNS ثبت شدند" if plan else "نود ثبت شد"
                     raise pasarguard.PanelError(
-                        f"نود در پنل ثبت شده، اما ثبت Host کامل نشد. {error} برای تلاش دوباره همان دکمهٔ ثبت را بزن."
+                        f"{done}، اما ثبت Host کامل نشد. {error} برای تلاش دوباره همان دکمهٔ ثبت را بزن."
                     ) from None
             draft["completed"] = True
             draft["node"] = {"name": node["name"], "address": node["address"]}
             pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
-            await message.reply_text(f"✅ نود {node['name']} و Host {draft['remark']} روی اینباند {inbound} ثبت شدند.")
+            result = "از Host موجود استفاده شد" if existing is not None else "Host ثبت شد"
+            await message.reply_text(
+                f"✅ نود {escape(node['name'])} ثبت شد. {result}.\n{escape(draft['remark'])} · {escape(inbound)}\n"
+                f"Host: <code>{escape(address)}</code>", parse_mode="HTML",
+            )
             return
         async with pasarguard.connect(url, credentials) as panel:
             if action == "pg:default":
@@ -7666,12 +7813,17 @@ def cf_token(user_id, account_id=None):
     return SERVER_CIPHER.decrypt(row[0]).decode() if row else None
 
 
-async def cf_account_list(message, state, user_id, page=0):
+def cf_accounts(user_id):
     choices = ADMIN_DB.execute(
         "SELECT id, name FROM cloudflare_profiles WHERE user_id = ? ORDER BY id", (user_id,),
     ).fetchall()
     if ADMIN_DB.execute("SELECT 1 FROM cloudflare_accounts WHERE user_id = ?", (user_id,)).fetchone():
         choices.insert(0, (None, "پیش‌فرض"))
+    return choices
+
+
+async def cf_account_list(message, state, user_id, page=0):
+    choices = cf_accounts(user_id)
     state.update(step="accounts", choices=choices)
     await show_cloud_picker(
         message, state, page, "حساب Cloudflare را انتخاب کن.", "cp", "➕ افزودن حساب", "cf:add",
@@ -10524,6 +10676,9 @@ async def handle_text(update, context):
     if state.get("panel_install_step") in {"domain", "email", "confirm"}:
         await panel_install_text(update, context)
         return
+    if state.get("pasarguard", {}).get("step") == "dns_search":
+        await pg_dns_input(update, context)
+        return
     if state.get("pasarguard", {}).get("step") in {"host_name", "host_address"}:
         await panel_host_text(update, context)
         return
@@ -10832,6 +10987,7 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
+    add(CallbackQueryHandler(pg_dns_input, pattern=r"^pgdns:[a-f0-9]{16}:(?:new|replace|search|(?:pick|page):[0-9]{1,8})$"))
     add(CallbackQueryHandler(
         panel_button,
         pattern=r"^(?:pg|pg:(?:key|default|hosts|usage-low|usage-high|usage-ip|usage-window:[a-f0-9]{16}:(?:1|3|6|24)|(?:add|rename|address|nodeip):[a-f0-9]{24}|confirm:[a-f0-9]{24}(?::[a-f0-9]{16})?)|pgp:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|confirm))$",
