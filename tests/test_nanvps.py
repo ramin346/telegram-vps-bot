@@ -163,8 +163,13 @@ class NanVPS(IsolatedAsyncioTestCase):
 
     async def test_cycle_full(self):
         from contextlib import ExitStack
-        old = dict(ORDER, expiresAt="2099-01-01T00:00:00Z")
+        from datetime import datetime, timezone
+        def stamp(t):
+            return datetime.fromtimestamp(t, timezone.utc).isoformat()
+        base = 1900000000
+        old = dict(ORDER, expiresAt=stamp(base+3600), extend={"prices":{"1":1}})
         new = dict(old, orderId="second", server=dict(old["server"], ip="1.1.1.1"))
+        new["expiresAt"] = stamp(base+14400)
         key = nanvps.save(self.db, self.cipher, 7, "nx_old", old, "8.8.8.8")
         self.db.execute("INSERT INTO nanvps_balances VALUES(7,?)", (self.cipher.encrypt(b"nb_test"),))
         self.db.execute("INSERT INTO cloudflare_accounts VALUES(7,?)", (self.cipher.encrypt(b"cf"),))
@@ -178,7 +183,13 @@ class NanVPS(IsolatedAsyncioTestCase):
         catalog = dict(plans=[dict(id="small",vcpu=1,ramMb=512,diskGb=10,regions=["ams"],osFamilies=["ubuntu"])],
                        regions=[dict(id="ams",city="Amsterdam")], os=[dict(id=1,name="Ubuntu",family="ubuntu")])
         buys = []
+        extensions = []
         async def api(path, **kw):
+            if path == "/extend":
+                self.assertEqual(kw["bearer"], "nx_old")
+                extensions.append(kw["body"]["hours"])
+                old["expiresAt"] = stamp(base+3600*(1+len(extensions)))
+                return dict(orderId=old["orderId"], priceUsd=1)
             if path == "/buy":
                 buys.append(kw["body"])
                 return dict(orderId="second",token="nx_new",priceUsd=1)
@@ -198,24 +209,30 @@ class NanVPS(IsolatedAsyncioTestCase):
             panel.nodes.return_value = [dict(address="1.1.1.1",status="connected",core_config_id=2)]
             mock(bot.pasarguard,"connect").return_value.__aenter__.return_value = panel
             await self.click(f"nan:view:{key}")
+            clock = mock(bot.time,"time",return_value=base)
             await self.click("cycle")
             await self.click("pick0")
-            self.msg.text = "web1.example.com 3 1 4"
+            self.msg.text = "web1.example.com 3 5 4"
             await bot.handle_text(self.update,self.ctx)
             for _ in range(3):
                 await self.click("pick0")
             await self.click("confirm")
             self.assertFalse(buys)
             self.ctx.bot = AsyncMock()
-            start = bot.cycle_load(7)["due"]
-            clock = mock(bot.time,"time",return_value=start)
+            start = bot.cycle_load(7)["buy_at"]
+            for offset in (0, 3000, 3030, 6600, 6630, 10200, 10230):
+                clock.return_value = base + offset
+                await bot.nan_cycle_job(self.ctx)
+            self.assertEqual(extensions, [1,1,1])
+            self.assertFalse(buys)
             for offset in (0,31,62):
                 clock.return_value = start + offset
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(buys),1)
+            self.assertEqual(buys[0]["hours"],1)
             self.assertEqual(buys[0]["region"],"ams")
             self.assertEqual(len(records),2)
-            clock.return_value = start+3661
+            clock.return_value = start+361
             await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(records),2)
             clock.return_value += 2
@@ -224,9 +241,9 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(records[0]["content"],"1.1.1.1")
             orders.assert_awaited_with("nx_old","stop")
             self.assertEqual(ping.await_count,3)
-            self.assertEqual(bot.cycle_load(7)["due"],start+10800)
+            self.assertEqual(bot.cycle_load(7)["buy_at"],start+10800)
             records[0]["content"]="9.9.9.9"
-            clock.return_value = start+10800
+            clock.return_value = start+3000
             await bot.nan_cycle_job(self.ctx)
             self.assertTrue(bot.cycle_load(7)["paused"])
             self.assertEqual(len(buys),1)
@@ -241,3 +258,27 @@ class NanVPS(IsolatedAsyncioTestCase):
         with patch.object(bot.host_checks,"ping_iran",return_value=({},{})):
             with self.assertRaises(nanvps.APIError):
                 await bot.cycle_health("8.8.8.8")
+
+    async def test_old_cycle_never_buys(self):
+        bot.cycle_save(7, dict(phase="wait", form={"hours":24}, due=9999999999,
+                               paused=False, domain="web.example.com"))
+        self.ctx.bot = AsyncMock()
+        with patch.object(nanvps, "commerce") as api:
+            await bot.nan_cycle_job(self.ctx)
+            self.assertTrue(bot.cycle_load(7)["paused"])
+            api.assert_not_awaited()
+
+    def test_node_ports(self):
+        import subprocess
+        with TemporaryDirectory() as tmp:
+            env = Path(tmp)/"ports"
+            env.write_text("SERVICE_PORT=7000\nAPI_PORT=7001\n")
+            script = bot.READ_NODE.split("sed -n")[0].replace("/opt/pg-node/.env", str(env))
+            stub = 'ufw() { if [ "$1" = status ]; then echo "Status: active"; else echo "$@" >&2; fi; }\n'
+            result = subprocess.run(["bash","-c",stub+script], capture_output=True, text=True, check=True)
+            self.assertEqual(set(result.stderr.splitlines()), {
+                f"allow {port}/tcp" for port in (62050,62051,15621,2020,28895,27035,80,443,7000,7001)
+            })
+            result = subprocess.run(["bash","-c",stub.replace("active","inactive")+script],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stderr, "")

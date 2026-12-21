@@ -101,6 +101,9 @@ bash "$bundle/pg-node.sh" install -y < /dev/null
 READ_NODE = r"""
 set -eu
 if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
+    for port in 62050 62051 15621 2020 28895 27035 80 443; do
+        ufw allow "$port/tcp" >/dev/null || exit 77
+    done
     for field in SERVICE_PORT API_PORT; do
         port=$(awk -F= -v key="$field" '$1==key {gsub(/["[:space:]]/,"",$2);print $2}' /opt/pg-node/.env)
         if [ "$field" = API_PORT ]; then port=${port:-62051}; fi
@@ -755,7 +758,7 @@ async def cycle_input(update, context, state, value):
         domain, interval, overlap, limit = value.split()
         interval, overlap = int(interval), int(overlap)
         cap = nanvps.amount(limit)
-        if not (1 <= overlap < interval and interval + overlap <= 22 and 0 < cap <= 10000):
+        if not (1 <= overlap <= 10 and 1 <= interval <= 21 and 0 < cap <= 10000):
             raise ValueError
         domain = cloudflare.domain(domain)
         _, order = await nan_order(uid, state["key"])
@@ -768,13 +771,14 @@ async def cycle_input(update, context, state, value):
             raise nanvps.APIError("دامنه در حساب انتخابی پیدا نشد یا چند زون منطبق است.")
         url, _, core = cycle_panel(uid)
         p = dict(domain=domain, zone=zones[0]["id"], account=state["account"], key=state["key"],
-                 remote=order["orderId"], ip=address, interval=interval*3600, overlap=overlap*3600,
+                 remote=order["orderId"], ip=address, interval=interval*3600, overlap=overlap*60,
                  cap=str(cap), panel=url, core=core, wallet=cycle_wallet(uid), phase="wait", paused=False)
         _, rows = await cycle_records(uid, p)
         if list(rows.values()) != [address]:
             raise nanvps.APIError("ساب باید یک رکورد A با IP همین سرور داشته باشد.")
         p["record"] = next(iter(rows))
-        await cycle_origin(uid, p, p["interval"] + p["overlap"] + 1800)
+        await cycle_origin(uid, p, 120)
+        p["renew_price"] = str(cycle_renew_price(order))
         catalog = (await nanvps.commerce("/catalog"))["vps"]
         catalog["plans"] = [x for x in catalog["plans"] if not x.get("ipv6Only")]
         state.update(step="cycle_choose", draft=p, catalog=catalog, form={"type":"vps"}, labels=[])
@@ -814,6 +818,8 @@ async def cycle_ui(msg, uid, state, action, key):
             with ADMIN_DB:
                 ADMIN_DB.execute("DELETE FROM nan_cycles WHERE user_id=?", (uid,))
         else:
+            if "buy_at" not in current:
+                raise nanvps.APIError("برنامه قدیمی را حذف کن و چرخه ساعتی بساز.")
             if current["phase"] == "locked":
                 raise nanvps.APIError("نتیجه عملیات قطعی نیست. سفارش و DNS را دستی بررسی کن و برنامه را دوباره بساز.")
             current["paused"] = not current["paused"]
@@ -835,7 +841,7 @@ async def cycle_ui(msg, uid, state, action, key):
         return await nan_picker(msg, state, int(action[4:]))
     if action == "confirm" and state["step"] == "cycle_confirm":
         p = state["draft"]
-        p.update(version=secrets.token_hex(8), due=int(time.time())+p["interval"])
+        p.update(version=secrets.token_hex(8), buy_at=int(time.time())+p["interval"], due=int(time.time()))
         cycle_save(uid, p)
         state.clear()
         return await msg.reply_text("✅ چرخه فعال شد. اولین خرید پس از فاصلهٔ انتخابی است.")
@@ -846,23 +852,24 @@ async def cycle_ui(msg, uid, state, action, key):
     if field == "account":
         state.update(step="cycle_input", account=value)
         state.pop("nonce", None)
-        return await msg.reply_text("ساب کامل، فاصله خرید و هم‌پوشانی به ساعت، سقف دلار روزانه را با فاصله بفرست. نمونه\nweb1.example.com 3 1 5")
+        return await msg.reply_text("ساب کامل، فاصله خرید به ساعت، هم‌پوشانی به دقیقه (۱ تا ۱۰)، سقف دلار روزانه را با فاصله بفرست. نمونه\nweb1.example.com 3 5 5")
     state["form"][field] = value
     state["labels"].append(label)
     if field != "os":
         state["choices"] = nanvps.options(state["catalog"], state["form"])
         return await nan_picker(msg, state)
     p = state["draft"]
-    state["form"]["hours"] = 24
+    state["form"]["hours"] = 1
     price = await cycle_price(state["form"])
-    if price > nanvps.amount(p["cap"]):
+    if not price or max(price, nanvps.amount(p["renew_price"])) > nanvps.amount(p["cap"]):
         raise nanvps.APIError("سقف روزانه از هزینه یک خرید کمتر است.")
     p.update(form=state["form"], price=str(price), city=state["labels"][1])
     state["step"] = "cycle_confirm"
     await msg.reply_text("\n".join(state["labels"]) +
-        f'\n{p["domain"]} · {p["ip"]}\nهر {p["interval"]//3600} ساعت خرید ۲۴ساعته به قیمت {price} دلار'
-        f' · سقف روزانه {p["cap"]} دلار\nبعد از {p["overlap"]//3600} ساعت هم‌پوشانی رکورد قبلی حذف و سرور قبلی خاموش می‌شود.'
-        '\nتوقف سرور تضمین بازگشت هزینه نیست. خریدها تا توقف برنامه تکرار می‌شوند.',
+        f'\n{p["domain"]} · {p["ip"]}\nهر {p["interval"]//3600} ساعت خرید یک‌ساعته به قیمت {price} دلار'
+        f' · تمدیدهای یک‌ساعته تا {max(price,nanvps.amount(p["renew_price"]))} دلار برای هر ساعت'
+        f' · سقف روزانه {p["cap"]} دلار\nبعد از {p["overlap"]//60} دقیقه هم‌پوشانی رکورد قبلی حذف و سرور قبلی خاموش می‌شود.'
+        '\nتوقف سرور تضمین بازگشت هزینه نیست. خرید و تمدید تا توقف برنامه تکرار می‌شوند. توقف چرخه تمدید را هم متوقف می‌کند.',
         reply_markup=nonce_keyboard(state, [[("تأیید خریدهای دوره‌ای", "confirm")], [("لغو", "list")]], "nx"))
 
 
@@ -896,10 +903,24 @@ async def cycle_health(ip):
         raise nanvps.APIError("پینگ ایران تأیید نشد.")
 
 
+def cycle_expiry(order):
+    return int(datetime.fromisoformat(order["expiresAt"].replace("Z", "+00:00")).timestamp())
+
+
+def cycle_renew_price(order):
+    extension = order.get("extend") or {}
+    price = (extension.get("prices") or {}).get("1")
+    if extension.get("unit", "hours") != "hours" or not price or nanvps.amount(price) <= 0:
+        raise nanvps.APIError("تمدید یک‌ساعته برای این سفارش ارائه نشده است.")
+    return nanvps.amount(price)
+
+
 async def cycle_tick(uid, p, now):
     phase = p["phase"]
     if phase == "locked":
         raise nanvps.APIError("اجرای قبلی قطع شد. قبل از خرید مجدد سفارش‌ها و DNS را بررسی کن.")
+    if p["form"].get("hours") != 1 or "buy_at" not in p:
+        raise nanvps.APIError("برنامه قدیمی ۲۴ساعته متوقف شد. آن را حذف و چرخه ساعتی بساز.")
     url, auth, core = cycle_panel(uid)
     if (url, core, cycle_wallet(uid)) != (p["panel"], p["core"], p["wallet"]):
         raise nanvps.APIError("حساب یا تنظیمات پنل تغییر کرده است.")
@@ -909,20 +930,32 @@ async def cycle_tick(uid, p, now):
         expected[p["new_record"]] = p["new_ip"]
     if rows != expected:
         raise nanvps.APIError("رکوردهای دامنه تغییر کرده‌اند.")
-    await cycle_origin(uid, p, 0 if phase == "overlap" else p["overlap"] + (1800 if phase == "wait" else 300))
+    origin = await cycle_origin(uid, p, 0)
 
     def lock():
         p["phase"] = "locked"
         cycle_save(uid, p)
 
     if phase == "wait":
-        price = await cycle_price(p["form"])
+        expiry = cycle_expiry(origin)
+        if expiry <= p.get("renewed_from", 0):
+            raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
+        # Leave enough prepaid time for provisioning and DNS overlap.
+        reserve = 2400 + p["overlap"] + 120 if now >= p["buy_at"] else 600
+        renew = expiry <= now + reserve
+        if not renew and now < p["buy_at"]:
+            p["due"] = min(expiry - 600, p["buy_at"])
+            return
+        price = cycle_renew_price(origin) if renew else await cycle_price(p["form"])
+        ceiling = nanvps.amount(p["price"])
+        if renew:
+            ceiling = max(ceiling, nanvps.amount(p["renew_price"]))
         day = cycle_day()
         if p.get("day") != day:
             p.update(day=day, spent="0", count=0)
         total = nanvps.amount(p["spent"]) + price
         wallet = nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
-        if not price or price > nanvps.amount(p["price"]) or total > nanvps.amount(p["cap"]):
+        if not price or price > ceiling or total > nanvps.amount(p["cap"]):
             raise nanvps.APIError("قیمت افزایش یافته یا سقف روزانه کافی نیست.")
         if not user_has_access(uid) or cycle_wallet(uid) != p["wallet"]:
             raise nanvps.APIError("دسترسی یا کلید موجودی تغییر کرده است.")
@@ -930,6 +963,20 @@ async def cycle_tick(uid, p, now):
             raise nanvps.APIError("موجودی کافی نیست.")
         if cycle_day() != day or not user_has_access(uid) or cycle_wallet(uid) != p["wallet"]:
             raise nanvps.APIError("زمان یا دسترسی تغییر کرده است. وضعیت را بررسی کن.")
+        if renew:
+            remote, _, bearer = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, p["key"])
+            if remote != p["remote"]:
+                raise nanvps.APIError("شناسه سرویس تغییر کرده است.")
+            lock()
+            result = await nanvps.commerce("/extend", bearer=bearer,
+                body=dict(hours=1, balanceToken=wallet, payinCurrency="BALANCE"))
+            if result.get("orderId") != remote:
+                raise nanvps.APIError("نتیجه تمدید نامشخص است. وضعیت را دستی بررسی کن.")
+            actual = nanvps.amount(result.get("priceUsd", price))
+            p.update(phase="wait", renewed_from=expiry, due=now+30, spent=str(total-price+actual))
+            if actual > price:
+                raise nanvps.APIError("مبلغ تمدید بیش از استعلام بود. تراکنش را بررسی کن.")
+            return f'تمدید یک ساعت · {p["ip"]} · {actual} دلار'
         lock()
         result = await nanvps.commerce("/buy", body=dict(p["form"], balanceToken=wallet, payinCurrency="BALANCE"))
         key = nanvps.store_purchase(ADMIN_DB, SERVER_CIPHER, uid, result)
@@ -948,6 +995,10 @@ async def cycle_tick(uid, p, now):
             raise nanvps.APIError("سرویس جدید فعال نیست.")
         p["due"] = now+30
         return
+    if cycle_expiry(order) <= now + (p["overlap"] if phase != "overlap" else 0) + 300:
+        raise nanvps.APIError("زمان کافی برای انتقال به سرویس جدید باقی نمانده است.")
+    if cycle_renew_price(order) > max(nanvps.amount(p["price"]), nanvps.amount(p["renew_price"])):
+        raise nanvps.APIError("هزینه تمدید سرور جدید از سقف تأییدشده بیشتر است.")
     if ":" in ip or ip == p["ip"] or p.get("new_ip",ip) != ip:
         raise nanvps.APIError("IPv4 جدید معتبر نیست.")
     if phase == "delivery":
@@ -994,7 +1045,9 @@ async def cycle_tick(uid, p, now):
     old = p["ip"]
     for field in ("key","remote","ip","record"):
         p[field] = p.pop("new_"+field)
-    p.update(phase="wait", due=max(now+60,p["started"]+p["interval"]))
+    p.pop("renewed_from", None)
+    p.update(phase="wait", buy_at=p["started"]+p["interval"],
+             due=min(cycle_expiry(order)-600, p["started"]+p["interval"]))
     return f"رکورد {old} حذف و درخواست توقف آن ثبت شد. IP فعال {ip}"
 
 
@@ -1002,7 +1055,9 @@ async def nan_cycle_job(context):
     for uid, in ADMIN_DB.execute("SELECT user_id FROM nan_cycles").fetchall():
         p = cycle_load(uid)
         now = int(time.time())
-        if not p or p["paused"] or p["due"] > now or uid in CYCLE_BUSY or not user_has_access(uid):
+        if not p or p["paused"] or uid in CYCLE_BUSY or not user_has_access(uid):
+            continue
+        if p["due"] > now and "buy_at" in p:
             continue
         CYCLE_BUSY.add(uid)
         try:
@@ -1010,7 +1065,7 @@ async def nan_cycle_job(context):
                 note = await cycle_tick(uid, p, now)
             except Exception as exc:
                 p["paused"] = True
-                note = "توقف چرخه · " + (str(exc) if isinstance(exc, nanvps.APIError)
+                note = "توقف چرخه و تمدید خودکار؛ انقضای سرویس را بررسی کن · " + (str(exc) if isinstance(exc, nanvps.APIError)
                     else "سفارش، اتصال پنل و DNS را بررسی کن. " + type(exc).__name__)
             if note:
                 p["note"] = note
