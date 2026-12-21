@@ -105,3 +105,60 @@ class Social(IsolatedAsyncioTestCase):
             await self.manager.run(job)
         self.assertEqual(job.state, "failed")
         self.manager.upload.assert_not_awaited()
+
+    async def test_quality_menu_and_audio_only(self):
+        from types import SimpleNamespace
+        source = self.root / "source.m4a"
+        await media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi",
+                          "-i", "sine=duration=1", "-c:a", "aac", str(source))
+        formats = [dict(url=f"https://example.org/{n}", ext="mp4", height=n, acodec="none")
+                   for n in (360, 720, 1080)]
+        formats.append(dict(url="https://example.org/music", ext="m4a", vcodec="none", acodec="aac"))
+        items = media.select({"formats": formats}, False)
+        self.manager.upload = AsyncMock()
+        seen = []
+
+        async def fetch(job, session, track, title):
+            seen.append(track["url"])
+            self.manager.path(job).with_suffix(".audio").write_bytes(source.read_bytes())
+        self.manager.fetch = fetch
+        for fmt in ("mp3", "m4a"):
+            job = self.manager.enqueue("https://youtu.be/BaW_jenozKc", choose=True)
+            with patch.object(media, "resolve", return_value=items):
+                await self.manager.run(job)
+            self.assertEqual(job.state, "choose")
+            self.assertEqual(job.options, ("best", "1080", "720", "360", "mp3", "m4a"))
+            msg = AsyncMock(message_id=42)
+            await self.manager.action(SimpleNamespace(message=msg, data=f"dl:pick:{job.key}:2160"))
+            self.assertEqual(job.state, "choose")
+            await self.manager.action(SimpleNamespace(message=msg, data=f"dl:pick:{job.key}:{fmt}"))
+            self.assertEqual(job.state, "queue")
+            await self.manager.run(job)
+            self.assertEqual(job.state, "done", job.note)
+            self.assertTrue(job.name.endswith("." + fmt))
+            path = self.manager.path(job)
+            d.inspect_header(path.read_bytes()[:64], fmt)
+            samples = await media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(path),
+                                        "-map", "0:a:0", "-frames:a", "3", "-f", "s16le", "pipe:1")
+            self.assertTrue(any(samples))
+        self.assertEqual(seen, ["https://example.org/music"] * 2)
+        self.assertEqual(self.manager.upload.await_count, 2)
+
+    async def test_resolution_selection_after_restart(self):
+        from types import SimpleNamespace
+        formats = [dict(url=f"https://example.org/{n}", ext="mp4", height=n, acodec="aac")
+                   for n in (360, 1080)]
+        items = media.select({"formats": formats}, False)
+        job = self.manager.enqueue("https://youtu.be/BaW_jenozKc", choose=True)
+        with patch.object(media, "resolve", return_value=items), patch.object(media, "playable_audio", return_value=True):
+            await self.manager.run(job)
+            cipher = self.manager.cipher
+            await self.manager.close()
+            # Open the saved queue without the in-memory signed media URLs.
+            self.manager = d.Downloader(self.root, cipher, AsyncMock(), 1)
+            self.addAsyncCleanup(self.manager.close)
+            job = self.manager.jobs[job.key]
+            self.manager.fetch = AsyncMock()
+            await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=77), data=f"dl:pick:{job.key}:360"))
+            await self.manager.download(job, None)
+            self.assertEqual(self.manager.fetch.await_args.args[2]["url"], "https://example.org/360")

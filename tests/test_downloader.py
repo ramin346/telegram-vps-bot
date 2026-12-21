@@ -268,3 +268,19 @@ class Downloads(IsolatedAsyncioTestCase):
         await self.manager.report(job)
         self.assertEqual(job.message, 123)
         self.telegram.send_message.assert_awaited_once()
+
+    async def test_direct_video_audio_choice(self):
+        import imageio_ffmpeg
+        video = self.manager.root / "test.mp4"
+        await d.social_media.child(imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi",
+            "-i", "color=size=64x64:duration=1", "-f", "lavfi", "-i", "sine=duration=1",
+            "-c:v", "mpeg4", "-c:a", "aac", str(video))
+        self.file = video.read_bytes()
+        job = self.manager.enqueue(await self.fixture(), choose=True)
+        self.assertEqual(job.state, "choose")
+        self.assertFalse(self.requests)
+        await self.manager.action(SimpleNamespace(message=AsyncMock(message_id=77), data=f"dl:pick:{job.key}:mp3"))
+        await self.manager.run(job)
+        self.assertEqual(job.state, "done", job.note)
+        self.assertTrue(job.name.endswith(".mp3"))
+        d.inspect_header(self.uploaded[:64], "mp3")

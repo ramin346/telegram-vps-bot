@@ -28,7 +28,7 @@ DAY = 86400
 VIDEO_RETENTION = 120
 LIMIT = 20 * 1024**3
 RESERVE = 512 * 1024**2
-STATES = dict(queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
+STATES = dict(choose="انتخاب کیفیت", queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
               sending="در حال ارسال", done="تکمیل شد")
 TYPES = {
     "mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm",
@@ -153,6 +153,8 @@ class Job:
     expanded: bool = False
     part: str = ""
     audio_of: str = ""
+    output: str = "best"
+    options: tuple = ()
 
 
 def button(label, action):
@@ -187,15 +189,21 @@ class Downloader:
             self.db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?)", (j.key, json.dumps(asdict(j))))
         self.jobs[j.key] = j
 
-    def enqueue(self, raw):
-        checked(raw)
+    def enqueue(self, raw, *, choose=False):
+        link = checked(raw)
         try:
-            raw = social_media.canonical(raw) or raw
+            social = social_media.canonical(raw)
+            raw = social or raw
         except ValueError as exc:
             raise Rejected(str(exc)) from None
         if len(self.jobs) >= 50:
             raise Rejected("صف پر است. چند فایل را حذف کن.")
         j = Job(secrets.token_hex(10), self.cipher.encrypt(raw.encode()).decode(), time.time() + DAY)
+        if choose and social:
+            j.output = ""
+            j.name = "Instagram" if "instagram.com/" in raw else "YouTube"
+        elif choose and link.path.lower().endswith((".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi")):
+            j.output, j.state, j.options = "", "choose", ("best", "mp3", "m4a")
         self.save(j)
         return j
 
@@ -275,6 +283,39 @@ class Downloader:
                 logging.warning("Downloader queue: %s", type(exc).__name__)
             await asyncio.sleep(1)
 
+    async def sound(self, j, session, source, title):
+        path = self.path(j)
+        tmp = path.with_suffix(".mux")
+        ext = source["ext"]
+        if j.part != ext:
+            j.validator = ""
+        j.part = ext
+        original = path.with_suffix(".audio") if ext in ("m4a", "webm") else path
+        j.note = "دریافت صدا" if ext in ("webm", "m4a") else "دریافت ویدیو برای جداسازی صدا"
+        await self.fetch(j, session, source, title)
+        j.note = "آماده‌سازی فایل صوتی…"
+        await self.report(j)
+        try:
+            if ext == j.output == "m4a":
+                if not await social_media.playable_audio(original):
+                    raise ValueError
+                original.replace(path)
+            else:
+                if shutil.disk_usage(self.root).free < RESERVE + original.stat().st_size:
+                    raise Rejected("فضای کافی برای تبدیل صدا نیست.")
+                await social_media.convert_audio(original, ext, tmp, j.output)
+                if not 0 < tmp.stat().st_size <= LIMIT:
+                    raise ValueError
+                tmp.replace(path)
+            j.name, j.total = title + "." + j.output, path.stat().st_size
+            j.part = j.validator = j.note = ""
+        except (ValueError, asyncio.TimeoutError):
+            raise Rejected("صدای قابل تبدیل پیدا نشد یا تبدیل فایل ناموفق بود.") from None
+        finally:
+            tmp.unlink(missing_ok=True)
+            if original != path and not j.part:
+                original.unlink(missing_ok=True)
+
     async def download(self, j, session):
         if j.audio_of:
             parent = self.jobs.get(j.audio_of)
@@ -288,7 +329,11 @@ class Downloader:
                 raise Rejected("این ویدیو صدای قابل استخراج ندارد.") from None
             j.total = self.path(j).stat().st_size
             return
-        url = social_media.canonical(self.cipher.decrypt(j.source.encode()).decode())
+        raw = self.cipher.decrypt(j.source.encode()).decode()
+        url = social_media.canonical(raw)
+        if not url and j.output in ("mp3", "m4a"):
+            ext = Path(checked(raw).path).suffix.lower()[1:]
+            return await self.sound(j, session, {"url": raw, "ext": ext, "headers": {}}, "Audio-"+j.key[:6])
         if not url:
             return await self.fetch(j, session)
         instagram = "instagram.com/" in url
@@ -309,10 +354,31 @@ class Downloader:
                 self.save(j)
                 for index, item in enumerate(items[1:], 1):
                     other = Job(secrets.token_hex(10), j.source, j.expires, slide=index,
-                                expanded=True, name=f"اسلاید {index+1}")
+                                expanded=True, name=f"اسلاید {index+1}", output=j.output)
                     self.media[other.key] = item
                     self.save(other)
         title = ("Instagram-" + str(j.slide+1) if instagram else "YouTube") + "-" + j.key[:6]
+        variants = tracks[0].get("variants", {})
+        if not j.output and tracks[0]["ext"] in ("mp4", "m4a", "webm"):
+            video = ["best", *sorted(variants, key=int, reverse=True)[:16]] if tracks[0]["ext"] == "mp4" else []
+            j.options = tuple(video + ["mp3", "m4a"])
+            j.state, j.note = "choose", ""
+            j.name = title
+            j.note = "صدا جداست و بدون دانلود تصویر دریافت می‌شود." if tracks[-1]["ext"] in ("m4a", "webm") else ""
+            self.media[j.key] = tracks
+            self.save(j)
+            return
+        if j.output in ("mp3", "m4a"):
+            source = tracks[-1]
+            if source["ext"] == "mp4" and variants:
+                source = variants[min(variants, key=int)]
+            return await self.sound(j, session, source, title)
+        if j.output.isdecimal():
+            if j.output not in variants:
+                raise Rejected("این کیفیت دیگر موجود نیست. لینک را دوباره بفرست.")
+            tracks = [variants[j.output], *tracks[1:]]
+        if tracks[0]["ext"] in ("m4a", "webm"):
+            raise Rejected("فقط صدا در دسترس است. لینک را دوباره بفرست.")
         path = self.path(j)
         audio, mux = path.with_suffix(".audio"), path.with_suffix(".mux")
         try:
@@ -466,6 +532,9 @@ class Downloader:
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout,
                         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar()) as session:
                     await self.download(j, session)
+                if j.state == "choose":
+                    await self.report(j)
+                    return
                 try:
                     await self.scan(j)
                 except Rejected:
@@ -501,6 +570,15 @@ class Downloader:
             self.tasks.pop(j.key, None)
 
     def view(self, j):
+        if j.state == "choose":
+            labels = {"best": "🎬 بهترین کیفیت", "mp3": "🎵 فقط MP3", "m4a": "🎧 فقط M4A"}
+            choices = [button(labels.get(opt, f"🎬 {opt}p"), f"pick:{j.key}:{opt}")
+                       for opt in j.options if opt not in ("mp3", "m4a")]
+            rows = [choices[i:i+2] for i in range(0, len(choices), 2)]
+            rows.append([button(labels[opt], f"pick:{j.key}:{opt}") for opt in ("mp3", "m4a")])
+            rows.append([button("❌ لغو", "cancel:"+j.key), button("📋 صف دانلود", "menu")])
+            hint = j.note or "برای جداسازی صدا، ویدیو موقتاً روی سرور دانلود می‌شود."
+            return f"📥 {j.name}\nکیفیت تصویر یا فرمت صوتی را انتخاب کن.\n{hint}", Keyboard(rows)
         path = self.path(j)
         if j.part in ("m4a", "webm"):
             path = path.with_suffix(".audio")
@@ -588,6 +666,14 @@ class Downloader:
         j = self.jobs.get(args[0])
         if not j or j.expires <= time.time():
             return await msg.reply_text("فایل حذف شده یا زمان آن گذشته است.")
+        if action == "pick":
+            if j.state != "choose" or len(args) != 2 or args[1] not in j.options:
+                return await msg.reply_text("این انتخاب دیگر فعال نیست.")
+            j.output, j.state, j.options, j.note = args[1], "queue", (), ""
+            j.message = msg.message_id
+            self.save(j)
+            await self.report(j)
+            return
         if action == "audio" and j.state == "done" and j.name.endswith(".mp4"):
             if len(self.jobs) >= 50:
                 return await msg.reply_text("صف پر است.")

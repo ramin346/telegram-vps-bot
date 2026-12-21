@@ -40,6 +40,16 @@ def track(fmt, ext):
     }}
 
 
+def video_options(formats):
+    # Keep one direct MP4 per actual resolution, never synthesize higher qualities.
+    choices = {}
+    for fmt in sorted(formats, key=lambda f: (f.get("fps") or 0, f.get("tbr") or 0)):
+        height = fmt.get("height")
+        if isinstance(height, int) and 0 < height <= 99999:
+            choices[str(height)] = track(fmt, "mp4")
+    return choices
+
+
 def select(data, instagram):
     if data.get("is_live") or data.get("live_status") in ("is_live", "is_upcoming"):
         raise ValueError
@@ -55,21 +65,26 @@ def select(data, instagram):
             if not formats:
                 raise ValueError
             best = max(formats, key=lambda f: (f.get("width") or 0, f.get("tbr") or 0))
-            items.append([track(best, "jpg" if best.get("photo") else "mp4")])
+            video = track(best, "jpg" if best.get("photo") else "mp4")
+            if not best.get("photo"):
+                video["variants"] = video_options([f for f in formats if not f.get("photo")])
+            items.append([video])
             continue
         videos = [f for f in formats if f.get("ext") == "mp4" and f.get("vcodec") != "none"]
         audio = [f for f in formats if f.get("ext") in ("m4a", "mp4", "webm")
                  and f.get("vcodec") == "none" and f.get("acodec") != "none"]
         videos = [f for f in videos if audio or f.get("acodec") != "none"]
-        if not videos:
+        if not videos and not audio:
             raise ValueError
 
         def has_audio(fmt):
             return fmt.get("acodec") not in (None, "", "none", "unknown")
 
-        best = max(videos, key=lambda f: (f.get("height") or 0, f.get("fps") or 0,
-                                         has_audio(f), f.get("tbr") or 0))
-        pair = [track(best, "mp4")]
+        pair = []
+        if videos:
+            best = max(videos, key=lambda f: (f.get("height") or 0, f.get("fps") or 0,
+                                              has_audio(f), f.get("tbr") or 0))
+            pair.append(dict(track(best, "mp4"), variants=video_options(videos)))
         if audio:
             sound = max(audio, key=lambda f: (f.get("language_preference") or 0,
                         f["ext"] != "webm", f.get("abr") or f.get("tbr") or 0))
@@ -128,6 +143,16 @@ async def child(*args, payload=b"", timeout=100):
 async def resolve(url):
     raw = await child(sys.executable, str(Path(__file__).resolve()), payload=url.encode())
     return json.loads(raw)
+
+
+async def convert_audio(source, container, output, fmt):
+    import imageio_ffmpeg
+    codec = ("libmp3lame", "mp3") if fmt == "mp3" else ("aac", "ipod")
+    demuxer = {"webm": "matroska", "mkv": "matroska", "avi": "avi"}.get(container, "mov")
+    await child(imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
+                "-protocol_whitelist", "file", "-f", demuxer,
+                "-i", str(source), "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+                "-c:a", codec[0], "-b:a", "160k", "-f", codec[1], str(output), timeout=1800)
 
 
 async def audio_only(video, output):
