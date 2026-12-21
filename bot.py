@@ -8068,8 +8068,14 @@ async def backup_text(update, context):
         return
     try:
         rows = await asyncio.to_thread(database_backup.restore_file, state["document"], password, SERVER_CIPHER)
+    except database_backup.BackupDataError as error:
+        await message.reply_text(
+            f"رمز درست است، اما اطلاعات بخش {error.section} با بازیابی سازگار نیست. "
+            "دیتابیس تغییر نکرد. فقط نام بخش را برای بررسی بفرست."
+        )
+        return
     except database_backup.BackupError:
-        await message.reply_text("فایل یا عبارت عبور معتبر نیست. دوباره تلاش کن.")
+        await message.reply_text("باز کردن فایل ممکن نشد. فقط رمز همان بک‌اپ را بدون فاصلهٔ اضافی بفرست. ممکن است فایل آسیب دیده باشد.")
         return
     confirmation = "db:apply:" + secrets.token_hex(8)
     state.clear()
