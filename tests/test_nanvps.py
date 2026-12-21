@@ -162,6 +162,20 @@ class NanVPS(IsolatedAsyncioTestCase):
                                          body=dict(hours=24, balanceToken="nb_example", payinCurrency="BALANCE"))
 
     async def test_cycle_full(self):
+        await self.run_cycle(5)
+
+    async def test_cycle_40_minutes(self):
+        await self.run_cycle(40)
+
+    async def test_cycle_slow_delivery(self):
+        await self.run_cycle(40, slow=True)
+
+    async def test_invalid_overlap(self):
+        for minutes in (0, 41, 60):
+            await bot.cycle_input(self.update, self.ctx, {}, f"web1.example.com 3 {minutes} 6")
+            self.assertIn("۱ تا ۴۰", self.msg.reply_text.await_args.args[0])
+
+    async def run_cycle(self, minutes, slow=False):
         from contextlib import ExitStack
         from datetime import datetime, timezone
         def stamp(t):
@@ -186,6 +200,9 @@ class NanVPS(IsolatedAsyncioTestCase):
         extensions = []
         async def api(path, **kw):
             if path == "/extend":
+                if kw["bearer"] == "nx_new":
+                    new["expiresAt"] = stamp(base+18000)
+                    return dict(orderId="second", priceUsd=1)
                 self.assertEqual(kw["bearer"], "nx_old")
                 extensions.append(kw["body"]["hours"])
                 old["expiresAt"] = stamp(base+3600*(1+len(extensions)))
@@ -212,7 +229,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             clock = mock(bot.time,"time",return_value=base)
             await self.click("cycle")
             await self.click("pick0")
-            self.msg.text = "web1.example.com 3 5 4"
+            self.msg.text = f"web1.example.com 3 {minutes} 6"
             await bot.handle_text(self.update,self.ctx)
             for _ in range(3):
                 await self.click("pick0")
@@ -225,14 +242,17 @@ class NanVPS(IsolatedAsyncioTestCase):
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(extensions, [1,1,1])
             self.assertFalse(buys)
-            for offset in (0,31,62):
+            offsets = (0,1200,1231,1262,1293) if slow else (0,31,62)
+            for offset in offsets:
                 clock.return_value = start + offset
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(buys),1)
             self.assertEqual(buys[0]["hours"],1)
             self.assertEqual(buys[0]["region"],"ams")
             self.assertEqual(len(records),2)
-            clock.return_value = start+361
+            self.assertEqual(len(extensions), 4 if slow else 3)
+            self.assertEqual(bot.cycle_load(7)["spent"], "6" if slow else "4")
+            clock.return_value = start+offsets[-1]+minutes*60-1
             await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(records),2)
             clock.return_value += 2
@@ -240,10 +260,10 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(len(records),1)
             self.assertEqual(records[0]["content"],"1.1.1.1")
             orders.assert_awaited_with("nx_old","stop")
-            self.assertEqual(ping.await_count,3)
+            self.assertEqual(ping.await_count,5 if slow else 3)
             self.assertEqual(bot.cycle_load(7)["buy_at"],start+10800)
             records[0]["content"]="9.9.9.9"
-            clock.return_value = start+3000
+            clock.return_value = start+6600
             await bot.nan_cycle_job(self.ctx)
             self.assertTrue(bot.cycle_load(7)["paused"])
             self.assertEqual(len(buys),1)
