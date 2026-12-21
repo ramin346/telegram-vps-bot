@@ -1849,9 +1849,123 @@ async def mizbanertebat_menu(message, user_id):
     saved = mizbanertebat_token(user_id) is not None
     rows = [[InlineKeyboardButton("🔑 تعویض کلید API" if saved else "🔑 ثبت کلید API", callback_data="miz:key")]]
     if saved:
+        rows[:0] = [[colored_button("🖥 سرورهای من", "miz:list"), colored_button("💰 موجودی و حساب", "miz:balance")],
+                    [colored_button("➕ ساخت سرور", "miz:create")]]
         rows.append([InlineKeyboardButton("🔄 آزمایش اتصال", callback_data="miz:test")])
     rows.append([InlineKeyboardButton("⬅️ دیتاسنترها", callback_data="datacenters")])
     await message.reply_text("🇮🇷 میزبان ارتباط", reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def miz_picker(message, state, page=0):
+    choices = state["choices"]
+    start = page * 8
+    if start and start >= len(choices):
+        raise mizbanertebat.APIError("این صفحه دیگر موجود نیست.")
+    rows = [[(label, f"pick{i}")] for i, (_, label) in enumerate(choices[start:start+8],start)]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"page{page-1}"))
+    if len(choices) > start+8:
+        pages.append(("بعدی", f"page{page+1}"))
+    if pages:
+        rows.append(pages)
+    if state["step"] == "servers":
+        rows.append([("🔄 تازه‌سازی", "list")])
+    rows.append([("⬅️ میزبان ارتباط", "menu")])
+    title = {"servers":"سرورها", "plans":"انتخاب پلن", "images":"انتخاب سیستم‌عامل"}[state["step"]]
+    await message.reply_text(f"🇮🇷 {title} · {len(choices)} مورد", reply_markup=nonce_keyboard(state, rows, "mz"))
+
+
+async def miz_action(update, context):
+    api = mizbanertebat
+    uid, msg = update.effective_user.id, update.callback_query.message
+    data = update.callback_query.data
+    encrypted = mizbanertebat_token(uid)
+    if not encrypted:
+        raise api.APIError("ابتدا کلید API را ثبت کن.")
+    fingerprint = hashlib.sha256(encrypted).hexdigest()
+    token = SERVER_CIPHER.decrypt(encrypted).decode()
+    if data.startswith("miz:"):
+        clear(context)
+        state = context.user_data["miz"] = {"account":fingerprint}
+        action = data.split(":")[1]
+    else:
+        _, nonce, action = data.split(":")
+        state = context.user_data.get("miz", {})
+        if state.get("nonce") != nonce or state.get("account") != fingerprint:
+            raise api.APIError("دکمه قدیمی است. دوباره از منو انتخاب کن.")
+        state.pop("nonce")
+    if action == "menu":
+        clear(context)
+        return await mizbanertebat_menu(msg,uid)
+    if action == "balance":
+        return await msg.reply_text(await api.account(token), reply_markup=InlineKeyboardMarkup([
+            [colored_button("🔄 تازه‌سازی","miz:balance"),colored_button("⬅️ میزبان ارتباط","mizbanertebat")]]))
+    if action == "list":
+        servers = await api.servers(token)
+        choices = [(api.identifier(row),datacenter_server_label(api.label(row),api.field(row,"status","state"),
+                    api.address(row))) for row in servers]
+        state.update(step="servers",choices=choices)
+        return await miz_picker(msg,state)
+    if action == "create":
+        plans = await api.collection(token,"plans")
+        state.update(step="plans", choices=[(api.identifier(row,"plan"),
+            (api.label(row) + " · " + api.field(row,"price_formatted","monthly_price","price",default="قیمت اعلام نشده")
+             + " " + api.field(row,"currency",default="")).strip()) for row in plans])
+        return await miz_picker(msg,state)
+    step = state.get("step")
+    if step in ("servers","plans","images"):
+        if action.startswith("page"):
+            return await miz_picker(msg,state,int(action[4:]))
+        if not action.startswith("pick") or int(action[4:]) >= len(state["choices"]):
+            raise api.APIError("انتخاب معتبر نیست.")
+        key, label = state["choices"][int(action[4:])]
+        if step == "plans":
+            images = await api.collection(token,"images")
+            state.update(step="images",plan=key,plan_label=label,
+                         choices=[(api.identifier(row,"image"),api.label(row)) for row in images])
+            return await miz_picker(msg,state)
+        if step == "images":
+            state.update(step="name",image=key,image_label=label)
+            return await msg.reply_text("نام سرور را با حروف انگلیسی، عدد و خط تیره بفرست. نمونه web-01")
+        state.update(key=key)
+        action = "refresh"
+    if action == "refresh" and "key" in state:
+        row = await api.detail(token,state["key"])
+        state.update(step="detail", name=api.label(row), ip=api.address(row))
+        rows = [[(api.ACTIONS[k],k) for k in ("start","stop","reboot")],
+                [("🗑 حذف سرور","delete")], [("🔄 تازه‌سازی","refresh"),("⬅️ فهرست","list")]]
+        markup = datacenter_node_controls(state,nonce_keyboard(state,rows,"mz"),
+                                          cloud_saved.public_address([state["ip"]]))
+        return await msg.reply_text(api.describe(row),parse_mode="HTML",reply_markup=markup)
+    if step == "detail" and action in api.ACTIONS:
+        state.update(step="confirm",operation=action)
+        warning = "حذف سرور و داده‌های آن برگشت‌ناپذیر است.\n" if action == "delete" else ""
+        return await msg.reply_text(f"{warning}{api.ACTIONS[action]} برای {state['name']} · {state['ip']}؟",
+            reply_markup=nonce_keyboard(state,[[("تأیید","confirm"),("لغو","refresh")]],"mz"))
+    if step == "confirm" and action == "confirm":
+        clear(context)
+        if state["operation"] == "create":
+            await api.create(token,state["name"],state["plan"],state["image"])
+        else:
+            row = await api.detail(token,state["key"])
+            if (api.label(row),api.address(row)) != (state["name"],state["ip"]):
+                raise api.APIError("اطلاعات سرور تغییر کرده؛ دوباره انتخاب کن.")
+            await api.operate(token,state["key"],state["operation"])
+        return await msg.reply_text("✅ درخواست ثبت شد.",reply_markup=InlineKeyboardMarkup([
+            [colored_button("🖥 فهرست سرورها","miz:list")]]))
+    raise api.APIError("دوباره از منو انتخاب کن.")
+
+
+async def miz_name(update, context):
+    state = context.user_data["miz"]
+    value = update.message.text.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?",value):
+        return await update.message.reply_text("نام معتبر مثل web-01 بفرست.")
+    state.update(step="confirm",operation="create",name=value)
+    await update.message.reply_text(f"ساخت سرور {value}\nپلن: {state['plan_label']}\nسیستم‌عامل: {state['image_label']}\n"
+        "هزینه طبق تعرفه پنل از حسابت کسر می‌شود. قبل از تأیید قیمت را بررسی کن.",
+        reply_markup=nonce_keyboard(state,[[("تأیید ساخت و هزینه","confirm"),("لغو","menu")]],"mz"))
 
 
 async def mizbanertebat_button(update, context):
@@ -1859,6 +1973,12 @@ async def mizbanertebat_button(update, context):
     await query.answer()
     if not private_admin(update):
         return
+    if query.data.startswith("mz:") or query.data in ("miz:list","miz:balance","miz:create"):
+        try:
+            return await miz_action(update, context)
+        except (mizbanertebat.APIError, InvalidToken) as error:
+            await query.message.reply_text(str(error) or "کلید ذخیره‌شده خوانده نشد.")
+            return await mizbanertebat_menu(query.message, update.effective_user.id)
     clear(context)
     user_id = update.effective_user.id
     message = query.message
@@ -11401,6 +11521,8 @@ async def handle_text(update, context):
     if "config_rename" in state:
         await config_rename_text(update, context)
         return
+    if state.get("miz", {}).get("step") == "name":
+        return await miz_name(update, context)
     if state.get("mizbanertebat_key"):
         await mizbanertebat_text(update, context)
         return
@@ -11687,7 +11809,7 @@ if __name__ == "__main__":
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
-    add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
+    add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test|list|balance|create)|mz:[a-f0-9]{16}:(?:menu|list|refresh|start|stop|reboot|delete|confirm|(?:pick|page)[0-9]{1,6}))$"))
     add(CallbackQueryHandler(
         port_tunnel_button,
         pattern=r"^(?:port_tunnel|pt_admin|pt_request:[0-9]+:(?:approve|reject)|pt:[a-f0-9]{16}:(?:gateway|add_gateway|new|list|stats|test|auto_port|other_port|approve|disable|reject|delete|confirm|(?:pick|page):[0-9]{1,8}))$",
