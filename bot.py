@@ -61,6 +61,7 @@ import license_codes
 import navigation
 import temporary_messages
 import node_quality
+import nanvps
 import nocthost
 import pasarguard
 import port_tunnel
@@ -410,6 +411,7 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS mizbanertebat_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
+        nanvps.init(db)
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS gcore_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("""
@@ -452,6 +454,7 @@ def init_servers(db):
         UNION ALL SELECT 1 FROM cherry_accounts
         UNION ALL SELECT 1 FROM aws_accounts
         UNION ALL SELECT 1 FROM doprax_accounts
+        UNION ALL SELECT 1 FROM nanvps_orders
         UNION ALL SELECT 1 FROM nocthost_accounts
         UNION ALL SELECT 1 FROM gcore_accounts
         UNION ALL SELECT 1 FROM gcore_profiles
@@ -618,8 +621,162 @@ async def datacenters_button(update, context):
         [colored_button("هتزنر", "hetzner"), colored_button("Vultr", "vultr")],
         [colored_button("Cherry Servers", "cherry"), colored_button("Amazon AWS", "aws")],
         [colored_button("🇮🇷 میزبان ارتباط", "mizbanertebat"), colored_button("Doprax", "doprax")],
+        [colored_button("🖥 NanVPS", "nan:list")],
         [colored_button("nocthost", "nocthost"), colored_button("Gcore CDN", "gcore")],
     ]))
+
+
+def nan_address(order):
+    server = order.get("server") or {}
+    return cloud_saved.public_address([server.get("ip"), server.get("ipv6")])
+
+
+async def nan_order(uid, key):
+    remote, name, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+    order = await nanvps.request(token)
+    if order["orderId"] != remote:
+        raise nanvps.APIError("شناسهٔ سفارش با سرور ذخیره‌شده هم‌خوانی ندارد.")
+    with ADMIN_DB:
+        ADMIN_DB.execute("UPDATE nanvps_orders SET ip=? WHERE user_id=? AND id=?",
+                         (nan_address(order) or "", uid, key))
+    return name, order
+
+
+async def nan_menu(message, uid, page=0):
+    orders = ADMIN_DB.execute("SELECT id,name,ip FROM nanvps_orders WHERE user_id=? ORDER BY id DESC LIMIT 9 OFFSET ?",
+                              (uid, page*8)).fetchall()
+    rows = [[colored_button("➕ افزودن سرور خریداری‌شده", "nan:add")]]
+    for key, name, ip in orders[:8]:
+        rows.append([colored_button(f"{name[:23]} · {ip or 'بدون IP'}", f"nan:view:{key}")])
+    pages = []
+    if page:
+        pages.append(colored_button("قبلی", f"nan:page:{page-1}"))
+    if len(orders) > 8:
+        pages.append(colored_button("بعدی", f"nan:page:{page+1}"))
+    if pages:
+        rows.append(pages)
+    rows.append([colored_button("☁️ دیتاسنترها", "datacenters")])
+    await message.reply_text("🖥 NanVPS\nبرای هر سرور، توکن سفارش خودش را یک‌بار اضافه کن.",
+                             reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def nan_details(message, state, key, name, order):
+    server = order.get("server") or {}
+    address = nan_address(order)
+    state.clear()
+    state.update(step="details", key=key, name=name)
+    rows = []
+    if order.get("status") == "active":
+        actions = list(nanvps.POWER) if order["type"] == "vps" else ["reboot"]
+        rows.append([(nanvps.POWER[action], action) for action in actions])
+        if server.get("password"):
+            rows.append([("🔑 نمایش رمز", "password")])
+            if address:
+                rows.append([("💾 ذخیره در سرورهای من", "save")])
+    rows.extend([[("🔄 تازه‌سازی", "refresh"), ("✏️ تغییر نام", "rename")],
+                 [("🗑 قطع اتصال از ربات", "forget")], [("⬅️ فهرست NanVPS", "list")]])
+    markup = nonce_keyboard(state, rows, "nx")
+    if order["type"] == "vps" and order.get("status") == "active":
+        markup = datacenter_node_controls(state, markup, address)
+    await message.reply_text(nanvps.describe(order, name), reply_markup=markup)
+
+
+async def nan_button(update, context):
+    q = update.callback_query
+    await q.answer()
+    if not private_admin(update):
+        return
+    msg, uid = q.message, update.effective_user.id
+    state = context.user_data.get("nanvps", {})
+    try:
+        if q.data.startswith("nx:"):
+            _, nonce, action = q.data.split(":")
+            if nonce != state.get("nonce"):
+                await msg.reply_text("این دکمه قدیمی است. سرور را دوباره باز کن.")
+                return
+            key = state["key"]
+        else:
+            clear(context)
+            state = context.user_data["nanvps"] = {}
+            _, action, *args = q.data.split(":")
+            key = int(args[0]) if args else 0
+        if action in ("list", "page"):
+            clear(context)
+            return await nan_menu(msg, uid, key if action == "page" else 0)
+        if action == "add":
+            state["step"] = "token"
+            await msg.reply_text("فقط توکن سفارش NanVPS با پیشوند nx_ را بفرست. توکن را نزد خودت هم نگه دار.")
+            return
+        if action == "rename":
+            state.clear()
+            state.update(step="rename", key=key)
+            await msg.reply_text("نام نمایشی این سرور در هرمس را بفرست.")
+            return
+        if action in (*nanvps.POWER, "forget"):
+            label = nanvps.POWER.get(action, "قطع اتصال از هرمس بدون حذف سرور یا اطلاعات SSH ذخیره‌شده")
+            state.update(step="confirm", operation=action)
+            await msg.reply_text(f"{label} برای «{state['name']}» انجام شود؟",
+                                 reply_markup=nonce_keyboard(state, [[("تأیید", "confirm"), ("لغو", "refresh")]], "nx"))
+            return
+        if action == "confirm" and state.get("step") == "confirm":
+            operation = state["operation"]
+            state.clear()
+            if operation == "forget":
+                with ADMIN_DB:
+                    ADMIN_DB.execute("DELETE FROM nanvps_orders WHERE id=? AND user_id=?", (key, uid))
+                return await nan_menu(msg, uid)
+            _, _, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+            await nanvps.request(token, operation)
+            await msg.reply_text("درخواست عملیات در NanVPS ثبت شد.", reply_markup=InlineKeyboardMarkup([
+                [colored_button("🔄 وضعیت سرور", f"nan:view:{key}")]]))
+            return
+        name, order = await nan_order(uid, key)
+        if action in ("password", "save"):
+            server = order.get("server") or {}
+            password = server.get("password")
+            if order.get("status") != "active" or not isinstance(password, str) or not password:
+                raise nanvps.APIError("رمز این سرور در دسترس نیست.")
+            if action == "password":
+                return await temporary_reply(msg, f"رمز ارائه‌شده توسط NanVPS برای {escape(name)}\n<code>{escape(password)}</code>",
+                                             parse_mode="HTML", protect_content=True)
+            address, username = nan_address(order), server.get("username") or "root"
+            if not address:
+                raise nanvps.APIError("هنوز IP عمومی ثبت نشده است.")
+            if ADMIN_DB.execute("SELECT 1 FROM servers WHERE user_id=? AND host=? AND port=22 AND username=?",
+                                (uid, address, username)).fetchone():
+                await msg.reply_text("این سرور قبلاً ذخیره شده. اطلاعات ورود قبلی حفظ شد.")
+                return
+            cloud_saved.add(ADMIN_DB, uid, "NanVPS", order["orderId"], "", name, username,
+                            SERVER_CIPHER.encrypt(password.encode()), address=address)
+            await msg.reply_text("در پوشهٔ NanVPS در «سرورهای من» ذخیره شد.")
+            return
+        await nan_details(msg, state, key, name, order)
+    except (nanvps.APIError, InvalidToken) as exc:
+        await msg.reply_text(str(exc) if isinstance(exc, nanvps.APIError) else "توکن ذخیره‌شده خوانده نشد.",
+                             reply_markup=InlineKeyboardMarkup([[colored_button("فهرست NanVPS", "nan:list")]]))
+
+
+async def nan_text(update, context):
+    msg, uid = update.message, update.effective_user.id
+    state = context.user_data["nanvps"]
+    value = msg.text.strip()
+    if state["step"] == "rename":
+        if not value.isprintable() or not 1 <= len(value) <= 36:
+            await msg.reply_text("نامی بین ۱ و ۳۶ حرف بفرست.")
+            return
+        with ADMIN_DB:
+            ADMIN_DB.execute("UPDATE nanvps_orders SET name=? WHERE user_id=? AND id=?", (value, uid, state["key"]))
+        clear(context)
+        return await nan_menu(msg, uid)
+    await delete_secret_message(msg)
+    try:
+        order = await nanvps.request(value)
+    except nanvps.APIError as exc:
+        await msg.reply_text(str(exc))
+        return
+    key = nanvps.save(ADMIN_DB, SERVER_CIPHER, uid, value, order, nan_address(order))
+    _, name, _ = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+    await nan_details(msg, state, key, name, order)
 
 
 def gcore_profile(user_id, account_id):
@@ -8083,7 +8240,7 @@ async def backup_text(update, context):
     await message.reply_text(
         f"بکاپ خوانده شد: {len(rows['servers'])} سرور ذخیره‌شده، "
         f"{len(rows['admins'])} ادمین اضافه‌شده و "
-        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'linode_profiles', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'gcore_accounts', 'gcore_profiles'))} حساب سرویس.\n"
+        f"{sum(len(rows[name]) for name in ('kamatera_accounts', 'kamatera_profiles', 'linode_accounts', 'linode_profiles', 'hetzner_projects', 'cloudflare_accounts', 'cloudflare_profiles', 'vultr_accounts', 'cherry_accounts', 'aws_accounts', 'mizbanertebat_accounts', 'doprax_accounts', 'nocthost_accounts', 'nanvps_orders', 'gcore_accounts', 'gcore_profiles'))} حساب سرویس.\n"
         "با تأیید، اطلاعات ذخیره‌شدهٔ فعلی ربات با اطلاعات این فایل جایگزین می‌شود.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تأیید جایگزینی دیتابیس", callback_data=confirmation)],
@@ -9816,6 +9973,8 @@ def inventory_accounts(db, user_id):
             f"SELECT id, name FROM {table} WHERE user_id = ?", (user_id,),
         ))
     cloud_accounts.extend(("linode", aid, f"Linode · {name}") for aid, name in linode_accounts(user_id))
+    cloud_accounts.extend(("nanvps", key, f"NanVPS · {name}") for key, name in db.execute(
+        "SELECT id,name FROM nanvps_orders WHERE user_id=?", (user_id,)))
     return cloud_accounts
 
 
@@ -9939,7 +10098,7 @@ async def inventory_scan(label, scan):
         return await asyncio.wait_for(scan(), timeout=70), []
     except (asyncio.TimeoutError, TimeoutError, InvalidToken, KeyError, ValueError, TypeError, AttributeError,
             kamatera.APIError, hetzner.APIError, linode.APIError, vultr.APIError, cherry.APIError,
-            aws_ec2.APIError, doprax.APIError, nocthost.APIError, cloudflare.APIError, pasarguard.PanelError):
+            aws_ec2.APIError, doprax.APIError, nocthost.APIError, nanvps.APIError, cloudflare.APIError, pasarguard.PanelError):
         return [], [label]
 
 
@@ -9999,6 +10158,11 @@ async def inventory_datacenter(provider, account_id, label, user_id, address):
             if not more:
                 return rows, []
             page += 1
+    if provider == "nanvps":
+        _, order = await nan_order(user_id, account_id)
+        server = order.get("server") or {}
+        row = dict(server, status=server.get("state") or order.get("status"))
+        return inventory_server_lines(label, [row], address, lambda r: [r.get("ip"), r.get("ipv6")]), []
     if provider == "nocthost":
         rows = (await nocthost.request(nocthost_token(user_id), "GET", "/servers"))["servers"]
         return inventory_server_lines(label, rows, address, lambda row: [
@@ -10327,6 +10491,9 @@ async def handle_text(update, context):
     if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
+    if state.get("nanvps", {}).get("step") in ("token", "rename"):
+        await nan_text(update, context)
+        return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
         await nocthost_text(update, context)
         return
@@ -10625,6 +10792,10 @@ if __name__ == "__main__":
         pattern=r"^(?:doprax|dop:(?:key|balance|list|new)|dp:[a-f0-9]{16}:(?:(?:pick|page|list):[0-9]{1,8}|menu|refresh|access|start|stop|reboot|delete|confirm))$",
     ))
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
+    add(CallbackQueryHandler(nan_button, pattern=(
+        r"^(?:nan:(?:list|add|(?:view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm))$"
+    )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
     add(CallbackQueryHandler(mizbanertebat_button, pattern=r"^(?:mizbanertebat|miz:(?:key|test))$"))
