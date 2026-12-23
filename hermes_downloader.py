@@ -1,4 +1,4 @@
-"""Owner-only direct HTTP downloads. Never execute or unpack downloaded content."""
+"""Owner-only HTTP and BitTorrent downloads. Never execute or unpack downloaded content."""
 import asyncio
 import base64
 import json
@@ -28,7 +28,7 @@ DAY = 86400
 VIDEO_RETENTION = 120
 LIMIT = 20 * 1024**3
 RESERVE = 512 * 1024**2
-STATES = dict(choose="انتخاب کیفیت", queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
+STATES = dict(btsetup="تنظیمات تورنت", btinstall="نصب موتور", btfiles="انتخاب فایل", btremote="آماده روی VPS", choose="انتخاب کیفیت", queue="در صف", running="در حال دانلود", paused="متوقف", failed="ناموفق",
               sending="در حال ارسال", done="تکمیل شد")
 TYPES = {
     "mp4": "video/mp4", "mkv": "video/x-matroska", "webm": "video/webm",
@@ -115,20 +115,11 @@ def filename(response):
 
 
 def inspect_header(data, ext):
-    signatures = {
-        "mp4": b"ftyp", "m4v": b"ftyp", "m4a": b"ftyp", "mov": b"ftyp",
-        "mkv": b"\x1aE\xdf\xa3", "webm": b"\x1aE\xdf\xa3", "pdf": b"%PDF-",
-        "png": b"\x89PNG\r\n\x1a\n", "jpg": b"\xff\xd8\xff", "gif": b"GIF8",
-        "flac": b"fLaC", "ogg": b"OggS", "wav": b"WAVE", "avi": b"AVI ", "webp": b"WEBP",
-        "mp3": (b"ID3", b"\xff"), "aac": (b"ID3", b"\xff"),
-        "zip": b"PK", "gz": b"\x1f\x8b", "7z": b"7z\xbc\xaf", "rar": b"Rar!",
-    }
-    offset = 4 if ext in ("mp4", "m4v", "m4a", "mov") else 8 if ext in ("wav", "avi", "webp") else 0
-    if (not data or data.lstrip().lower().startswith((b"mz", b"\x7felf", b"#!", b"<html", b"<!doctype", b"<script"))
-            or b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in data
-            or (ext in signatures and not data[offset:].startswith(signatures[ext]))
-            or (ext not in signatures and b"\0" in data)):
-        raise Rejected("محتوای مشکوک یا ناسازگار با نوع فایل رد شد.")
+    import torrent_worker
+    try:
+        torrent_worker.inspect_header(data, ext)
+    except torrent_worker.Rejected as exc:
+        raise Rejected(str(exc)) from None
 
 
 def size(n):
@@ -155,6 +146,7 @@ class Job:
     audio_of: str = ""
     output: str = "best"
     options: tuple = ()
+    bt: dict | None = None
 
 
 def button(label, action):
@@ -162,7 +154,7 @@ def button(label, action):
 
 
 class Downloader:
-    def __init__(self, root, cipher, bot, owner, local=False, base=""):
+    def __init__(self, root, cipher, bot, owner, local=False, base="", servers=None, login=None):
         self.root = Path(root)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.bot, self.owner, self.cipher = bot, owner, cipher
@@ -170,10 +162,14 @@ class Downloader:
         self.db = sqlite3.connect(self.root / "queue.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT)")
         self.jobs, self.tasks, self.rates = {}, {}, {}
+        from torrent_manager import Torrents
+        self.torrents = Torrents(self, servers, login)
         self.media = {}
         self.runner = self.loop = None
         for (raw,) in self.db.execute("SELECT payload FROM jobs"):
             j = Job(**json.loads(raw))
+            if j.state == "btinstall":
+                j.state = "btsetup"
             if j.state == "running":
                 j.state = "queue"
             elif j.state == "sending":
@@ -190,7 +186,11 @@ class Downloader:
         self.jobs[j.key] = j
 
     def enqueue(self, raw, *, choose=False):
+        if raw.lower().startswith("magnet:"):
+            return self.torrents.add(raw)
         link = checked(raw)
+        if link.path.lower().endswith(".torrent"):
+            return self.torrents.add(raw)
         try:
             social = social_media.canonical(raw)
             raw = social or raw
@@ -209,7 +209,9 @@ class Downloader:
         return j
 
     def remove(self, j):
-        for suffix in ("", ".audio", ".mux"):
+        if j.bt:
+            self.torrents.cleanup(j)
+        for suffix in ("", ".audio", ".mux", ".part"):
             self.path(j).with_suffix(suffix).unlink(missing_ok=True)
         self.media.pop(j.key, None)
         with self.db:
@@ -239,7 +241,7 @@ class Downloader:
         self.loop = asyncio.create_task(self.schedule())
 
     async def close(self):
-        pending = [t for t in [self.loop, *self.tasks.values()] if t]
+        pending = [t for t in [self.loop, self.torrents.cleaning, *self.tasks.values()] if t]
         for t in pending:
             t.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -275,6 +277,8 @@ class Downloader:
         while True:
             try:
                 self.expire()
+                if not self.torrents.cleaning or self.torrents.cleaning.done():
+                    self.torrents.cleaning = asyncio.create_task(self.torrents.clean_remote())
                 for j in list(self.jobs.values()):
                     if len(self.tasks) >= 2:
                         break
@@ -523,12 +527,12 @@ class Downloader:
         except (OSError, asyncio.TimeoutError):
             raise Rejected("اسکن امنیتی در دسترس نیست.") from None
 
-    async def upload(self, j):
+    async def upload(self, j, path=None, name=None):
         endpoint = LOCAL_API if self.local else "https://api.telegram.org"
-        with self.path(j).open("rb") as stream:
+        with (path or self.path(j)).open("rb") as stream:
             form = aiohttp.FormData()
             form.add_field("chat_id", str(self.owner))
-            form.add_field("document", stream, filename=j.name, content_type="application/octet-stream")
+            form.add_field("document", stream, filename=name or j.name, content_type="application/octet-stream")
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as session:
                 async with session.post(f"{endpoint}/bot{self.bot.token}/sendDocument",
                                         data=form, allow_redirects=False) as r:
@@ -547,8 +551,11 @@ class Downloader:
                 connector = aiohttp.TCPConnector(socket_factory=public_socket, resolver=PublicResolver(), force_close=True)
                 async with aiohttp.ClientSession(connector=connector, timeout=timeout,
                         auto_decompress=False, cookie_jar=aiohttp.DummyCookieJar()) as session:
-                    await self.download(j, session)
-                if j.state == "choose":
+                    if j.bt:
+                        await self.torrents.download(j, session)
+                    else:
+                        await self.download(j, session)
+                if j.state in ("choose", "btfiles", "btremote"):
                     await self.report(j)
                     return
                 try:
@@ -586,6 +593,13 @@ class Downloader:
             self.tasks.pop(j.key, None)
 
     def view(self, j):
+        if j.state in ("btsetup", "btfiles"):
+            return self.torrents.view(j)
+        if j.state == "btremote":
+            return (f'✅ {j.name} · {size(j.total)}\nروی {j.bt["label"]} در ~/.local/share/hermes-torrent/{j.key}/output'
+                    "\nپاک‌سازی پس از ۲۴ ساعت. برای ارسال یا لینک، فایل را به ربات منتقل کن.",
+                    Keyboard([[button("انتقال به هرمس", "btfetch:"+j.key)],
+                              [button("حذف از VPS", "cancel:"+j.key),button("صف", "menu")]]))
         if j.state == "choose":
             labels = {"qualities": "🎞 انتخاب کیفیت", "photo": "📸 دانلود عکس", "best": "🎬 بهترین کیفیت", "mp3": "🎵 فقط MP3", "m4a": "🎧 فقط M4A"}
             choices = [button(labels.get(opt, f"🎬 {opt}p"), f"pick:{j.key}:{opt}")
@@ -608,6 +622,8 @@ class Downloader:
         if j.part in ("m4a", "webm"):
             path = path.with_suffix(".audio")
         n = path.stat().st_size if path.exists() else 0
+        if j.bt and j.state != "done":
+            n = j.bt["received"]
         speed = self.rates.get(j.key, 0) if j.state == "running" else 0
         eta = "نامشخص"
         if speed and j.total:
@@ -619,6 +635,10 @@ class Downloader:
                 f"\nفضای آزاد {size(shutil.disk_usage(self.root).free)}\n{j.note}")
         rows = []
         if j.state == "done":
+            if j.bt:
+                rows.append([button("📤 کپی روی VPS", "btcopy:"+j.key+":0")])
+                if j.total > (2000 if self.local else 50)*1_000_000:
+                    rows.append([button("ارسال چندقسمتی به تلگرام", "btsplit:"+j.key)])
             if j.name.startswith(("Instagram-", "YouTube-")) and j.name.endswith(".mp4"):
                 rows.append([button("🎵 استخراج صدا", "audio:"+j.key)])
             text += f"\nحذف خودکار تا {max(0, math.ceil((j.expires-time.time())/60))} دقیقهٔ دیگر"
@@ -674,7 +694,7 @@ class Downloader:
             pages.append(button("بعدی", f"page:{page+1}"))
         if pages:
             rows.append(pages)
-        rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
+        rows.append([button("🧲 تورنت", "torrent"),button("🔄 تازه‌سازی", f"page:{page}")])
         await message.reply_text(
             f"📥 دانلود منیجر هرمس\nلینک مستقیم یا لینک عمومی اینستاگرام و یوتیوب را در یک پیام جدا بفرست.\n"
             f"فضای آزاد {size(shutil.disk_usage(self.root).free)} · {len(jobs)} مورد\n"
@@ -686,11 +706,21 @@ class Downloader:
     async def action(self, query):
         _, action, *args = query.data.split(":")
         msg = query.message
+        if action == "torrent":
+            return await msg.reply_text("🧲 لینک Magnet، فایل .torrent یا لینک مستقیم فایل تورنت را بفرست. لینک بدون پسوند هم پذیرفته می‌شود. "
+                                        "مقصد و سرعت را انتخاب کن، سپس فهرست فایل‌ها را بگیر.",
+                                        reply_markup=Keyboard([[button("لغو و برگشت", "menu")]]))
         if action in ("menu", "page"):
             return await self.menu(msg, int(args[0]) if args else 0)
         j = self.jobs.get(args[0])
-        if not j or j.expires <= time.time():
+        if not j or (j.expires <= time.time() and j.key not in self.tasks):
             return await msg.reply_text("فایل حذف شده یا زمان آن گذشته است.")
+        if j.state == "btinstall" and action != "info":
+            return await msg.reply_text("نصب در حال انجام است. پس از پایان نصب دوباره تلاش کن.")
+        if action.startswith("bt"):
+            if j.bt:
+                return await self.torrents.action(query, j, action, args)
+            return
         if action == "pick":
             if j.state != "choose" or len(args) != 2 or args[1] not in j.options:
                 return await msg.reply_text("این انتخاب دیگر فعال نیست.")
@@ -725,6 +755,8 @@ class Downloader:
                 self.tasks.pop(j.key, None)
             if action in ("cancel", "delete"):
                 self.remove(j)
+                if j.bt and j.bt["server"]:
+                    return await msg.reply_text("از صف حذف شد. پاک‌سازی VPS در اولین اتصال انجام می‌شود.")
                 return await msg.reply_text("دانلود و فایل آن حذف شد.")
             if j.state in ("running", "queue"):
                 j.state = "paused"
