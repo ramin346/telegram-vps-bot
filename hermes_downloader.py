@@ -162,6 +162,8 @@ class Downloader:
         self.db = sqlite3.connect(self.root / "queue.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT)")
         self.jobs, self.tasks, self.rates = {}, {}, {}
+        from torrent_search import Search
+        self.search = Search()
         from torrent_manager import Torrents
         self.torrents = Torrents(self, servers, login)
         self.media = {}
@@ -241,6 +243,7 @@ class Downloader:
         self.loop = asyncio.create_task(self.schedule())
 
     async def close(self):
+        self.search.reset()
         pending = [t for t in [self.loop, self.torrents.cleaning, *self.tasks.values()] if t]
         for t in pending:
             t.cancel()
@@ -683,6 +686,7 @@ class Downloader:
             pass
 
     async def menu(self, message, page=0):
+        self.search.reset()
         jobs = list(reversed(self.jobs.values()))
         page = min(page, max(0, (len(jobs)-1)//8))
         rows = [[button(f"{STATES[j.state]} · {j.name[:35]} · {j.key[:4]}", "info:"+j.key)]
@@ -694,7 +698,8 @@ class Downloader:
             pages.append(button("بعدی", f"page:{page+1}"))
         if pages:
             rows.append(pages)
-        rows.append([button("🧲 تورنت", "torrent"),button("🔄 تازه‌سازی", f"page:{page}")])
+        rows.append([button("🔎 جست‌وجوی تورنت", "find"),button("🧲 لینک یا فایل تورنت", "torrent")])
+        rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
         await message.reply_text(
             f"📥 دانلود منیجر هرمس\nلینک مستقیم یا لینک عمومی اینستاگرام و یوتیوب را در یک پیام جدا بفرست.\n"
             f"فضای آزاد {size(shutil.disk_usage(self.root).free)} · {len(jobs)} مورد\n"
@@ -707,9 +712,10 @@ class Downloader:
         _, action, *args = query.data.split(":")
         msg = query.message
         if action == "torrent":
+            self.search.reset()
             return await msg.reply_text("🧲 لینک Magnet، فایل .torrent یا لینک مستقیم فایل تورنت را بفرست. لینک بدون پسوند هم پذیرفته می‌شود. "
                                         "مقصد و سرعت را انتخاب کن، سپس فهرست فایل‌ها را بگیر.",
-                                        reply_markup=Keyboard([[button("لغو و برگشت", "menu")]]))
+                                        reply_markup=Keyboard([[button("🔎 جست‌وجوی تورنت", "find")], [button("لغو و برگشت", "menu")]]))
         if action in ("menu", "page"):
             return await self.menu(msg, int(args[0]) if args else 0)
         j = self.jobs.get(args[0])

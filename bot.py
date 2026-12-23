@@ -54,6 +54,7 @@ import hetzner_floating_ssh
 import host_checks
 import hermes_downloader
 import torrent_manager
+import torrent_search
 import host_monitor
 import kamatera
 import linode
@@ -12178,11 +12179,15 @@ async def downloader_button(update, context):
         await query.answer()
     if not private_operator(update):
         return
-    clear(context)
     manager = context.bot_data.get("downloader")
+    if manager and query and query.data.startswith(("dl:result:", "dl:results:")):
+        return await manager.search.select(query,manager)
+    clear(context)
     if not manager:
         await update.effective_message.reply_text("دانلود منیجر در دسترس نیست. فضای دیسک و مجوز پوشه را بررسی کن.")
     elif query:
+        if query.data == "dl:find":
+            return await manager.search.prompt(query.message,context.user_data)
         if query.data == "dl:torrent":
             context.user_data["torrent_input"] = True
         await manager.action(query)
@@ -12233,6 +12238,12 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if state.get("torrent_search") and private_operator(update):
+        manager = context.bot_data.get("downloader")
+        if not manager:
+            return await message.reply_text("دانلود منیجر در دسترس نیست.")
+        await delete_secret_message(message)
+        return await manager.search.begin(message,state,context.application)
     if (not state or state.get("torrent_input")) and private_operator(update) and re.fullmatch(r"(?:https?://|magnet:\?)\S+", message.text.strip(), re.I):
         manager = context.bot_data.get("downloader")
         if not manager:
@@ -12551,6 +12562,7 @@ if __name__ == "__main__":
         application.add_handler(handler)
 
     add(CommandHandler("downloads", downloader_button))
+    add(CallbackQueryHandler(downloader_button,pattern="^"+torrent_search.PATTERN+r"\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=r"^(?:dl:torrent|" + torrent_manager.PATTERN + r")\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=(
         r"^dl:(?:menu|page:[0-9]|pick:[a-f0-9]{20}:(?:qualities|photo|best|mp3|m4a|[0-9]{1,5})|(?:pause|resume|cancel|delete|info|link|audio|send):[a-f0-9]{20})\Z"
