@@ -103,6 +103,27 @@ done
 bash "$bundle/pg-node.sh" install -y < /dev/null
 """.replace("SOURCE_URL", shlex.quote(NODE_INSTALL_SOURCE))
 
+# Read credentials and registration settings in a single SSH session.
+NODE_INFO = r"""
+set -eu
+sed -n -E '/^[[:space:]]*(export[[:space:]]+)?(API_KEY|SERVICE_PROTOCOL|SERVICE_PORT|API_PORT)[[:space:]]*=/p' /opt/pg-node/.env
+openssl x509 -in /var/lib/pg-node/certs/ssl_cert.pem -outform PEM
+"""
+
+RECREATE_NODE = r"""
+set -eu
+if [ -e /opt/pg-node ] || [ -e /var/lib/pg-node ]; then
+    cd /opt/pg-node || exit 73
+    test -s .env && test -s docker-compose.yml && test -s /var/lib/pg-node/certs/ssl_cert.pem || exit 73
+    if docker compose version >/dev/null 2>&1; then
+        docker compose -f docker-compose.yml up -d --force-recreate || exit 78
+    else
+        docker-compose -f docker-compose.yml up -d --force-recreate || exit 78
+    fi
+    exit 0
+fi
+""" + INSTALL
+
 READ_NODE = r"""
 set -eu
 if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
@@ -117,9 +138,7 @@ if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active';
         ufw allow "$port/tcp" >/dev/null || exit 77
     done
 fi
-sed -n 's/^API_KEY[[:space:]]*=[[:space:]]*//p' /opt/pg-node/.env
-openssl x509 -in /var/lib/pg-node/certs/ssl_cert.pem -outform PEM
-"""
+""" + NODE_INFO
 
 ENABLE = r"""
 set -eu
@@ -267,25 +286,48 @@ def node_install_error(status, output):
     return f"نصب‌کنندهٔ پاسارگارد با کد {status} متوقف شد. مرحلهٔ خواندن کلید و گواهی هنوز شروع نشده بود."
 
 
-def install_node(client, sudo):
+def install_node(client, sudo, *, recreate=False):
+    script = RECREATE_NODE if recreate else INSTALL
     status, output = run(
-        client, sudo + "flock -n -E 76 /run/lock/telegram-pg-node.lock bash -c " + shlex.quote(INSTALL),
+        client, sudo + "flock -n -E 76 /run/lock/telegram-pg-node.lock bash -c " + shlex.quote(script),
         timeout=1800,
     )
     if status == 76:
         return status, None, "یک نصب نود دیگر روی VPS در حال اجراست."
+    if status == 78:
+        return status, None, "بازسازی نود با Docker Compose ناموفق بود. وضعیت سرویس را بررسی کن."
     if status:
         return status, None, node_install_error(status, output)
-    status, output = run(client, sudo + "bash -c " + shlex.quote(READ_NODE))
+    return read_node(client, sudo, configure=True)
+
+
+def read_node(client, sudo, *, configure=False):
+    status, output = run(client, sudo + "bash -c " + shlex.quote(READ_NODE if configure else NODE_INFO))
     if status == 77:
         return status, None, "نود نصب شد ولی بازکردن پورت‌های آن در UFW ناموفق بود."
     if status:
-        return status, None, f"نصب‌کننده تمام شد، اما خواندن کلید یا گواهی با کد {status} ناموفق بود."
-    key = next((line.strip() for line in output.splitlines() if UUID.fullmatch(line.strip())), "")
+        return status, None, "خواندن مشخصات نود ناموفق بود. نصب و دسترسی به فایل‌های نود را بررسی کن."
+    fields = {}
+    for line in output.splitlines():
+        match = re.match(r"^\s*(?:export\s+)?(API_KEY|SERVICE_PROTOCOL|SERVICE_PORT|API_PORT)\s*=\s*([^#]*)", line)
+        if match:
+            fields[match[1]] = match[2].strip().strip("\"'").strip()
+    key = fields.get("API_KEY", "")
     cert = CERTIFICATE.search(output)
-    if not key or not cert:
-        return 1, None, "نصب‌کننده تمام شد، اما کلید API یا گواهی معتبر نود پیدا نشد."
-    return 0, (key, cert.group()), None
+    if not UUID.fullmatch(key) or not cert:
+        return 1, None, "کلید API یا گواهی معتبر نود پیدا نشد."
+    return 0, (key, cert.group(), fields), None
+
+
+def registration_node(ip, data):
+    key, cert, fields = data
+    protocol = fields["SERVICE_PROTOCOL"].lower()
+    port = int(fields["SERVICE_PORT"])
+    api_port = int(fields.get("API_PORT", "62051"))
+    if protocol not in {"grpc", "rest"} or not all(1 <= n <= 65535 for n in (port, api_port)):
+        raise ValueError
+    return dict(name=ip, address=ip, server_ca=cert, api_key=key, port=port,
+                api_port=api_port, connection_type=protocol, keep_alive=60)
 
 
 async def update_checkout(progress):
@@ -461,6 +503,11 @@ def init_servers(db):
     license_codes.set_required(db, True)
     totp_accounts.init(db)
     pasarguard.init(db)
+    with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS installed_nodes (
+            server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+            last_seen INTEGER NOT NULL, ticket TEXT
+        )""")
     has_saved_secrets = db.execute("""
         SELECT 1 FROM servers WHERE secret IS NOT NULL
         UNION ALL SELECT 1 FROM kamatera_accounts
@@ -607,6 +654,7 @@ def colored_button(label, action, style="primary"):
 
 def menu(owner):
     rows = [[colored_button(LABELS[name], name)] for name in ("ssh", "node", "ssl")]
+    rows.insert(2, [colored_button("🔄 مدیریت نودهای نصب‌شده", "node_history")])
     rows.append([colored_button(LABELS["on"], "on", "success"), colored_button(LABELS["off"], "off", "danger")])
     rows.append([
         colored_button("🖥 سرورهای من", "my_servers"),
@@ -1345,12 +1393,10 @@ def cycle_install(ip, server, core):
         status, node, error = install_node(client, "")
         if status:
             raise nanvps.APIError(error)
-        code, raw = run(client, "grep -E '^(SERVICE_PORT|SERVICE_PROTOCOL|API_PORT)=' /opt/pg-node/.env")
-        settings = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
-        return dict(name=ip, address=ip, api_key=node[0], server_ca=node[1], core_config_id=core,
-                    connection_type=settings["SERVICE_PROTOCOL"].strip("\"' "), keep_alive=60,
-                    port=int(settings["SERVICE_PORT"].strip("\"' ")),
-                    api_port=int(settings.get("API_PORT", "62051").strip("\"' ")))
+        try:
+            return dict(registration_node(ip, node), core_config_id=core)
+        except (KeyError, ValueError):
+            raise nanvps.APIError("پروتکل یا پورت نود معتبر نیست.") from None
     finally:
         client.close()
 
@@ -6005,10 +6051,10 @@ async def login_saved_server(update, context, secret):
         await show_saved_password_retry(message, state)
 
 
-async def send_code(message, value, copy=False):
+async def send_code(message, value, copy=False, *, markup=None):
     for offset in range(0, len(value), 1800):
         chunk = value[offset:offset + 1800]
-        keyboard = None
+        keyboard = markup if offset + 1800 >= len(value) else None
         if copy and len(value) <= 256:
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("کپی", copy_text=CopyTextButton(chunk))]])
         await message.reply_text(f"<pre>{escape(chunk)}</pre>", parse_mode="HTML", reply_markup=keyboard)
@@ -6133,18 +6179,56 @@ async def operate(message, state, client, command=None):
             await send_ssl_pem(message, "Certificate content", pem[0])
             await send_ssl_pem(message, "Key content", pem[1])
         return
-    if action == "node":
-        await message.reply_text("نصب شروع شد. این مرحله ممکن است چند دقیقه طول بکشد.")
-        status, data, error = await asyncio.to_thread(install_node, client, sudo)
-        if status:
-            await message.reply_text(error)
+    if action in ("node", "node_read", "node_recreate"):
+        host, ssh_port = state["address"]
+        if action == "node_read":
+            status, data, error = await asyncio.to_thread(read_node, client, sudo)
         else:
-            for label, value in zip(("کلید API", "گواهی TLS (PEM)"), data):
-                await message.reply_text(label if value else f"{label} در خروجی پیدا نشد.")
-                if value:
-                    await send_code(message, value, copy=True)
-            if all(data):
-                await offer_panel_registration(message, client, sudo, *data)
+            await message.reply_text("نصب یا بازسازی نود شروع شد. این مرحله ممکن است چند دقیقه طول بکشد.")
+            status, data, error = await asyncio.to_thread(install_node, client, sudo, recreate=action == "node_recreate")
+        if status:
+            await message.reply_text(error, reply_markup=node_management_link())
+            return
+        try:
+            ip = str(ip_address(host))
+        except ValueError:
+            try:
+                ip = str(ip_address(client.get_transport().sock.getpeername()[0]))
+            except (AttributeError, OSError, ValueError, EOFError):
+                ip = None
+        markup = node_management_link()
+        try:
+            if not ip:
+                raise ValueError
+            node = registration_node(ip, data)
+            ticket = pasarguard.save_install(ADMIN_DB, SERVER_CIPHER, message.chat_id, node)
+            markup = node_management_link(ticket)
+        except (ValueError, KeyError):
+            ticket = None
+            await message.reply_text("آدرس، پروتکل یا پورت‌های نود معتبر نیست. بعد از بررسی، بازیابی ثبت را بزن.")
+        except sqlite3.Error:
+            ticket = None
+            await message.reply_text("ذخیرهٔ درخواست ثبت ناموفق بود. از مدیریت نودها دوباره بازیابی کن.")
+        try:
+            with ADMIN_DB:
+                ADMIN_DB.execute("""
+                    INSERT INTO installed_nodes(server_id, last_seen, ticket)
+                    SELECT id, ?, ? FROM servers WHERE user_id=? AND host=? AND port=? AND username=?
+                    ON CONFLICT(server_id) DO UPDATE SET last_seen=excluded.last_seen, ticket=excluded.ticket
+                """, (int(time.time()), ticket, message.chat_id, host, ssh_port, state["username"]))
+        except sqlite3.Error:
+            logging.warning("Could not update installed node history")
+        if action == "node_read":
+            if ticket:
+                await message.reply_text(f"ثبت نود {ip} آماده است. تنظیمات سرور تغییر نکرد.",
+                                         reply_markup=markup, protect_content=True)
+            else:
+                await message.reply_text("مدیریت نودها", reply_markup=markup)
+            return
+        await message.reply_text("کلید API")
+        await send_code(message, data[0], copy=True)
+        await message.reply_text("گواهی TLS (PEM)")
+        await send_code(message, data[1], markup=markup)
         return
     if action == "on":
         command = ENABLE.replace("SUDO ", sudo)
@@ -7179,36 +7263,91 @@ async def aws_button(update, context):
         await message.reply_text("اعتبارنامه AWS باز نشد. دوباره آن را ثبت کن.", reply_markup=aws_menu())
 
 
-async def offer_panel_registration(message, client, sudo, api_key, cert):
-    read_settings = "grep -E '^(SERVICE_PORT|SERVICE_PROTOCOL|API_PORT)[[:space:]]*=' /opt/pg-node/.env"
-    try:
-        ssh_host = client.get_transport().sock.getpeername()[0]
-        ip = str(ip_address(ssh_host))
-        code, output = await asyncio.to_thread(run, client, sudo + read_settings)
-        if code:
-            raise ValueError
-        settings = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-        settings = {key.strip(): value.strip().strip('"\'') for key, value in settings.items()}
-        protocol = settings["SERVICE_PROTOCOL"]
-        port = int(settings["SERVICE_PORT"])
-        api_port = int(settings.get("API_PORT", 62051))
-        if protocol not in {"grpc", "rest"} or not all(1 <= value <= 65535 for value in (port, api_port)):
-            raise ValueError
-    except (OSError, AttributeError, KeyError, ValueError, paramiko.SSHException):
-        await message.reply_text("خواندن IP، پروتکل یا پورت‌های نود برای ثبت در پنل ناموفق بود.")
+def node_management_link(ticket=None):
+    rows = [[InlineKeyboardButton("🔄 مدیریت نودهای نصب‌شده", callback_data="node_history")]]
+    if ticket:
+        rows.insert(0, [InlineKeyboardButton("➕ اضافه‌کردن به پنل پاسارگارد", callback_data=f"pg:add:{ticket}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def node_history_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
         return
-    ticket = pasarguard.save_install(ADMIN_DB, SERVER_CIPHER, message.chat_id, {
-        "name": ip, "address": ip, "server_ca": cert, "api_key": api_key,
-        "port": port, "api_port": api_port, "connection_type": protocol, "keep_alive": 60,
-    })
-    await message.reply_text("نود آمادهٔ ثبت در پنل پاسارگارد است.", reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ اضافه‌کردن به پنل پاسارگارد", callback_data=f"pg:add:{ticket}")],
-    ]))
+    user_id = update.effective_user.id
+    message = query.message
+    parts = query.data.split(":")
+    if parts[0] == "node_history":
+        clear(context)
+        page = int(parts[1]) if len(parts) > 1 else 0
+        rows = ADMIN_DB.execute("""
+            SELECT s.id, s.host, s.port, s.username, i.last_seen FROM servers s
+            LEFT JOIN installed_nodes i ON i.server_id=s.id
+            WHERE s.user_id=? ORDER BY i.last_seen DESC, s.id DESC LIMIT 9 OFFSET ?
+        """, (user_id, page*8)).fetchall()
+        buttons = [[InlineKeyboardButton(
+            (("✅ " if seen else "") + server_label(host, port, user))[:64],
+            callback_data=f"nm:pick:{sid}")] for sid, host, port, user, seen in rows[:8]]
+        pages = []
+        if page:
+            pages.append(InlineKeyboardButton("قبلی", callback_data=f"node_history:{page-1}"))
+        if len(rows) > 8:
+            pages.append(InlineKeyboardButton("بعدی", callback_data=f"node_history:{page+1}"))
+        if pages:
+            buttons.append(pages)
+        buttons.append([InlineKeyboardButton("➕ نصب روی سرور جدید", callback_data="node")])
+        return await message.reply_text(
+            "🔄 مدیریت نودهای نصب‌شده\n✅ نودهای ثبت‌شده در سابقهٔ هرمس اول فهرست هستند. "
+            "برای نصب‌های قدیمی، سرور ذخیره‌شده را انتخاب کن.",
+            reply_markup=InlineKeyboardMarkup(buttons))
+    _, operation, sid, *nonce = parts
+    row = ADMIN_DB.execute("""
+        SELECT s.host, s.port, s.username, s.secret, p.id FROM servers s
+        LEFT JOIN installed_nodes i ON i.server_id=s.id
+        LEFT JOIN pasarguard_installs p ON p.id=i.ticket AND p.user_id=s.user_id AND p.expires>?
+        WHERE s.user_id=? AND s.id=?
+    """, (int(time.time()), user_id, int(sid))).fetchone()
+    if not row:
+        return await message.reply_text("سرور پیدا نشد.", reply_markup=node_management_link())
+    host, port, user, secret, ticket = row
+    label = server_label(host, port, user)
+    if operation == "pick":
+        clear(context)
+        buttons = []
+        if ticket:
+            buttons.append([InlineKeyboardButton("➕ ادامهٔ ثبت در پاسارگارد", callback_data=f"pg:add:{ticket}")])
+        buttons.extend([
+            [InlineKeyboardButton("🔎 بازیابی دکمهٔ ثبت بدون نصب", callback_data=f"nm:read:{sid}")],
+            [InlineKeyboardButton("🔄 نود کردن دوباره", callback_data=f"nm:rebuild:{sid}")],
+            [InlineKeyboardButton("بازگشت به فهرست", callback_data="node_history")],
+        ])
+        return await message.reply_text(label, reply_markup=InlineKeyboardMarkup(buttons))
+    if operation == "rebuild":
+        clear(context)
+        token = secrets.token_hex(8)
+        context.user_data["node_confirmation"] = (sid, host, port, user, token, time.monotonic()+300)
+        return await message.reply_text(
+            f"نود روی {label} دوباره ساخته شود؟\nکانتینر با تنظیمات، کلید و گواهی قبلی بازسازی می‌شود. "
+            "اتصال ممکن است موقتاً قطع شود. روی سرور خالی نصب جدید انجام می‌شود.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("تأیید بازسازی", callback_data=f"nm:confirm:{sid}:{token}"),
+                InlineKeyboardButton("لغو", callback_data="node_history"),
+            ]]))
+    if operation == "confirm":
+        pending = context.user_data.pop("node_confirmation", None)
+        if not pending or pending[:5] != (sid, host, port, user, nonce[0]) or pending[5] < time.monotonic():
+            return await message.reply_text("تأیید منقضی شده. سرور را دوباره انتخاب کن.", reply_markup=node_management_link())
+    clear(context)
+    context.user_data.update(action="node_read" if operation == "read" else "node_recreate",
+                             saved_server_id=int(sid), address=(host, port), username=user)
+    await login_saved_server(update, context, secret)
 
 
 def panel_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 نصب پاسارگارد", callback_data="pg:install")],
+        [InlineKeyboardButton("🔄 مدیریت نودهای نصب‌شده", callback_data="node_history")],
         [InlineKeyboardButton("🔑 تنظیم اتصال پنل", callback_data="pg:key")],
         [InlineKeyboardButton("🔌 نودهای قطع", callback_data="pg:disconnected")],
         [InlineKeyboardButton("📉 کم‌مصرف‌ترین نودها", callback_data="pg:usage-low"),
@@ -12726,6 +12865,9 @@ if __name__ == "__main__":
         disconnected_nodes_button,
         pattern=r"^(?:pg:disconnected|pn:[a-f0-9]{16}:(?:page|reconnect|delete|confirm|replace|targets|target|apply|bulk|bulkconfirm):[0-9]{1,19})$",
     ))
+    add(CallbackQueryHandler(node_history_button, pattern=(
+        r"^(?:node_history(?::[0-9]{1,8})?|nm:(?:pick|read|rebuild):[0-9]{1,19}|nm:confirm:[0-9]{1,19}:[a-f0-9]{16})$"
+    )))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
     add(CallbackQueryHandler(pg_dns_input, pattern=r"^pgdns:[a-f0-9]{16}:(?:new|replace|search|(?:pick|page):[0-9]{1,8})$"))
