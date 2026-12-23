@@ -161,6 +161,141 @@ class NanVPS(IsolatedAsyncioTestCase):
             api.assert_awaited_once_with("/extend", bearer="nx_example",
                                          body=dict(hours=24, balanceToken="nb_example", payinCurrency="BALANCE"))
 
+    def plan(self, key, uid=7, **kw):
+        p = dict(key=key, remote=str(key), domain=f"n{key}.example.com", city="Berlin",
+                 version="v1", cap="5", ip=f"1.1.1.{key}", phase="wait", buy_at=1,
+                 due=0, paused=False, form={"hours": 1}, panel="p", core=1, wallet="w",
+                 price="1", renew_price="1", record=str(key))
+        p.update(kw)
+        bot.cycle_save(uid, p)
+        return p
+
+    def test_migrate_single_cycle_and_spend(self):
+        import json
+        import sqlite3
+        with sqlite3.connect(":memory:") as db, patch.object(bot, "ADMIN_DB", db):
+            db.execute("CREATE TABLE nan_cycles(user_id INTEGER PRIMARY KEY,data TEXT NOT NULL)")
+            legacy = dict(domain="old.example.com", phase="overlap", new_key=4,
+                          paused=True, day=bot.cycle_day(), spent="1.25", key=1, due=123)
+            db.execute("INSERT INTO nan_cycles VALUES(?,?)", (7, json.dumps(legacy)))
+            bot.init_cycles(db)
+            bot.init_cycles(db)
+            saved = bot.cycle_load(7)
+            saved.pop("cycle_id")
+            self.assertEqual(saved, legacy)
+            self.assertEqual(bot.cycle_budget(7, bot.cycle_day()), (None, 1.25))
+            self.plan(2)
+            self.assertEqual(len(bot.cycle_plans(7)), 2)
+            self.assertEqual(bot.cycle_budget(7, "tomorrow"), (None, 0))
+
+    async def test_cycle_list_and_independent_controls(self):
+        first = self.plan(1, new_key=12)
+        second = self.plan(2)
+        foreign = self.plan(3, uid=8)
+        self.assertIsNone(bot.cycle_load(7, foreign["cycle_id"]))
+        for key, domain in [(1, "x.example.com"), (12, "y.example.com"), (5, "N1.EXAMPLE.COM")]:
+            with self.assertRaises(nanvps.APIError):
+                self.plan(key, domain=domain)
+        with patch.object(bot, "cycle_remaining", return_value="active"):
+            await self.click("nan:cycles")
+            buttons = self.msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertIn(first["domain"], buttons[0][0].text)
+            self.assertIn(second["domain"], buttons[1][0].text)
+            await self.click("plan" + str(second["cycle_id"]))
+            await self.click("toggle")
+            self.assertTrue(bot.cycle_load(7, second["cycle_id"])["paused"])
+            self.assertEqual(bot.cycle_load(7, first["cycle_id"]), first)
+            await self.click("plan" + str(second["cycle_id"]))
+            await self.click("toggle")
+            self.assertFalse(bot.cycle_load(7, second["cycle_id"])["paused"])
+            await self.click("plan" + str(second["cycle_id"]))
+            await self.click("drop")
+            self.assertEqual(bot.cycle_plans(7), [first])
+            self.assertEqual(bot.cycle_plans(8), [foreign])
+
+    async def test_cycle_list_pages_and_shared_cap(self):
+        for i in range(1, 10):
+            self.plan(i)
+        await self.click("nan:cycles")
+        await self.click("cpage1")
+        buttons = self.msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn("n9.example.com", buttons[0][0].text)
+        for value, expected in [("2.5", "2.5"), ("نامحدود", None)]:
+            await self.click("ccap")
+            self.msg.text = value
+            await bot.handle_text(self.update, self.ctx)
+            self.assertEqual(bot.cycle_budget(7, bot.cycle_day()), (expected, 0))
+
+    async def test_concurrent_cycles_share_funds_without_double_buy(self):
+        import asyncio
+        from contextlib import ExitStack
+        from datetime import datetime, timezone
+        self.plan(1)
+        self.plan(2)
+        self.db.execute("INSERT INTO nan_cycle_budget(user_id,cap) VALUES(7,'1')")
+        self.ctx.bot = AsyncMock()
+        async def purchase(path, **kwargs):
+            self.assertEqual(path, "/buy")
+            await asyncio.sleep(0)
+            return dict(orderId="new", token="nx_new", priceUsd=1)
+        expiry = datetime.fromtimestamp(bot.time.time()+3600, timezone.utc).isoformat()
+        with ExitStack() as stack:
+            def mock(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, **kwargs))
+            mock(bot, "cycle_panel", return_value=("p","auth",1))
+            mock(bot, "cycle_wallet", return_value="w")
+            mock(bot, "cycle_records", side_effect=lambda uid,p: ("cf",{p["record"]:p["ip"]}))
+            mock(bot, "cycle_origin", return_value=dict(expiresAt=expiry))
+            mock(bot, "cycle_price", return_value=1)
+            mock(nanvps, "wallet", return_value="nb_test")
+            mock(nanvps, "balance", return_value=5)
+            api = mock(nanvps, "commerce", side_effect=purchase)
+            await asyncio.gather(bot.nan_cycle_job(self.ctx), bot.nan_cycle_job(self.ctx))
+            api.assert_awaited_once()
+        plans = bot.cycle_plans(7)
+        self.assertCountEqual([p["phase"] for p in plans], ["delivery", "wait"])
+        self.assertEqual(sum(p["paused"] for p in plans), 1)
+        self.assertIn("سقف مشترک", next(p for p in plans if p["paused"])["note"])
+        self.db.execute("DELETE FROM nan_cycles WHERE user_id=7")
+        self.assertEqual(bot.cycle_budget(7, bot.cycle_day()), ("1", 1))
+        self.assertFalse(bot.CYCLE_BUSY)
+
+    async def test_unknown_charge_keeps_reservation_across_restart(self):
+        first, second = self.plan(1), self.plan(2)
+        day = bot.cycle_day()
+        self.db.execute("INSERT INTO nan_cycle_budget(user_id,cap) VALUES(7,'2')")
+        bot.cycle_charge(7, day, 2, first)
+        bot.init_cycles(self.db)
+        self.assertEqual(bot.cycle_load(7, first["cycle_id"])["phase"], "locked")
+        with self.assertRaises(nanvps.APIError):
+            bot.cycle_charge(7, day, 1, second)
+        self.assertEqual(bot.cycle_load(7, second["cycle_id"]), second)
+        self.assertEqual(bot.cycle_budget(7, day), ("2", 2))
+        self.assertEqual(bot.cycle_budget(8, day), (None, 0))
+        self.assertEqual(bot.cycle_budget(7, "tomorrow"), ("2", 0))
+
+    async def test_slow_cycle_does_not_block_other_ticks(self):
+        import asyncio
+        self.plan(1)
+        self.plan(2)
+        self.ctx.bot = AsyncMock()
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def tick(uid, p, now):
+            calls.append(p["key"])
+            if p["key"] == 1:
+                started.set()
+                await release.wait()
+                raise nanvps.APIError("isolated")
+        with patch.object(bot, "cycle_tick", side_effect=tick):
+            task = asyncio.create_task(bot.nan_cycle_job(self.ctx))
+            await asyncio.wait_for(started.wait(), 2)
+            await bot.nan_cycle_job(self.ctx)
+            release.set()
+            await task
+        self.assertEqual(calls, [1,2,2])
+        self.assertEqual([p["paused"] for p in bot.cycle_plans(7)], [True, False])
+
     async def test_cycle_full(self):
         await self.run_cycle(5)
 
@@ -245,6 +380,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             panel = AsyncMock()
             panel.nodes.return_value = [dict(address="1.1.1.1",status="connected",core_config_id=2)]
             mock(bot.pasarguard,"connect").return_value.__aenter__.return_value = panel
+            sibling = self.plan(99, paused=True)
             await self.click(f"nan:view:{key}")
             clock = mock(bot.time,"time",return_value=base)
             await self.click("cycle")
@@ -256,14 +392,17 @@ class NanVPS(IsolatedAsyncioTestCase):
             await self.click("confirm")
             self.assertFalse(buys)
             self.ctx.bot = AsyncMock()
-            start = bot.cycle_load(7)["buy_at"]
+            saved, created = bot.cycle_plans(7)
+            self.assertEqual(saved, sibling)
+            cid = created["cycle_id"]
+            start = created["buy_at"]
             for offset in (0, 3000, 3030, 6600, 6630, 10200, 10230):
                 if lag and offset == 3030:
                     confirmed = old["expiresAt"]
                     old["expiresAt"] = stamp(base+3600)
                     clock.return_value = base+3030
                     await bot.nan_cycle_job(self.ctx)
-                    self.assertFalse(bot.cycle_load(7)["paused"])
+                    self.assertFalse(bot.cycle_load(7, cid)["paused"])
                     self.assertEqual(extensions, [1])
                     old["expiresAt"] = confirmed
                     offset += 30
@@ -283,7 +422,7 @@ class NanVPS(IsolatedAsyncioTestCase):
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(buys),1)
             if overpriced:
-                plan = bot.cycle_load(7)
+                plan = bot.cycle_load(7, cid)
                 self.assertTrue(plan["paused"])
                 self.assertEqual(plan["spent"], "5")
                 self.assertEqual(plan["new_remote"], "second")
@@ -294,7 +433,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(buys[0]["region"],"ams")
             self.assertEqual(len(records),2)
             self.assertEqual(len(extensions), 4 if slow else 3)
-            self.assertEqual(bot.cycle_load(7)["spent"], "6" if slow else "4")
+            self.assertEqual(bot.cycle_load(7, cid)["spent"], "6" if slow else "4")
             clock.return_value = start+offsets[-1]+minutes*60-1
             await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(records),2)
@@ -304,11 +443,13 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(records[0]["content"],"1.1.1.1")
             orders.assert_awaited_with("nx_old","stop")
             self.assertEqual(ping.await_count,5 if slow else (4 if lag else 3))
-            self.assertEqual(bot.cycle_load(7)["buy_at"],start+10800)
+            self.assertEqual(bot.cycle_load(7, cid)["buy_at"],start+10800)
+            self.assertEqual(bot.cycle_load(7, sibling["cycle_id"]), sibling)
+            self.assertEqual(bot.cycle_budget(7, bot.cycle_day())[1], 6 if slow else 4)
             records[0]["content"]="9.9.9.9"
             clock.return_value = start+6600
             await bot.nan_cycle_job(self.ctx)
-            self.assertTrue(bot.cycle_load(7)["paused"])
+            self.assertTrue(bot.cycle_load(7, cid)["paused"])
             self.assertEqual(len(buys),1)
 
     async def test_cycle_interrupted(self):
