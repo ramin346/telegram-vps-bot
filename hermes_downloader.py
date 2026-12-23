@@ -153,6 +153,30 @@ def button(label, action):
     return Button(label, callback_data="dl:" + action)
 
 
+class FileRange(aiohttp.payload.Payload):
+    """Stream a bounded range with a known multipart Content-Length."""
+    def __init__(self, path, offset, length, progress, mime):
+        super().__init__(path, content_type=mime)
+        self._size = length
+        self.offset = offset
+        self.progress = progress
+
+    def decode(self, encoding="utf-8", errors="strict"):
+        raise TypeError("binary payload")
+
+    async def write(self, writer):
+        with self._value.open("rb") as stream:
+            stream.seek(self.offset)
+            remaining = self._size
+            while remaining:
+                chunk = await asyncio.to_thread(stream.read, min(512*1024, remaining))
+                if not chunk:
+                    raise OSError("Truncated upload")
+                await writer.write(chunk)
+                remaining -= len(chunk)
+                await self.progress(stream.tell())
+
+
 class Downloader:
     def __init__(self, root, cipher, bot, owner, local=False, base="", servers=None, login=None):
         self.root = Path(root)
@@ -168,6 +192,9 @@ class Downloader:
         self.search = Search()
         from torrent_manager import Torrents
         self.torrents = Torrents(self, servers, login)
+        from upload_control import Uploads
+        self.uploads = Uploads(self)
+        self.sent = {}
         self.media = {}
         self.runner = self.loop = None
         for (raw,) in self.db.execute("SELECT payload FROM jobs"):
@@ -247,7 +274,7 @@ class Downloader:
     async def close(self):
         self.cinema.reset()
         self.search.reset()
-        pending = [t for t in [self.loop, self.torrents.cleaning, *self.tasks.values()] if t]
+        pending = [t for t in [self.loop, self.uploads.watchdog, self.uploads.install, self.torrents.cleaning, *self.tasks.values()] if t]
         for t in pending:
             t.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -533,17 +560,56 @@ class Downloader:
         except (OSError, asyncio.TimeoutError):
             raise Rejected("اسکن امنیتی در دسترس نیست.") from None
 
-    async def upload(self, j, path=None, name=None):
+    @property
+    def limit(self):
+        return (2000 if self.local else 50) * 1_000_000
+
+    async def upload(self, j):
         endpoint = LOCAL_API if self.local else "https://api.telegram.org"
-        with (path or self.path(j)).open("rb") as stream:
-            form = aiohttp.FormData()
-            form.add_field("chat_id", str(self.owner))
-            form.add_field("document", stream, filename=name or j.name, content_type="application/octet-stream")
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as session:
-                async with session.post(f"{endpoint}/bot{self.bot.token}/sendDocument",
-                                        data=form, allow_redirects=False) as r:
-                    if r.status != 200 or not (await r.json()).get("ok"):
-                        raise Rejected("ارسال به تلگرام ممکن نشد.")
+        source = self.path(j)
+        filename = j.name
+        total = source.stat().st_size
+        if not total or total != j.total:
+            raise Rejected("اندازه فایل تغییر کرده است.")
+        cap = min(self.limit, (1900 if self.local else 48)*1_000_000) if total > self.limit else total
+        count = math.ceil(total/cap)
+        video = self.uploads.video and count == 1 and filename.lower().endswith(".mp4")
+        started = last = time.monotonic()
+
+        async def progress(n):
+            nonlocal last
+            now = time.monotonic()
+            self.sent[j.key] = n
+            self.rates[j.key] = n / max(.001, now-started)
+            if now-last >= 4 or (n == total and total >= 1_000_000):
+                last = now
+                await self.report(j)
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7200, sock_connect=30)) as client:
+            for index, offset in enumerate(range(0, total, cap), 1):
+                label = filename if count == 1 else f"{filename}.{index:03}"
+                if count > 1:
+                    j.note = f"ارسال قسمت {index} از {count}"
+                while True:
+                    form = aiohttp.FormData()
+                    form.add_field("chat_id", str(self.owner))
+                    if video:
+                        form.add_field("supports_streaming", "true")
+                    mime = "video/mp4" if video else "application/octet-stream"
+                    payload = FileRange(source, offset, min(cap, total-offset), progress, mime)
+                    form.add_field("video" if video else "document", payload, filename=label, content_type=mime)
+                    method = "sendVideo" if video else "sendDocument"
+                    async with client.post(f"{endpoint}/bot{self.bot.token}/{method}",
+                                           data=form, allow_redirects=False) as response:
+                        if video and response.status == 400:
+                            video = False
+                            started = last = time.monotonic()
+                            continue
+                        if response.status != 200 or not (await response.json()).get("ok"):
+                            raise Rejected("ارسال به تلگرام ممکن نشد.")
+                    break
+                if index < count:
+                    await asyncio.sleep(1)
 
     async def run(self, j):
         if j.state == "choose":
@@ -570,13 +636,15 @@ class Downloader:
                     self.path(j).unlink(missing_ok=True)
                     raise
                 j.expires, j.source = time.time() + DAY, ""
-            if j.total <= (2000 if self.local else 50) * 1_000_000:
+            if j.total <= self.limit or self.uploads.split or j.state == "sending":
+                self.rates.pop(j.key, None)
                 j.state, j.note = "sending", ""
                 self.save(j)
                 await self.report(j)
                 try:
                     await self.upload(j)
-                    j.note = "فایل به تلگرام ارسال شد."
+                    j.note = ("فایل به تلگرام ارسال شد." if j.total <= self.limit else
+                              "فایل چندقسمتی ارسال شد. قطعه‌ها را به ترتیب شماره به هم متصل کن.")
                     if TYPES.get(Path(j.name).suffix[1:].lower(), "").startswith("video/"):
                         j.expires = time.time() + VIDEO_RETENTION
                         j.note += " نسخهٔ سرور پس از ۲ دقیقه حذف می‌شود."
@@ -596,6 +664,7 @@ class Downloader:
             await self.report(j, final=True)
         finally:
             self.rates.pop(j.key, None)
+            self.sent.pop(j.key, None)
             self.tasks.pop(j.key, None)
 
     def view(self, j):
@@ -631,6 +700,9 @@ class Downloader:
         if j.bt and j.state != "done":
             n = j.bt["received"]
         speed = self.rates.get(j.key, 0) if j.state == "running" else 0
+        if j.state == "sending" and not j.note.startswith("کپی"):
+            n = self.sent.get(j.key, 0)
+            speed = self.rates.get(j.key, 0)
         eta = "نامشخص"
         if speed and j.total:
             minutes, seconds = divmod(math.ceil(max(0, j.total-n)/speed), 60)
@@ -639,12 +711,16 @@ class Downloader:
         text = (f"📥 {j.name} · {STATES[j.state]}\nپیشرفت {percent} · {size(n)} از "
                 f"{size(j.total) if j.total else 'نامشخص'}\nسرعت {size(speed)}/ثانیه · زمان مانده {eta}"
                 f"\nفضای آزاد {size(shutil.disk_usage(self.root).free)}\n{j.note}")
+        if j.state == "sending" and not j.note.startswith("کپی"):
+            text += "\nانتقال به API " + ("محلی" if self.local else "ابری")
+            if n == j.total:
+                text += " · منتظر تأیید تلگرام"
         rows = []
         if j.state == "done":
             if j.bt:
                 rows.append([button("📤 کپی روی VPS", "btcopy:"+j.key+":0")])
-                if j.total > (2000 if self.local else 50)*1_000_000:
-                    rows.append([button("ارسال چندقسمتی به تلگرام", "btsplit:"+j.key)])
+            if j.total > self.limit:
+                rows.append([button("ارسال چندقسمتی به تلگرام", "send:"+j.key)])
             if j.name.startswith(("Instagram-", "YouTube-")) and j.name.endswith(".mp4"):
                 rows.append([button("🎵 استخراج صدا", "audio:"+j.key)])
             text += f"\nحذف خودکار تا {max(0, math.ceil((j.expires-time.time())/60))} دقیقهٔ دیگر"
@@ -704,6 +780,7 @@ class Downloader:
             rows.append(pages)
         rows.append([Button("🎬 فیلم و سریال",callback_data="film:home")])
         rows.append([button("🔎 جست‌وجوی تورنت", "find"),button("🧲 لینک یا فایل تورنت", "torrent")])
+        rows.append([button("⚙️ مدیریت آپلود پیشرفته", "up:menu")])
         rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
         await message.reply_text(
             f"📥 دانلود منیجر هرمس\nلینک مستقیم یا لینک عمومی اینستاگرام و یوتیوب را در یک پیام جدا بفرست.\n"
@@ -776,7 +853,7 @@ class Downloader:
         elif action == "send" and j.state == "done" and j.key not in self.tasks:
             if len(self.tasks) >= 2:
                 return await msg.reply_text("هر دو جایگاه مشغول‌اند. کمی بعد تلاش کن.")
-            j.state = "sending"
+            j.state, j.message, j.note = "sending", 0, ""
             self.tasks[j.key] = asyncio.create_task(self.run(j))
         self.save(j)
         text, markup = self.view(j)

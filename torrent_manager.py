@@ -208,7 +208,7 @@ class Torrents:
                 return await msg.reply_text("صف ارسال مشغول است.")
             j.state = "sending"
             self.m.save(j)
-            self.m.tasks[j.key] = asyncio.create_task(self.split(j))
+            self.m.tasks[j.key] = asyncio.create_task(self.m.run(j))
             return
         elif j.state == "btsetup":
             if action == "btserver":
@@ -424,35 +424,9 @@ class Torrents:
                 j.state = "done"
                 self.m.save(j)
             await self.m.report(j, final=True)
-        j.state = "sending"
+        j.state, j.note = "sending", "کپی روی VPS"
         self.m.save(j)
         self.m.tasks[j.key] = asyncio.create_task(send())
-
-    async def split(self, j):
-        part = self.m.path(j).with_suffix(".part")
-        cap = (1900 if self.m.local else 48)*1000000
-        try:
-            with self.m.path(j).open("rb") as source:
-                for i in range((j.total+cap-1)//cap):
-                    if shutil.disk_usage(self.m.root).free < cap+RESERVE:
-                        raise Rejected("فضا برای بخش موقت کافی نیست.")
-                    with part.open("wb") as out:
-                        for _ in range(cap//1000000):
-                            chunk = await asyncio.to_thread(source.read,1000000)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                    await self.m.upload(j, part, f"{j.name}.{i+1:03}")
-                    await asyncio.sleep(1)
-            j.note = "قطعه‌ها ارسال شدند. آن‌ها را به ترتیب شماره به هم متصل کن."
-        except Exception:
-            j.note = "ارسال قطعه‌ها کامل نشد. فایل اصلی محفوظ است."
-        finally:
-            part.unlink(missing_ok=True)
-            self.m.tasks.pop(j.key,None)
-            j.state = "done"
-            self.m.save(j)
-        await self.m.report(j, final=True)
 
 
 def command(client, cmd):

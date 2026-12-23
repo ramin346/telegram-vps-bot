@@ -39,13 +39,18 @@ class Downloads(IsolatedAsyncioTestCase):
     async def upload(self, request):
         fields = await request.post()
         self.assertEqual(fields["chat_id"], "1")
-        self.uploaded = fields["document"].file.read()
+        if request.path.endswith("sendVideo"):
+            self.assertEqual(fields["supports_streaming"], "true")
+            self.uploaded = fields["video"].file.read()
+        else:
+            self.uploaded = fields["document"].file.read()
         return web.json_response({"ok": True})
 
     async def fixture(self, handler=None):
         app = web.Application()
         app.router.add_get("/movie.mp4", handler or self.origin)
         app.router.add_post("/bottest/sendDocument", self.upload)
+        app.router.add_post("/bottest/sendVideo", self.upload)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
@@ -187,7 +192,7 @@ class Downloads(IsolatedAsyncioTestCase):
     async def test_large_file_private_delivery_and_local_limit(self):
         self.manager.base = "https://cdn.example.org"
         for local, total, sends in [(False, 50_000_001, False), (True, 50_000_001, True),
-                                    (True, 2_000_000_001, False)]:
+                                    (True, 2_000_000_001, True)]:
             self.manager.local = local
             j = self.manager.enqueue("https://example.org/file.mp4")
             j.total = total

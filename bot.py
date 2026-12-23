@@ -4445,6 +4445,7 @@ async def register_commands(application):
         BotCommand("menu", "🏠 بازگشت به منوی اصلی"),
     ]
     owner = public + [
+        BotCommand("uploads", "⚙️ مدیریت آپلود پیشرفته"),
         BotCommand("downloads", "📥 دانلود منیجر"),
         BotCommand("movies", "🎬 فیلم و سریال"),
         BotCommand("resources", "📊 منابع میزبان ربات"),
@@ -12211,6 +12212,10 @@ async def downloader_button(update, context):
     clear(context)
     if not manager:
         await update.effective_message.reply_text("دانلود منیجر در دسترس نیست. فضای دیسک و مجوز پوشه را بررسی کن.")
+    elif query and query.data.startswith("dl:up:"):
+        return await manager.uploads.action(query.message, query.data.split(":")[-1], context.application)
+    elif not query and update.effective_message.text.split("@")[0].split()[0] == "/uploads":
+        return await manager.uploads.action(update.effective_message, "menu", context.application)
     elif query:
         if query.data == "dl:find":
             return await manager.search.prompt(query.message,context.user_data)
@@ -12242,6 +12247,9 @@ async def start_services(application):
         )
         await manager.start()
         application.bot_data["downloader"] = manager
+        import upload_control
+        if upload_control.managed:
+            manager.uploads.watchdog = asyncio.create_task(manager.uploads.watch(application))
     except Exception as exc:
         logging.warning("Downloader startup failed (%s)", type(exc).__name__)
 
@@ -12250,6 +12258,7 @@ async def stop_services(application):
     manager = application.bot_data.get("downloader")
     if manager:
         await manager.close()
+        await manager.uploads.finish()
 
 
 async def handle_text(update, context):
@@ -12575,7 +12584,9 @@ if __name__ == "__main__":
     OWNER_IDS = set(configured_owners)
     ADMIN_DB, ADDED_ADMINS = load_admins()
     SERVER_CIPHER = init_servers(ADMIN_DB)
-    LOCAL_TELEGRAM = os.getenv("HERMES_LOCAL_TELEGRAM") == "1"
+    import upload_control
+    LOCAL_TELEGRAM, port = upload_control.startup()
+    hermes_downloader.LOCAL_API = f"http://127.0.0.1:{port}"
     api = hermes_downloader.LOCAL_API
     options = dict(base_url=api + "/bot", base_file_url=api + "/file/bot", local_mode=True) if LOCAL_TELEGRAM else {}
     telegram_bot = navigation.NavigationBot(
@@ -12595,7 +12606,8 @@ if __name__ == "__main__":
 
     add(CommandHandler("movies", cinema_button))
     add(CallbackQueryHandler(cinema_button,pattern=cinema.PATTERN))
-    add(CommandHandler("downloads", downloader_button))
+    add(CommandHandler(["downloads", "uploads"], downloader_button))
+    add(CallbackQueryHandler(downloader_button, pattern=r"^dl:up:(?:menu|video|split_local|split_cloud|clean|install|on|off|confirm_on|confirm_off)\Z"))
     add(CallbackQueryHandler(downloader_button,pattern="^"+torrent_search.PATTERN+r"\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=r"^(?:dl:torrent|" + torrent_manager.PATTERN + r")\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=(
