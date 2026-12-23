@@ -175,7 +175,27 @@ class NanVPS(IsolatedAsyncioTestCase):
             await bot.cycle_input(self.update, self.ctx, {}, f"web1.example.com 3 {minutes} 6")
             self.assertIn("۱ تا ۴۰", self.msg.reply_text.await_args.args[0])
 
-    async def run_cycle(self, minutes, slow=False):
+    async def test_cycle_four_minutes_left_after_overlap(self):
+        await self.run_cycle(40, slow=True, delivery=929)
+
+    def test_cycle_renewal_timeout_and_stale_expiry(self):
+        for prefix in ("", "new_"):
+            plan = {prefix+"renewed_from": 1000, prefix+"confirm_by": 800}
+            self.assertTrue(bot.cycle_renewal_pending(plan, prefix, 1000, 750))
+            self.assertEqual(plan["due"], 780)
+            with self.assertRaises(nanvps.APIError):
+                bot.cycle_renewal_pending(plan, prefix, 1000, 800)
+            self.assertFalse(bot.cycle_renewal_pending(plan, prefix, 4600, 810))
+            with self.assertRaises(nanvps.APIError):
+                bot.cycle_renewal_pending(plan, prefix, 1000, 820)
+
+    async def test_cycle_boot_and_renewal_lag(self):
+        await self.run_cycle(5, lag=True)
+
+    async def test_cycle_purchase_above_quote(self):
+        await self.run_cycle(5, overpriced=True)
+
+    async def run_cycle(self, minutes, slow=False, delivery=1200, lag=False, overpriced=False):
         from contextlib import ExitStack
         from datetime import datetime, timezone
         def stamp(t):
@@ -209,7 +229,7 @@ class NanVPS(IsolatedAsyncioTestCase):
                 return dict(orderId=old["orderId"], priceUsd=1)
             if path == "/buy":
                 buys.append(kw["body"])
-                return dict(orderId="second",token="nx_new",priceUsd=1)
+                return dict(orderId="second",token="nx_new",priceUsd=2 if overpriced else 1)
             return {"/catalog":{"vps":catalog},"/price":{"priceUsd":1},"/balance":{"balanceUsd":4}}[path]
         with ExitStack() as stack:
             def mock(obj, name, **kw):
@@ -238,15 +258,38 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.ctx.bot = AsyncMock()
             start = bot.cycle_load(7)["buy_at"]
             for offset in (0, 3000, 3030, 6600, 6630, 10200, 10230):
+                if lag and offset == 3030:
+                    confirmed = old["expiresAt"]
+                    old["expiresAt"] = stamp(base+3600)
+                    clock.return_value = base+3030
+                    await bot.nan_cycle_job(self.ctx)
+                    self.assertFalse(bot.cycle_load(7)["paused"])
+                    self.assertEqual(extensions, [1])
+                    old["expiresAt"] = confirmed
+                    offset += 30
                 clock.return_value = base + offset
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(extensions, [1,1,1])
             self.assertFalse(buys)
-            offsets = (0,1200,1231,1262,1293) if slow else (0,31,62)
+            offsets = (0,delivery,delivery+31,delivery+62,delivery+93) if slow else (0,31,62)
+            if lag:
+                password = new["server"].pop("password")
+                offsets = (0,31,62,93,124)
+                ping.side_effect = [nanvps.APIError("booting"), None, None, None]
             for offset in offsets:
+                if lag and offset == 62:
+                    new["server"]["password"] = password
                 clock.return_value = start + offset
                 await bot.nan_cycle_job(self.ctx)
             self.assertEqual(len(buys),1)
+            if overpriced:
+                plan = bot.cycle_load(7)
+                self.assertTrue(plan["paused"])
+                self.assertEqual(plan["spent"], "5")
+                self.assertEqual(plan["new_remote"], "second")
+                self.assertEqual(len(records), 1)
+                ping.assert_not_awaited()
+                return
             self.assertEqual(buys[0]["hours"],1)
             self.assertEqual(buys[0]["region"],"ams")
             self.assertEqual(len(records),2)
@@ -260,7 +303,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(len(records),1)
             self.assertEqual(records[0]["content"],"1.1.1.1")
             orders.assert_awaited_with("nx_old","stop")
-            self.assertEqual(ping.await_count,5 if slow else 3)
+            self.assertEqual(ping.await_count,5 if slow else (4 if lag else 3))
             self.assertEqual(bot.cycle_load(7)["buy_at"],start+10800)
             records[0]["content"]="9.9.9.9"
             clock.return_value = start+6600
