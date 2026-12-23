@@ -429,7 +429,7 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         shelter.init(db)
         nanvps.init(db)
-        db.execute("CREATE TABLE IF NOT EXISTS nan_cycles(user_id INTEGER PRIMARY KEY,data TEXT NOT NULL)")
+        init_cycles(db)
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS gcore_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("""
@@ -666,7 +666,7 @@ async def nan_order(uid, key):
 async def nan_menu(message, uid, page=0):
     orders = ADMIN_DB.execute("SELECT id,name,ip FROM nanvps_orders WHERE user_id=? ORDER BY id DESC LIMIT 9 OFFSET ?",
                               (uid, page*8)).fetchall()
-    rows = [[colored_button("🔄 مدیریت چرخه نود", "nan:cycles")],
+    rows = [[colored_button("🔄 مدیریت چرخه‌های نود", "nan:cycles")],
             [colored_button("🛒 خرید VPS", "nan:buy"), colored_button("💰 موجودی", "nan:balance")],
             [colored_button("💳 شارژ موجودی", "nan:topup"), colored_button("🧾 فاکتورهای اخیر", "nan:bills")],
             [colored_button("🔑 ثبت یا تغییر کلید موجودی", "nan:wallet")],
@@ -710,14 +710,89 @@ async def nan_details(message, state, key, name, order):
     await message.reply_text(nanvps.describe(order, name), reply_markup=markup)
 
 
-def cycle_load(uid):
-    row = ADMIN_DB.execute("SELECT data FROM nan_cycles WHERE user_id=?", (uid,)).fetchone()
-    return json.loads(row[0]) if row else None
+def init_cycles(db):
+    # SQLite DDL needs an explicit transaction even inside a connection context.
+    db.execute("SAVEPOINT migrate_cycles")
+    try:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(nan_cycles)")}
+        legacy = columns and "id" not in columns
+        if legacy:
+            db.execute("ALTER TABLE nan_cycles RENAME TO nan_cycles_legacy")
+        db.execute("""CREATE TABLE IF NOT EXISTS nan_cycles(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, data TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS nan_cycles_owner ON nan_cycles(user_id,id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS nan_cycle_budget(
+            user_id INTEGER PRIMARY KEY, cap TEXT, day TEXT, spent TEXT NOT NULL DEFAULT '0')""")
+        if legacy:
+            db.execute("INSERT INTO nan_cycles(user_id,data) SELECT user_id,data FROM nan_cycles_legacy")
+            for uid, data in db.execute("SELECT user_id,data FROM nan_cycles_legacy"):
+                plan = json.loads(data)
+                db.execute("INSERT INTO nan_cycle_budget(user_id,day,spent) VALUES(?,?,?)",
+                           (uid, plan.get("day"), plan.get("spent", "0")))
+            db.execute("DROP TABLE nan_cycles_legacy")
+    except Exception:
+        db.execute("ROLLBACK TO migrate_cycles")
+        raise
+    finally:
+        db.execute("RELEASE migrate_cycles")
+
+
+def cycle_plans(uid):
+    return [dict(json.loads(data), cycle_id=cid) for cid, data in ADMIN_DB.execute(
+        "SELECT id,data FROM nan_cycles WHERE user_id=? ORDER BY id", (uid,))]
+
+
+def cycle_load(uid, cid=None):
+    if cid is None:
+        plans = cycle_plans(uid)
+        return plans[0] if len(plans) == 1 else None
+    row = ADMIN_DB.execute("SELECT data FROM nan_cycles WHERE user_id=? AND id=?", (uid, cid)).fetchone()
+    return dict(json.loads(row[0]), cycle_id=cid) if row else None
+
+
+def cycle_available(uid, key, domain=None):
+    for other in cycle_plans(uid):
+        if key is not None and key in (other.get("key"), other.get("new_key")):
+            raise nanvps.APIError("این سرور در یک چرخه ثبت شده است. ابتدا آن برنامه را بررسی کن.")
+        if domain and other["domain"].lower() == domain.lower():
+            raise nanvps.APIError("این ساب در یک چرخه ثبت شده است. ساب دیگری انتخاب کن.")
+
+
+def cycle_write(uid, plan):
+    if not ADMIN_DB.execute("UPDATE nan_cycles SET data=? WHERE user_id=? AND id=?",
+                            (json.dumps(plan), uid, plan["cycle_id"])).rowcount:
+        raise nanvps.APIError("برنامه پیدا نشد.")
 
 
 def cycle_save(uid, plan):
     with ADMIN_DB:
-        ADMIN_DB.execute("INSERT OR REPLACE INTO nan_cycles VALUES(?,?)", (uid, json.dumps(plan)))
+        if "cycle_id" in plan:
+            cycle_write(uid, plan)
+        else:
+            cycle_available(uid, plan.get("key"), plan["domain"])
+            plan["cycle_id"] = ADMIN_DB.execute(
+                "INSERT INTO nan_cycles(user_id,data) VALUES(?,?)", (uid, json.dumps(plan))).lastrowid
+
+
+def cycle_budget(uid, day):
+    row = ADMIN_DB.execute("SELECT cap,day,spent FROM nan_cycle_budget WHERE user_id=?", (uid,)).fetchone()
+    return (row[0], nanvps.amount(row[2]) if row[1] == day else Decimal(0)) if row else (None, Decimal(0))
+
+
+def cycle_charge(uid, day, delta, plan=None):
+    # Reserve before awaiting the provider. Unknown outcomes keep the reservation.
+    with ADMIN_DB:
+        cap, spent = cycle_budget(uid, day)
+        if plan is not None:
+            if cap is not None and spent + delta > nanvps.amount(cap):
+                raise nanvps.APIError("سقف مشترک روزانه برای این پرداخت کافی نیست.")
+            plan["phase"] = "locked"
+            cycle_write(uid, plan)
+        elif cycle_day() != day:
+            return
+        ADMIN_DB.execute("""INSERT INTO nan_cycle_budget(user_id,day,spent) VALUES(?,?,?)
+            ON CONFLICT(user_id) DO UPDATE SET day=excluded.day,spent=excluded.spent""",
+            (uid, day, str(spent + delta)))
 
 
 def cycle_day():
@@ -768,6 +843,7 @@ async def cycle_input(update, context, state, value):
         if not (1 <= interval <= 21 and 0 < cap <= 10000):
             raise ValueError
         domain = cloudflare.domain(domain)
+        cycle_available(uid, state["key"], domain)
         _, order = await nan_order(uid, state["key"])
         address = nan_address(order)
         if not address or ":" in address:
@@ -812,15 +888,57 @@ async def cycle_remaining(uid, current, prefix):
     return f"سرور {label} · {ip}\n⏳ {left}"
 
 
+async def cycle_list(msg, uid, state, page=0):
+    plans = cycle_plans(uid)
+    page = min(page, max(0, (len(plans)-1)//8))
+    state.clear()
+    state.update(step="cycle_list", key=0, page=page)
+    rows = [[(f'{"⏸" if p["paused"] else "🟢"} {p["domain"]} · {p["city"]}', f'plan{p["cycle_id"]}')]
+            for p in plans[page*8:page*8+8]]
+    pages = []
+    if page:
+        pages.append(("قبلی", f"cpage{page-1}"))
+    if (page+1)*8 < len(plans):
+        pages.append(("بعدی", f"cpage{page+1}"))
+    if pages:
+        rows.append(pages)
+    rows.extend([[("💰 تنظیم سقف مشترک روزانه", "ccap")], [("➕ انتخاب سرور از فهرست NanVPS", "list")]])
+    cap, spent = cycle_budget(uid, cycle_day())
+    await msg.reply_text(f"چرخه‌های نود · {len(plans)} برنامه\n"
+                         f"هزینه و رزرو امروز تهران · {spent} دلار · سقف مشترک {cap or 'نامحدود'}\n"
+                         "برای افزودن چرخه، یک VPS فعال را باز کن و «ساخت چرخه» را بزن.",
+                         reply_markup=nonce_keyboard(state, rows, "nx"))
+
+
 async def cycle_ui(msg, uid, state, action, key):
-    current = cycle_load(uid)
+    if action.startswith("cpage"):
+        return await cycle_list(msg, uid, state, int(action[5:]))
+    if action == "ccap":
+        state.clear()
+        state.update(step="cycle_cap", key=0)
+        return await msg.reply_text("سقف روزانه مجموع خرید و تمدید همه چرخه‌ها را به دلار بفرست. "
+                                    "برای برداشتن سقف مشترک «نامحدود» بفرست. "
+                                    "کمبود سقف، چرخه نیازمند پرداخت و تمدید آن را متوقف می‌کند.",
+                                    reply_markup=nonce_keyboard(state, [[("لغو", "cpage0")]], "nx"))
+    if action == "cycles" and "cycle_id" not in state:
+        plans = cycle_plans(uid)
+        if len(plans) != 1:
+            return await cycle_list(msg, uid, state)
+        state["cycle_id"] = plans[0]["cycle_id"]
+    if action.startswith("plan"):
+        if not 0 < int(action[4:]) < 2**63:
+            raise nanvps.APIError("شناسه چرخه معتبر نیست.")
+        state["cycle_id"] = int(action[4:])
+        action = "cycles"
+    current = cycle_load(uid, state["cycle_id"]) if "cycle_id" in state else None
     if action == "cycles":
         if not current:
-            return await msg.reply_text("از جزئیات سرویس فعال NanVPS که IP آن روی ساب است، «ساخت چرخه» را بزن.")
+            return await cycle_list(msg, uid, state)
         state.update(step="cycle_menu", key=current["key"], version=current["version"])
         rows = [[("🔄 تازه‌سازی زمان باقی‌مانده", "cycles")],
                 [("▶️ ادامه" if current["paused"] else "⏸ توقف", "toggle")],
-                [("حذف برنامه بدون تغییر DNS یا سرورها", "drop")], [("برگشت", "list")]]
+                [("حذف برنامه بدون تغییر DNS یا سرورها", "drop")],
+                [("همه چرخه‌ها و سقف مشترک", f"cpage{state.get('page', 0)}")], [("برگشت", "list")]]
         funds = "نامشخص"
         try:
             funds = await nanvps.balance(nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid))
@@ -837,11 +955,11 @@ async def cycle_ui(msg, uid, state, action, key):
             f'موجودی: {funds} دلار', reply_markup=nonce_keyboard(state, rows, "nx"))
         return
     if action in ("toggle", "drop"):
-        if not current or state.get("version") != current["version"] or uid in CYCLE_BUSY:
+        if not current or state.get("version") != current["version"] or (uid, current["cycle_id"]) in CYCLE_BUSY:
             raise nanvps.APIError("برنامه در حال اجرا یا تغییر است. دوباره باز کن.")
         if action == "drop":
             with ADMIN_DB:
-                ADMIN_DB.execute("DELETE FROM nan_cycles WHERE user_id=?", (uid,))
+                ADMIN_DB.execute("DELETE FROM nan_cycles WHERE user_id=? AND id=?", (uid, current["cycle_id"]))
         else:
             if "buy_at" not in current:
                 raise nanvps.APIError("برنامه قدیمی را حذف کن و چرخه ساعتی بساز.")
@@ -850,11 +968,9 @@ async def cycle_ui(msg, uid, state, action, key):
             current["paused"] = not current["paused"]
             current["version"] = secrets.token_hex(8)
             cycle_save(uid, current)
-        state.clear()
-        return await nan_menu(msg, uid)
-    if current:
-        raise nanvps.APIError("یک برنامه داری. از منوی چرخه آن را مدیریت کن.")
+        return await cycle_list(msg, uid, state, state.get("page", 0))
     if action == "cycle":
+        cycle_available(uid, key)
         choices = cf_accounts(uid)
         if not choices:
             raise nanvps.APIError("اول حساب کلودفلر را ثبت کن.")
@@ -869,7 +985,8 @@ async def cycle_ui(msg, uid, state, action, key):
         p.update(version=secrets.token_hex(8), buy_at=int(time.time())+p["interval"], due=int(time.time()))
         cycle_save(uid, p)
         state.clear()
-        return await msg.reply_text("✅ چرخه فعال شد. اولین خرید پس از فاصلهٔ انتخابی است.")
+        return await msg.reply_text(f'✅ چرخه {p["domain"]} فعال شد. اولین خرید پس از فاصلهٔ انتخابی است.',
+            reply_markup=InlineKeyboardMarkup([[colored_button("مدیریت چرخه‌ها", "nan:cycles")]]))
     field, _, choices = state["choices"]
     if not action.startswith("pick") or int(action[4:]) >= len(choices):
         raise nanvps.APIError("انتخاب نامعتبر است.")
@@ -904,6 +1021,23 @@ async def cycle_price(form):
 
 
 CYCLE_BUSY = set()
+CYCLE_MIN_REMAINING = 300
+CYCLE_OVERLAP_MARGIN = CYCLE_MIN_REMAINING + 60  # two scheduler ticks for jitter
+
+
+def cycle_renewal_pending(p, prefix, expiry, now):
+    marker = prefix + "renewed_from"
+    if marker not in p:
+        return False
+    if expiry > p[marker]:
+        # Keep the last paid expiry as a guard against later stale responses.
+        p.pop(prefix + "confirm_by", None)
+        return False
+    # Poll only. A stale order response must never trigger a second payment.
+    if now >= min(p.get(prefix + "confirm_by", 0), expiry - 60):
+        raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
+    p["due"] = now + 30
+    return True
 
 
 def cycle_install(ip, server, core):
@@ -985,23 +1119,26 @@ async def cycle_tick(uid, p, now):
             remote, _, bearer = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, p[prefix+"key"])
             if remote != p[prefix+"remote"]:
                 raise nanvps.APIError("شناسه سرویس تغییر کرده است.")
-            lock()
+            cycle_charge(uid, day, price, p)
             result = await nanvps.commerce("/extend", bearer=bearer,
                 body=dict(hours=1, balanceToken=wallet, payinCurrency="BALANCE"))
             if result.get("orderId") != remote:
                 raise nanvps.APIError("نتیجه تمدید نامشخص است. وضعیت را دستی بررسی کن.")
             actual = nanvps.amount(result.get("priceUsd", price))
+            cycle_charge(uid, day, actual-price)
             p[prefix+"renewed_from"] = previous_expiry
+            p[prefix+"confirm_by"] = int(time.time()) + 180
             p.update(phase=phase, due=int(time.time())+30, spent=str(total-price+actual))
             if actual > price:
                 raise nanvps.APIError("مبلغ تمدید بیش از استعلام بود. تراکنش را بررسی کن.")
             return f'تمدید یک ساعت · {nan_address(target)} · {actual} دلار'
-        return price, wallet, total
+        cycle_charge(uid, day, price, p)
+        return price, wallet, total, day
 
     if phase == "wait":
         expiry = cycle_expiry(origin)
-        if expiry <= p.get("renewed_from", 0):
-            raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
+        if cycle_renewal_pending(p, "", expiry, now):
+            return
         # Leave enough prepaid time for provisioning; recheck both leases before DNS overlap.
         reserve = 2520 if now >= p["buy_at"] else 600
         renew = expiry <= now + reserve
@@ -1010,13 +1147,15 @@ async def cycle_tick(uid, p, now):
             return
         if renew:
             return await payment(origin)
-        price, wallet, total = await payment()
-        lock()
+        price, wallet, total, day = await payment()
         result = await nanvps.commerce("/buy", body=dict(p["form"], balanceToken=wallet, payinCurrency="BALANCE"))
         key = nanvps.store_purchase(ADMIN_DB, SERVER_CIPHER, uid, result)
         actual = nanvps.amount(result.get("priceUsd", price))
+        cycle_charge(uid, day, actual-price)
         p.update(new_key=key, new_remote=result["orderId"], started=now, phase="delivery", due=now+30,
                  spent=str(total-price+actual), count=p["count"]+1)
+        if actual > price:
+            raise nanvps.APIError("مبلغ خرید بیش از استعلام بود. سفارش ذخیره شد. تراکنش را بررسی کن.")
         return f'خرید {p["city"]} · {actual} دلار · در انتظار آماده‌سازی'
     _, order = await nan_order(uid, p["new_key"])
     ip, server = nan_address(order), order.get("server") or {}
@@ -1029,16 +1168,28 @@ async def cycle_tick(uid, p, now):
             raise nanvps.APIError("سرویس جدید فعال نیست.")
         p["due"] = now+30
         return
-    if cycle_expiry(order) <= now + 300:
+    if phase == "check":
+        for prefix, target in (("", origin), ("new_", order)):
+            if cycle_renewal_pending(p, prefix, cycle_expiry(target), now):
+                return
+    if cycle_expiry(order) <= now + CYCLE_MIN_REMAINING:
         raise nanvps.APIError("زمان کافی برای انتقال به سرویس جدید باقی نمانده است.")
     if cycle_renew_price(order) > max(nanvps.amount(p["price"]), nanvps.amount(p["renew_price"])):
         raise nanvps.APIError("هزینه تمدید سرور جدید از سقف تأییدشده بیشتر است.")
     if ":" in ip or ip == p["ip"] or p.get("new_ip",ip) != ip:
         raise nanvps.APIError("IPv4 جدید معتبر نیست.")
     if phase == "delivery":
-        await cycle_health(ip)
-        if not server.get("password"):
-            raise nanvps.APIError("رمز SSH آماده نیست.")
+        # A running VM may still be booting. Only retry read-only readiness checks.
+        try:
+            if not server.get("password"):
+                raise nanvps.APIError("رمز SSH آماده نیست.")
+            await cycle_health(ip)
+        except (nanvps.APIError, host_checks.CheckError):
+            if now >= p.setdefault("ready_by", min(p["started"] + 2400, now + 180)):
+                raise
+            p["due"] = now + 30
+            return
+        p.pop("ready_by", None)
         lock()
         node = await asyncio.to_thread(cycle_install, ip, server, core)
         async with pasarguard.connect(url, auth) as panel:
@@ -1059,11 +1210,9 @@ async def cycle_tick(uid, p, now):
         raise nanvps.APIError("دسترسی یا رکوردها تغییر کرده‌اند.")
     if phase == "check":
         # Only publish the second A record once both leases cover the entire window.
-        deadline = int(time.time()) + p["overlap"] + 180
+        deadline = int(time.time()) + p["overlap"] + CYCLE_OVERLAP_MARGIN
         for prefix, target in (("", origin), ("new_", order)):
             expiry = cycle_expiry(target)
-            if expiry <= p.get(prefix+"renewed_from", 0):
-                raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
             if expiry <= deadline:
                 return await payment(target, prefix)
         lock()
@@ -1088,39 +1237,49 @@ async def cycle_tick(uid, p, now):
     for field in ("key","remote","ip","record"):
         p[field] = p.pop("new_"+field)
     p.pop("renewed_from", None)
-    p.pop("new_renewed_from", None)
+    if "new_renewed_from" in p:
+        p["renewed_from"] = p.pop("new_renewed_from")
     p.update(phase="wait", buy_at=p["started"]+p["interval"],
              due=min(cycle_expiry(order)-600, p["started"]+p["interval"]))
     return f"رکورد {old} حذف و درخواست توقف آن ثبت شد. IP فعال {ip}"
 
 
+async def dispatch_nan_cycles(context):
+    # A long SSH install must not block future ticks for other plans.
+    context.application.create_task(nan_cycle_job(context))
+
+
 async def nan_cycle_job(context):
-    for uid, in ADMIN_DB.execute("SELECT user_id FROM nan_cycles").fetchall():
-        p = cycle_load(uid)
-        now = int(time.time())
-        if not p or p["paused"] or uid in CYCLE_BUSY or not user_has_access(uid):
-            continue
-        if p["due"] > now and "buy_at" in p:
-            continue
-        CYCLE_BUSY.add(uid)
+    rows = ADMIN_DB.execute("SELECT user_id,id FROM nan_cycles").fetchall()
+    await asyncio.gather(*(run_nan_cycle(context, uid, cid) for uid, cid in rows))
+
+
+async def run_nan_cycle(context, uid, cid):
+    if (uid, cid) in CYCLE_BUSY or not user_has_access(uid):
+        return
+    p = cycle_load(uid, cid)
+    now = int(time.time())
+    if not p or p["paused"] or (p["due"] > now and "buy_at" in p):
+        return
+    CYCLE_BUSY.add((uid, cid))
+    try:
         try:
+            note = await cycle_tick(uid, p, now)
+        except Exception as exc:
+            p["paused"] = True
+            note = "توقف چرخه و تمدید خودکار؛ انقضای سرویس را بررسی کن · " + (str(exc) if isinstance(exc, nanvps.APIError)
+                else "سفارش، اتصال پنل و DNS را بررسی کن. " + type(exc).__name__)
+        if note:
+            p["note"] = note
+        p["version"] = secrets.token_hex(8)
+        cycle_save(uid, p)
+        if note:
             try:
-                note = await cycle_tick(uid, p, now)
-            except Exception as exc:
-                p["paused"] = True
-                note = "توقف چرخه و تمدید خودکار؛ انقضای سرویس را بررسی کن · " + (str(exc) if isinstance(exc, nanvps.APIError)
-                    else "سفارش، اتصال پنل و DNS را بررسی کن. " + type(exc).__name__)
-            if note:
-                p["note"] = note
-            p["version"] = secrets.token_hex(8)
-            cycle_save(uid, p)
-            if note:
-                try:
-                    await context.bot.send_message(chat_id=uid, text=f'NanVPS · {p["domain"]}\n{note}')
-                except TelegramError:
-                    pass
-        finally:
-            CYCLE_BUSY.discard(uid)
+                await context.bot.send_message(chat_id=uid, text=f'NanVPS · {p["domain"]}\n{note}')
+            except TelegramError:
+                pass
+    finally:
+        CYCLE_BUSY.discard((uid, cid))
 
 
 async def nan_picker(msg, state, page=0):
@@ -1401,7 +1560,7 @@ async def nan_button(update, context):
             return await msg.reply_text("فاکتورهای اخیر" if bills else "هنوز فاکتوری نداری.", reply_markup=InlineKeyboardMarkup(rows))
         if action == "topup" or (state.get("step") in ("top_coin","top_confirm") and action != "list"):
             return await nan_topup(msg, uid, state, action)
-        if (action in ("cycle", "cycles", "toggle", "drop") or
+        if (action in ("cycle", "cycles", "toggle", "drop", "ccap") or action.startswith(("plan", "cpage")) or
                 (state.get("step") in ("cycle_choose","cycle_confirm") and action != "list")):
             try:
                 return await cycle_ui(msg, uid, state, action, key)
@@ -1439,6 +1598,7 @@ async def nan_button(update, context):
             operation = state["operation"]
             state.clear()
             if operation == "forget":
+                cycle_available(uid, key)
                 with ADMIN_DB:
                     ADMIN_DB.execute("DELETE FROM nanvps_pending WHERE order_id IN (SELECT id FROM nanvps_orders WHERE id=? AND user_id=?)", (key, uid))
                     ADMIN_DB.execute("DELETE FROM nanvps_orders WHERE id=? AND user_id=?", (key, uid))
@@ -1486,6 +1646,17 @@ async def nan_text(update, context):
             return await msg.reply_text("ارز یافت نشد. نماد دیگری بفرست.")
         state["choices"] = ("coin", "ارز و شبکه", matches)
         return await nan_picker(msg, state)
+    if state["step"] == "cycle_cap":
+        try:
+            cap = None if value == "نامحدود" else nanvps.amount(value)
+            if cap is not None and not 0 < cap <= 1000000:
+                raise nanvps.APIError("سقف باید مثبت و حداکثر یک میلیون دلار باشد.")
+        except nanvps.APIError as exc:
+            return await msg.reply_text(str(exc))
+        with ADMIN_DB:
+            ADMIN_DB.execute("""INSERT INTO nan_cycle_budget(user_id,cap) VALUES(?,?)
+                ON CONFLICT(user_id) DO UPDATE SET cap=excluded.cap""", (uid, str(cap) if cap else None))
+        return await cycle_list(msg, uid, state)
     if state["step"] == "cycle_input":
         return await cycle_input(update, context, state, value)
     if state["step"] == "rename":
@@ -11730,7 +11901,7 @@ async def handle_text(update, context):
     if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
-    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input", "top_amount", "top_coin"):
+    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input", "cycle_cap", "top_amount", "top_coin"):
         await nan_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -12040,7 +12211,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
         r"^(?:nan:(?:topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|extend|(?:pick|more)[0-9]{1,5}))$"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|(?:plan|cpage)[0-9]{1,19}|extend|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
@@ -12149,7 +12320,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(education_job, interval=60, first=35)
     application.job_queue.run_repeating(publish_job, interval=60, first=25)
     application.job_queue.run_repeating(collector_job, interval=60, first=20)
-    application.job_queue.run_repeating(nan_cycle_job, interval=30, first=20)
+    application.job_queue.run_repeating(dispatch_nan_cycles, interval=30, first=20)
     application.job_queue.run_repeating(balance_alert_job, interval=900, first=35)
     application.job_queue.run_repeating(nan_topup_job, interval=60, first=25)
     application.job_queue.run_repeating(nan_delivery_job, interval=15, first=8)
