@@ -7,3 +7,4 @@ aiohttp>=3.12.14,<4
 yt-dlp[default]>=2026.3.17
 nodejs-wheel>=22,<25
 imageio-ffmpeg>=0.6
+libtorrent>=2.0.15,<2.1 ; sys_platform == "linux" and platform_python_implementation == "CPython" and python_version < "3.14" and (platform_machine == "x86_64" or (platform_machine == "aarch64" and python_version >= "3.11" and python_version <= "3.12"))

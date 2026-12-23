@@ -53,6 +53,7 @@ import gcore
 import hetzner_floating_ssh
 import host_checks
 import hermes_downloader
+import torrent_manager
 import host_monitor
 import kamatera
 import linode
@@ -5902,6 +5903,25 @@ async def accept_ssh_key(update, context, data, passphrase=None):
 
 async def ssh_or_backup_document(update, context):
     state = context.user_data
+    if ((not state or state.get("torrent_input")) and private_operator(update) and
+            (update.message.document.file_name or "").lower().endswith(".torrent")):
+        state.pop("torrent_input", None)
+        msg = update.message
+        manager = context.bot_data.get("downloader")
+        if not manager:
+            return await msg.reply_text("دانلود منیجر در دسترس نیست.")
+        try:
+            if not 0 < (msg.document.file_size or 0) <= torrent_manager.worker.MAX_META:
+                raise hermes_downloader.Rejected("حداکثر اندازهٔ فایل تورنت ۴ میبی‌بایت است.")
+            remote = await msg.document.get_file()
+            job = manager.torrents.add(await remote.download_as_bytearray())
+        except hermes_downloader.Rejected as exc:
+            return await msg.reply_text(str(exc))
+        except (TelegramError, OSError):
+            return await msg.reply_text("دریافت فایل تورنت ناموفق بود.")
+        finally:
+            await delete_secret_message(msg)
+        return await manager.report(job)
     if state.get("ssh_method") != "upload" or not private_admin(update):
         await backup_document(update, context)
         return
@@ -12163,9 +12183,22 @@ async def downloader_button(update, context):
     if not manager:
         await update.effective_message.reply_text("دانلود منیجر در دسترس نیست. فضای دیسک و مجوز پوشه را بررسی کن.")
     elif query:
+        if query.data == "dl:torrent":
+            context.user_data["torrent_input"] = True
         await manager.action(query)
     else:
         await manager.menu(update.effective_message)
+
+
+def torrent_servers():
+    return [(sid, server_label(host, port, user)) for sid, host, port, user in ADMIN_DB.execute(
+        "SELECT id,host,port,username FROM servers WHERE user_id=? ORDER BY id DESC", (MAIN_OWNER_ID,))]
+
+
+def torrent_login(sid):
+    host, port, user, secret = port_tunnel_source(sid)
+    password, key = ssh_auth.decode(SERVER_CIPHER.decrypt(secret) if secret is not None else None)
+    return lambda: connect(host, port, user, password, key, require_known_host=True)
 
 
 async def start_services(application):
@@ -12174,7 +12207,7 @@ async def start_services(application):
         manager = hermes_downloader.Downloader(
             Path.home() / ".local/share/telegram-vps-bot/downloads",
             SERVER_CIPHER, application.bot, MAIN_OWNER_ID, local=LOCAL_TELEGRAM,
-            base=os.getenv("HERMES_DOWNLOAD_BASE", ""),
+            base=os.getenv("HERMES_DOWNLOAD_BASE", ""), servers=torrent_servers, login=torrent_login,
         )
         await manager.start()
         application.bot_data["downloader"] = manager
@@ -12200,14 +12233,15 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
-    if not state and private_operator(update) and re.fullmatch(r"https?://\S+", message.text.strip(), re.I):
+    if (not state or state.get("torrent_input")) and private_operator(update) and re.fullmatch(r"(?:https?://|magnet:\?)\S+", message.text.strip(), re.I):
         manager = context.bot_data.get("downloader")
         if not manager:
             await message.reply_text("دانلود منیجر در دسترس نیست.")
             return
         await delete_secret_message(message)
         try:
-            job = manager.enqueue(message.text.strip(), choose=True)
+            raw = message.text.strip()
+            job = manager.torrents.add(raw) if state.pop("torrent_input", False) else manager.enqueue(raw, choose=True)
         except hermes_downloader.Rejected as exc:
             await message.reply_text(str(exc))
             return
@@ -12517,6 +12551,7 @@ if __name__ == "__main__":
         application.add_handler(handler)
 
     add(CommandHandler("downloads", downloader_button))
+    add(CallbackQueryHandler(downloader_button, pattern=r"^(?:dl:torrent|" + torrent_manager.PATTERN + r")\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=(
         r"^dl:(?:menu|page:[0-9]|pick:[a-f0-9]{20}:(?:qualities|photo|best|mp3|m4a|[0-9]{1,5})|(?:pause|resume|cancel|delete|info|link|audio|send):[a-f0-9]{20})\Z"
     )))
