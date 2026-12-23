@@ -162,6 +162,8 @@ class Downloader:
         self.db = sqlite3.connect(self.root / "queue.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT)")
         self.jobs, self.tasks, self.rates = {}, {}, {}
+        from cinema import Cinema
+        self.cinema = Cinema()
         from torrent_search import Search
         self.search = Search()
         from torrent_manager import Torrents
@@ -243,6 +245,7 @@ class Downloader:
         self.loop = asyncio.create_task(self.schedule())
 
     async def close(self):
+        self.cinema.reset()
         self.search.reset()
         pending = [t for t in [self.loop, self.torrents.cleaning, *self.tasks.values()] if t]
         for t in pending:
@@ -686,6 +689,7 @@ class Downloader:
             pass
 
     async def menu(self, message, page=0):
+        self.cinema.reset()
         self.search.reset()
         jobs = list(reversed(self.jobs.values()))
         page = min(page, max(0, (len(jobs)-1)//8))
@@ -698,6 +702,7 @@ class Downloader:
             pages.append(button("بعدی", f"page:{page+1}"))
         if pages:
             rows.append(pages)
+        rows.append([Button("🎬 فیلم و سریال",callback_data="film:home")])
         rows.append([button("🔎 جست‌وجوی تورنت", "find"),button("🧲 لینک یا فایل تورنت", "torrent")])
         rows.append([button("🔄 تازه‌سازی", f"page:{page}")])
         await message.reply_text(

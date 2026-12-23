@@ -55,6 +55,7 @@ import host_checks
 import hermes_downloader
 import torrent_manager
 import torrent_search
+import cinema
 import host_monitor
 import kamatera
 import linode
@@ -621,7 +622,7 @@ def menu(owner):
     rows.append([colored_button("🔍 جمع‌آوری کانفیگ", "collect:menu")])
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
-        rows.append([colored_button("📥 دانلود منیجر", "dl:menu")])
+        rows.append([colored_button("📥 دانلود منیجر", "dl:menu"), cinema.START])
         rows.append([colored_button("🧩 نصب Sudoku", "sudoku_install")])
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
@@ -4445,6 +4446,7 @@ async def register_commands(application):
     ]
     owner = public + [
         BotCommand("downloads", "📥 دانلود منیجر"),
+        BotCommand("movies", "🎬 فیلم و سریال"),
         BotCommand("resources", "📊 منابع میزبان ربات"),
         BotCommand("update", "🔄 به‌روزرسانی هرمس"),
     ]
@@ -12173,6 +12175,30 @@ async def global_ip_text(update, context):
         await message.reply_text("\n".join(lines[index:index + 10]), reply_markup=buttons)
 
 
+async def cinema_button(update, context):
+    query = update.callback_query
+    if query:
+        await query.answer()
+    if not private_operator(update):
+        return
+    manager = context.bot_data.get("downloader")
+    msg = query.message if query else update.effective_message
+    if not manager:
+        return await msg.reply_text("دانلود منیجر در دسترس نیست.")
+    if not query or query.data == "film:home" or query.data.startswith("film:again:"):
+        term = ""
+        if query and query.data.startswith("film:again:"):
+            if query.data.split(":")[-1] != manager.search.token or time.monotonic() >= manager.search.expires:
+                return await msg.reply_text("نتیجه قدیمی است. /movies را بزن.")
+            term = manager.search.term
+        clear(context)
+        manager.search.reset()
+        if term:
+            return await manager.cinema.begin(msg,context.user_data,context.application,term)
+        return await manager.cinema.prompt(msg,context.user_data)
+    return await manager.cinema.select(query,manager,context.application)
+
+
 async def downloader_button(update, context):
     query = update.callback_query
     if query:
@@ -12238,6 +12264,12 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if state.get("cinema_input") and private_operator(update):
+        manager = context.bot_data.get("downloader")
+        if not manager:
+            return await message.reply_text("دانلود منیجر در دسترس نیست.")
+        await delete_secret_message(message)
+        return await manager.cinema.begin(message,state,context.application,message.text)
     if state.get("torrent_search") and private_operator(update):
         manager = context.bot_data.get("downloader")
         if not manager:
@@ -12561,6 +12593,8 @@ if __name__ == "__main__":
         handler.callback = navigation.track(handler.callback, user_has_access, stickers_enabled, custom_sticker)
         application.add_handler(handler)
 
+    add(CommandHandler("movies", cinema_button))
+    add(CallbackQueryHandler(cinema_button,pattern=cinema.PATTERN))
     add(CommandHandler("downloads", downloader_button))
     add(CallbackQueryHandler(downloader_button,pattern="^"+torrent_search.PATTERN+r"\Z"))
     add(CallbackQueryHandler(downloader_button, pattern=r"^(?:dl:torrent|" + torrent_manager.PATTERN + r")\Z"))

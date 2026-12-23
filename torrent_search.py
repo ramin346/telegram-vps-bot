@@ -9,7 +9,7 @@ import time
 from urllib.parse import parse_qs
 
 import aiohttp
-from telegram import InlineKeyboardMarkup as Keyboard
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup as Keyboard
 from telegram.error import TelegramError
 from yarl import URL
 
@@ -197,7 +197,10 @@ class Search:
             else:
                 text = ("نتیجهٔ قابل دانلودی پیدا نشد. عنوان کوتاه‌تر یا انگلیسی را امتحان کن."
                         if not failed or (configured() and len(failed)==1) else "جست‌وجو در دسترس نیست. کمی بعد دوباره امتحان کن.")
-                text,markup = text+self.note,choices()
+                markup = Keyboard([[InlineKeyboardButton("🎬 جست‌وجوی همین نام در فیلم و سریال",
+                                                          callback_data=f"film:again:{token}")],
+                                   *choices().inline_keyboard])
+                text += self.note
             try:
                 await card.edit_text(text,reply_markup=markup,disable_web_page_preview=True)
             except TelegramError:
