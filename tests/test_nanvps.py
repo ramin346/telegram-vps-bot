@@ -390,6 +390,113 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(p["due"],now+380)
             self.assertEqual(p["overlap"],1200)
 
+    async def editor_plan(self, **options):
+        defaults = dict(interval=10800, overlap=300, paused=True, buy_at=1900000000,
+                        account=None, zone="old", spent="1.25", day=bot.cycle_day(),
+                        form=dict(type="vps",hours=1,plan="old",region="de",os=1))
+        plan = self.plan(1, **{**defaults, **options})
+        remaining = patch.object(bot,"cycle_remaining",return_value="online")
+        remaining.start()
+        self.addCleanup(remaining.stop)
+        await self.click("nan:cycles")
+        await self.click("edit")
+        return plan
+
+    async def edit_value(self, action, value):
+        await self.click(action)
+        self.msg.text = value
+        await bot.handle_text(self.update,self.ctx)
+
+    async def test_editor_pause_preview_and_interval(self):
+        old = await self.editor_plan(paused=False)
+        self.assertFalse(bot.cycle_load(7)["paused"])
+        await self.click("edpause")
+        await self.edit_value("edinterval","۲")
+        self.assertEqual(bot.cycle_load(7)["buy_at"],old["buy_at"])
+        await self.click("edsave")
+        updated = bot.cycle_load(7)
+        self.assertTrue(updated["paused"])
+        self.assertEqual(updated["interval"],7200)
+        self.assertEqual(updated["buy_at"],old["buy_at"]-3600)
+        for field in ("key","remote","ip","spent","record","cycle_id","form"):
+            self.assertEqual(updated[field],old[field])
+
+    async def test_editor_cancel_invalid_and_stale(self):
+        old = await self.editor_plan()
+        await self.edit_value("edinterval","22")
+        self.assertEqual(self.ctx.user_data["nanvps"]["step"],"edit_input")
+        await self.click("edit")
+        await self.edit_value("edoverlap","40")
+        await self.click("edit")
+        self.assertEqual(bot.cycle_load(7),old)
+        await self.edit_value("edcap","1")
+        self.assertEqual(self.ctx.user_data["nanvps"]["step"],"edit_input")
+        self.msg.text = "۳٫۵"
+        await bot.handle_text(self.update,self.ctx)
+        old["version"] = "changed"
+        bot.cycle_save(7,old)
+        await self.click("edsave")
+        self.assertEqual(bot.cycle_load(7),old)
+
+    async def test_editor_cap_and_pending_overlap(self):
+        old = await self.editor_plan(phase="overlap", new_key=2, new_ip="1.1.1.2", due=1900000200)
+        await self.edit_value("edoverlap","10")
+        await self.click("edsave")
+        await self.click("edit")
+        await self.edit_value("edcap","3.5")
+        await self.click("edsave")
+        plan = bot.cycle_load(7)
+        self.assertEqual(plan["next_overlap"],600)
+        self.assertEqual(plan["cap"],"3.5")
+        for field in ("spent","overlap","new_key","phase","due"):
+            self.assertEqual(plan[field],old[field])
+        with self.assertRaises(nanvps.APIError):
+            await bot.cycle_edit_dns(7,plan,None,"other.example.com")
+
+    async def test_editor_plan_region_os_and_price_recheck(self):
+        old = await self.editor_plan()
+        catalog = dict(plans=[dict(id="new",vcpu=1,ramMb=512,diskGb=10,regions=["ams"])],
+                       regions=[dict(id="ams",country="NL",city="Amsterdam")],
+                       os=[dict(id=8,name="Debian",family="debian")])
+        with patch.object(nanvps,"commerce",return_value={"vps":catalog}) as api, \
+                patch.object(bot,"cycle_price",side_effect=[1,2,0.75,1]):
+            await self.click("edspec")
+            for _ in range(3):
+                await self.click("pick0")
+            self.assertEqual(bot.cycle_load(7),old)
+            await self.click("edsave")
+            self.assertEqual(bot.cycle_load(7),old)
+            await self.click("edsave")
+            self.assertEqual(bot.cycle_load(7),old)
+            await self.click("edsave")
+            api.assert_awaited_once_with("/catalog")
+        plan = bot.cycle_load(7)
+        self.assertEqual(plan["form"],dict(plan="new",type="vps",region="ams",hours=1,os=8))
+        self.assertEqual(plan["city"],"NL · Amsterdam")
+        self.assertEqual(plan["price"],old["price"])
+
+    async def test_editor_dns_revalidates_before_save(self):
+        old = await self.editor_plan()
+        account = 5
+        self.db.execute("INSERT INTO cloudflare_accounts VALUES(7,?)",(self.cipher.encrypt(b"old"),))
+        with patch.object(bot,"cf_accounts",return_value=[(account,"new")]), \
+                patch.object(bot,"cf_token",return_value="cf"), \
+                patch.object(bot.cloudflare,"zones",return_value=[dict(name="example.com",id="zone")]), \
+                patch.object(bot,"cycle_origin"), patch.object(bot.cloudflare,"request") as api, \
+                patch.object(bot.cloudflare,"records") as records:
+            row = dict(id="new",name="next.example.com",type="A",content=old["ip"])
+            records.return_value = [row]
+            await self.click("eddns")
+            await self.edit_value("pick0","Next.Example.com")
+            records.return_value = [dict(row,content="8.8.8.8")]
+            await self.click("edsave")
+            self.assertEqual(bot.cycle_load(7),old)
+            records.return_value = [row]
+            await self.click("edsave")
+            api.assert_not_awaited()
+        p = bot.cycle_load(7)
+        self.assertEqual((p["domain"],p["zone"],p["account"],p["record"]),("next.example.com","zone",5,"new"))
+
     async def test_switch_config_and_disable(self):
         self.plan(1, paused=True, price="0.02", renew_price="0.01", overlap=300)
         with patch.object(bot, "cycle_remaining", return_value="active"):
