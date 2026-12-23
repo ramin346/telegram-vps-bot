@@ -358,6 +358,126 @@ class NanVPS(IsolatedAsyncioTestCase):
                 body=dict(hours=1,balanceToken="nb_test",payinCurrency="BALANCE"))
             self.assertEqual(p["spent"],"0.02")
 
+    async def test_existing_replacement_uses_shorter_window_no_second_purchase(self):
+        from datetime import datetime, timezone
+        from contextlib import ExitStack
+        now = int(bot.time.time())
+        def stamp(delta):
+            return datetime.fromtimestamp(now+delta, timezone.utc).isoformat()
+        p = self.plan(1, phase="check", new_key=2, new_remote="second", new_ip="1.1.1.2",
+                      started=now, overlap=1200, replace_at="0.08", zone="z")
+        origin = dict(ORDER, expiresAt=stamp(500), extend={"prices":{"1":"0.08"}})
+        new = dict(ORDER, orderId="second", server=dict(ORDER["server"],ip=p["new_ip"]),
+                   expiresAt=stamp(3600), extend={"prices":{"1":"0.02"}})
+        with ExitStack() as stack:
+            def mock(obj, name, **kw):
+                return stack.enter_context(patch.object(obj,name,**kw))
+            mock(bot,"cycle_panel",return_value=("p","auth",1))
+            mock(bot,"cycle_wallet",return_value="w")
+            mock(bot,"cycle_records",return_value=("cf",{"1":p["ip"]}))
+            mock(bot,"cycle_origin",return_value=origin)
+            mock(bot,"nan_order",return_value=("new",new))
+            mock(bot,"cycle_health")
+            panel = AsyncMock()
+            panel.nodes.return_value = [dict(address=p["new_ip"],status="connected",core_config_id=1)]
+            mock(bot.pasarguard,"connect").return_value.__aenter__.return_value = panel
+            api = mock(nanvps,"commerce")
+            dns = mock(bot.cloudflare,"request",return_value={"result":{"content":p["new_ip"],"id":"r2"}})
+            await bot.cycle_tick(7,p,now)
+            api.assert_not_awaited()
+            dns.assert_awaited_once()
+            self.assertEqual(p["phase"],"overlap")
+            self.assertEqual(p["due"],now+380)
+            self.assertEqual(p["overlap"],1200)
+
+    async def test_switch_config_and_disable(self):
+        self.plan(1, paused=True, price="0.02", renew_price="0.01", overlap=300)
+        with patch.object(bot, "cycle_remaining", return_value="active"):
+            await self.click("nan:cycles")
+            await self.click("rateswitch")
+            self.msg.text = "۰٫۰۸"
+            await bot.handle_text(self.update, self.ctx)
+            self.assertNotIn("replace_at", bot.cycle_load(7))
+            await self.click("rateok")
+            plan = bot.cycle_load(7)
+            self.assertEqual(plan["replace_at"], "0.08")
+            self.assertEqual(plan["price"], "0.02")
+            self.assertTrue(plan["paused"])
+            await self.click("rateswitch")
+            self.msg.text = "خاموش"
+            await bot.handle_text(self.update, self.ctx)
+            await self.click("rateok")
+            plan = bot.cycle_load(7)
+            self.assertNotIn("replace_at", plan)
+            self.assertEqual(str(bot.cycle_rate(plan, "renew")), "0.02")
+
+    async def switch_attempt(self, quote, expected, cap="1", purchase="0.02", seconds=540):
+        from datetime import datetime, timezone
+        from contextlib import ExitStack
+        now = int(bot.time.time())
+        p = self.plan(1, buy_at=now+7200, overlap=300, interval=10800, price="0.02",
+                      renew_price="0.01", replace_at="0.08", cap=cap)
+        old = dict(ORDER, expiresAt=datetime.fromtimestamp(now+seconds,timezone.utc).isoformat(),
+                   extend={"prices":{"1":quote},"trafficOverageUsd":"0.05"})
+        with ExitStack() as stack:
+            def mock(obj, name, **kw):
+                return stack.enter_context(patch.object(obj,name,**kw))
+            mock(bot,"cycle_panel",return_value=("p","auth",1))
+            mock(bot,"cycle_wallet",return_value="w")
+            mock(bot,"cycle_records",return_value=("cf",{"1":p["ip"]}))
+            mock(bot,"cycle_origin",return_value=old)
+            mock(bot,"cycle_price",return_value=nanvps.amount(purchase))
+            mock(nanvps,"wallet",return_value="nb_test")
+            mock(nanvps,"balance",return_value=5)
+            mock(nanvps,"credentials",return_value=("1","old","nx_old"))
+            result = (dict(orderId="1", priceUsd=quote) if expected=="/extend" else
+                      dict(orderId="second",token="nx_second",priceUsd=purchase))
+            api = mock(nanvps,"commerce",return_value=result)
+            if expected is None:
+                with self.assertRaises(nanvps.APIError):
+                    await bot.cycle_tick(7,p,now)
+                api.assert_not_awaited()
+                return
+            await bot.cycle_tick(7,p,now)
+            if expected == "wait":
+                api.assert_not_awaited()
+                self.assertEqual(p["due"],now+seconds-600)
+                return
+            api.assert_awaited_once()
+            self.assertEqual(api.await_args.args[0],expected)
+            self.assertEqual(p["spent"],result["priceUsd"])
+            if expected == "/buy":
+                self.assertEqual(p["phase"],"delivery")
+                self.assertEqual(p["ip"],"1.1.1.1")
+                self.assertEqual(p["count"],1)
+
+    async def test_renew_below_trigger_with_overage_already_in_quote(self):
+        await self.switch_attempt("0.07","/extend")
+
+    async def test_exact_threshold_buys_without_extending(self):
+        await self.switch_attempt("0.08","/buy")
+
+    async def test_above_threshold_buys_early(self):
+        await self.switch_attempt("0.09","/buy",seconds=1100)
+
+    async def test_early_review_does_not_prepay_cheap_lease(self):
+        await self.switch_attempt("0.07","wait",seconds=1100)
+
+    async def test_switch_respects_purchase_limit(self):
+        await self.switch_attempt("0.09",None,purchase="0.03")
+
+    async def test_switch_respects_daily_limit(self):
+        await self.switch_attempt("0.09",None,cap="0.01")
+
+    def test_existing_replacement_avoids_expensive_origin_renewal(self):
+        from datetime import datetime, timezone
+        p = dict(overlap=1200,replace_at="0.08")
+        old = dict(expiresAt=datetime.fromtimestamp(1500,timezone.utc).isoformat(),extend={"prices":{"1":"0.08"}})
+        self.assertEqual(bot.cycle_window(p,old,1000),380)
+        with self.assertRaises(nanvps.APIError):
+            bot.cycle_window(p,old,1400)
+        self.assertEqual(p["overlap"],1200)
+
     async def test_cycle_full(self):
         await self.run_cycle(5)
 
