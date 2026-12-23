@@ -904,6 +904,23 @@ async def cycle_price(form):
 
 
 CYCLE_BUSY = set()
+CYCLE_MIN_REMAINING = 300
+CYCLE_OVERLAP_MARGIN = CYCLE_MIN_REMAINING + 60  # two scheduler ticks for jitter
+
+
+def cycle_renewal_pending(p, prefix, expiry, now):
+    marker = prefix + "renewed_from"
+    if marker not in p:
+        return False
+    if expiry > p[marker]:
+        # Keep the last paid expiry as a guard against later stale responses.
+        p.pop(prefix + "confirm_by", None)
+        return False
+    # Poll only. A stale order response must never trigger a second payment.
+    if now >= min(p.get(prefix + "confirm_by", 0), expiry - 60):
+        raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
+    p["due"] = now + 30
+    return True
 
 
 def cycle_install(ip, server, core):
@@ -992,6 +1009,7 @@ async def cycle_tick(uid, p, now):
                 raise nanvps.APIError("نتیجه تمدید نامشخص است. وضعیت را دستی بررسی کن.")
             actual = nanvps.amount(result.get("priceUsd", price))
             p[prefix+"renewed_from"] = previous_expiry
+            p[prefix+"confirm_by"] = int(time.time()) + 180
             p.update(phase=phase, due=int(time.time())+30, spent=str(total-price+actual))
             if actual > price:
                 raise nanvps.APIError("مبلغ تمدید بیش از استعلام بود. تراکنش را بررسی کن.")
@@ -1000,8 +1018,8 @@ async def cycle_tick(uid, p, now):
 
     if phase == "wait":
         expiry = cycle_expiry(origin)
-        if expiry <= p.get("renewed_from", 0):
-            raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
+        if cycle_renewal_pending(p, "", expiry, now):
+            return
         # Leave enough prepaid time for provisioning; recheck both leases before DNS overlap.
         reserve = 2520 if now >= p["buy_at"] else 600
         renew = expiry <= now + reserve
@@ -1017,6 +1035,8 @@ async def cycle_tick(uid, p, now):
         actual = nanvps.amount(result.get("priceUsd", price))
         p.update(new_key=key, new_remote=result["orderId"], started=now, phase="delivery", due=now+30,
                  spent=str(total-price+actual), count=p["count"]+1)
+        if actual > price:
+            raise nanvps.APIError("مبلغ خرید بیش از استعلام بود. سفارش ذخیره شد. تراکنش را بررسی کن.")
         return f'خرید {p["city"]} · {actual} دلار · در انتظار آماده‌سازی'
     _, order = await nan_order(uid, p["new_key"])
     ip, server = nan_address(order), order.get("server") or {}
@@ -1029,16 +1049,28 @@ async def cycle_tick(uid, p, now):
             raise nanvps.APIError("سرویس جدید فعال نیست.")
         p["due"] = now+30
         return
-    if cycle_expiry(order) <= now + 300:
+    if phase == "check":
+        for prefix, target in (("", origin), ("new_", order)):
+            if cycle_renewal_pending(p, prefix, cycle_expiry(target), now):
+                return
+    if cycle_expiry(order) <= now + CYCLE_MIN_REMAINING:
         raise nanvps.APIError("زمان کافی برای انتقال به سرویس جدید باقی نمانده است.")
     if cycle_renew_price(order) > max(nanvps.amount(p["price"]), nanvps.amount(p["renew_price"])):
         raise nanvps.APIError("هزینه تمدید سرور جدید از سقف تأییدشده بیشتر است.")
     if ":" in ip or ip == p["ip"] or p.get("new_ip",ip) != ip:
         raise nanvps.APIError("IPv4 جدید معتبر نیست.")
     if phase == "delivery":
-        await cycle_health(ip)
-        if not server.get("password"):
-            raise nanvps.APIError("رمز SSH آماده نیست.")
+        # A running VM may still be booting. Only retry read-only readiness checks.
+        try:
+            if not server.get("password"):
+                raise nanvps.APIError("رمز SSH آماده نیست.")
+            await cycle_health(ip)
+        except (nanvps.APIError, host_checks.CheckError):
+            if now >= p.setdefault("ready_by", min(p["started"] + 2400, now + 180)):
+                raise
+            p["due"] = now + 30
+            return
+        p.pop("ready_by", None)
         lock()
         node = await asyncio.to_thread(cycle_install, ip, server, core)
         async with pasarguard.connect(url, auth) as panel:
@@ -1059,11 +1091,9 @@ async def cycle_tick(uid, p, now):
         raise nanvps.APIError("دسترسی یا رکوردها تغییر کرده‌اند.")
     if phase == "check":
         # Only publish the second A record once both leases cover the entire window.
-        deadline = int(time.time()) + p["overlap"] + 180
+        deadline = int(time.time()) + p["overlap"] + CYCLE_OVERLAP_MARGIN
         for prefix, target in (("", origin), ("new_", order)):
             expiry = cycle_expiry(target)
-            if expiry <= p.get(prefix+"renewed_from", 0):
-                raise nanvps.APIError("افزایش زمان سفارش هنوز تأیید نشده است. انقضا را بررسی کن.")
             if expiry <= deadline:
                 return await payment(target, prefix)
         lock()
@@ -1088,7 +1118,8 @@ async def cycle_tick(uid, p, now):
     for field in ("key","remote","ip","record"):
         p[field] = p.pop("new_"+field)
     p.pop("renewed_from", None)
-    p.pop("new_renewed_from", None)
+    if "new_renewed_from" in p:
+        p["renewed_from"] = p.pop("new_renewed_from")
     p.update(phase="wait", buy_at=p["started"]+p["interval"],
              due=min(cycle_expiry(order)-600, p["started"]+p["interval"]))
     return f"رکورد {old} حذف و درخواست توقف آن ثبت شد. IP فعال {ip}"
