@@ -296,6 +296,68 @@ class NanVPS(IsolatedAsyncioTestCase):
         self.assertEqual(calls, [1,2,2])
         self.assertEqual([p["paused"] for p in bot.cycle_plans(7)], [True, False])
 
+    async def test_edit_rates_requires_confirmation_and_keeps_limits_separate(self):
+        self.plan(1, paused=True, price="0.01", renew_price="0.01")
+        with patch.object(bot, "cycle_remaining", return_value="active"):
+            await self.click("nan:cycles")
+            await self.click("raterenew")
+            for value in ("0", "6", "۰٫۰۲"):
+                self.msg.text = value
+                await bot.handle_text(self.update, self.ctx)
+            self.assertNotIn("renew_limit", bot.cycle_load(7))
+            await self.click("rateok")
+            plan = bot.cycle_load(7)
+            self.assertEqual(plan["price"], "0.01")
+            self.assertEqual(plan["renew_limit"], "0.02")
+            await self.click("ratebuy")
+            self.msg.text = "0.03"
+            await bot.handle_text(self.update, self.ctx)
+            await self.click("rateok")
+            plan = bot.cycle_load(7)
+            self.assertEqual(plan["price"], "0.03")
+            self.assertEqual(plan["renew_limit"], "0.02")
+            self.assertTrue(plan["paused"])
+            self.assertEqual(plan["cap"], "5")
+
+    async def test_renew_two_cent_replacement_and_keep_daily_guard(self):
+        from datetime import datetime, timezone
+        from contextlib import ExitStack
+        now = int(bot.time.time())
+        def stamp(delta):
+            return datetime.fromtimestamp(now+delta, timezone.utc).isoformat()
+        p = self.plan(1, phase="check", new_key=2, new_remote="second", new_ip="1.1.1.2",
+                      price="0.01", renew_price="0.01", started=now, overlap=600, cap="0.02")
+        old = dict(ORDER, expiresAt=stamp(3500))
+        new = dict(ORDER, orderId="second", server=dict(ORDER["server"], ip=p["new_ip"]),
+                   expiresAt=stamp(800), extend={"prices":{"1":"0.02"}})
+        with ExitStack() as stack:
+            def mock(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, **kwargs))
+            mock(bot,"cycle_panel",return_value=("p","auth",1))
+            mock(bot,"cycle_wallet",return_value="w")
+            mock(bot,"cycle_records",return_value=("cf",{"1":p["ip"]}))
+            mock(bot,"cycle_origin",return_value=old)
+            mock(bot,"nan_order",return_value=("new",new))
+            mock(bot,"cycle_health")
+            panel = AsyncMock()
+            panel.nodes.return_value = [dict(address=p["new_ip"], status="connected", core_config_id=1)]
+            mock(bot.pasarguard,"connect").return_value.__aenter__.return_value = panel
+            mock(nanvps,"wallet",return_value="nb_test")
+            mock(nanvps,"balance",return_value=5)
+            mock(nanvps,"credentials",return_value=("second","new","nx_new"))
+            api = mock(nanvps,"commerce",return_value=dict(orderId="second",priceUsd="0.02"))
+            with self.assertRaisesRegex(nanvps.APIError,"تمدید جایگزین.*0.02.*0.01"):
+                await bot.cycle_tick(7,p,now)
+            p.update(renew_limit="0.02", day=bot.cycle_day(), spent="0.01")
+            with self.assertRaisesRegex(nanvps.APIError,"سقف روزانه"):
+                await bot.cycle_tick(7,p,now)
+            api.assert_not_awaited()
+            p["spent"] = "0"
+            await bot.cycle_tick(7,p,now)
+            api.assert_awaited_once_with("/extend",bearer="nx_new",
+                body=dict(hours=1,balanceToken="nb_test",payinCurrency="BALANCE"))
+            self.assertEqual(p["spent"],"0.02")
+
     async def test_cycle_full(self):
         await self.run_cycle(5)
 
