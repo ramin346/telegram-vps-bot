@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 from shutil import disk_usage
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -5355,6 +5356,41 @@ def host_cpu_ticks():
     return sum(ticks), ticks[3] + ticks[4]
 
 
+def host_route_ip(family, destination):
+    # UDP connect selects the source address without transmitting a packet.
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.connect((destination, 443))
+            address = ip_address(sock.getsockname()[0])
+            if address.is_global and not address.is_multicast:
+                return str(address)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+async def host_address_lines():
+    ipv4 = host_route_ip(socket.AF_INET, "1.1.1.1")
+    ipv6 = host_route_ip(socket.AF_INET6, "2606:4700:4700::1111")
+    lines = []
+    if ipv4:
+        lines.append(f"🌐 IPv4 · {ipv4}")
+    else:
+        # A NAT gateway's public address may differ from the inbound SSH address.
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+                response = await asyncio.wait_for(client.get("https://api.ipify.org"), 2)
+                response.raise_for_status()
+                address = ip_address(response.text.strip())
+                if address.version == 4 and address.is_global and not address.is_multicast:
+                    lines.append(f"🌐 IPv4 خروجی · {address}")
+        except (httpx.HTTPError, OSError, ValueError, asyncio.TimeoutError):
+            pass
+    if ipv6:
+        lines.append(f"🌐 IPv6 · {ipv6}")
+    return lines or ["🌐 IP عمومی · در دسترس نیست"]
+
+
 def host_resource_report():
     total_before, idle_before = host_cpu_ticks()
     time.sleep(1)
@@ -5393,7 +5429,12 @@ async def host_resources_button(update, context):
         return
     clear(context)
     try:
-        report = await asyncio.to_thread(host_resource_report)
+        report, addresses = await asyncio.gather(
+            asyncio.to_thread(host_resource_report), host_address_lines(),
+        )
+        lines = report.splitlines()
+        lines[1:1] = addresses
+        report = "\n".join(lines)
     except (OSError, KeyError, ValueError, ZeroDivisionError):
         report = "خواندن منابع میزبان ربات ناموفق بود."
     await update.effective_message.reply_text(
