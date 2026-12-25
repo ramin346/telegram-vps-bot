@@ -1,0 +1,16 @@
+name: Check Linux dependencies
+on:
+  push:
+    branches: [test/hermes-warp-bb87f18]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          gh api repos/patterniha/Aether/releases/tags/v2.5.4 --jq '.assets[]|select(.name|contains("linux"))|[.name,.digest]'
+          gh api repos/jqlang/jq/releases/tags/jq-1.8.1 --jq '.assets[]|select(.name=="jq-linux-amd64" or .name=="jq-linux-arm64")|[.name,.digest]'
+          gh api repos/XTLS/Xray-core/releases/latest --jq '.tag_name, (.assets[]|select(.name=="Xray-linux-64.zip")|[.name,.digest])'
+        env:
+          GH_TOKEN: ${{ github.token }}
