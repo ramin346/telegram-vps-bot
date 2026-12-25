@@ -964,9 +964,32 @@ async def cycle_list(msg, uid, state, page=0):
                          reply_markup=nonce_keyboard(state, rows, "nx"))
 
 
+def daily_renewals(plan):
+    return plan.get("daily_renewals") is True
+
+
+def cycle_renew_controls(plan):
+    if daily_renewals(plan):
+        return [[("🔙 بازگشت به محدودیت قبلی تمدید", "ratedaily")]]
+    controls = [("🔁 تعویض بر اساس قیمت", "rateswitch")]
+    if "replace_at" not in plan:
+        controls.append(("سقف تمدید", "raterenew"))
+    return [controls, [("💰 تمدید فقط با سقف روزانه", "ratedaily")]]
+
+
+def renewal_description(plan):
+    if daily_renewals(plan):
+        return "تمدید فقط با سقف روزانه · بدون تعویض بر اساس قیمت"
+    if "replace_at" in plan:
+        return f'تمدید فقط زیر {plan["replace_at"]} دلار · از آستانه به بالا تعویض'
+    return f'تمدید هر سرور تا {cycle_normal_limit(plan)} دلار'
+
+
 def cycle_rate(plan, kind):
     if kind == "buy":
         return nanvps.amount(plan["price"])
+    if daily_renewals(plan):
+        return None
     if "replace_at" in plan:
         return nanvps.amount(plan["replace_at"])
     return cycle_normal_limit(plan)
@@ -1025,8 +1048,7 @@ def cycle_edit_summary(p):
     return (f'{p["domain"]} · {p["city"]}\nپلن {form.get("plan", "—")} · سیستم‌عامل {os_name}\n'
             f'خرید هر {p["interval"]//3600} ساعت · هم‌پوشانی بعدی {p.get("next_overlap", p["overlap"])//60} دقیقه\n'
             f'سقف روزانه {p["cap"]} دلار · خرید تا {p["price"]} دلار\n'
-            + (f'تعویض از {p["replace_at"]} دلار' if "replace_at" in p
-               else f'تمدید تا {cycle_rate(p,"renew")} دلار'))
+            + renewal_description(p))
 
 
 async def cycle_edit_dns(uid, plan, account, domain):
@@ -1127,10 +1149,8 @@ async def cycle_editor(msg, uid, state, action):
         state["step"] = "edit_menu"
         rows = [[("⏱ فاصله خرید","edinterval"),("هم‌پوشانی","edoverlap")],
                 [("💰 سقف روزانه","edcap"),("سقف خرید","ratebuy")],
-                [("🔁 تعویض بر اساس قیمت","rateswitch")],
+                *cycle_renew_controls(plan),
                 [("🌍 پلن، کشور، شهر و سیستم‌عامل","edspec")]]
-        if "replace_at" not in plan:
-            rows[2].append(("سقف تمدید","raterenew"))
         note = "چرخه متوقف است. پس از ویرایش به جزئیات برگرد و «ادامه» را بزن."
         if plan["phase"] == "wait":
             rows.append([("☁️ حساب کلودفلر و ساب‌دامنه","eddns")])
@@ -1219,15 +1239,31 @@ async def cycle_ui(msg, uid, state, action, key):
                                     "برای برداشتن سقف مشترک «نامحدود» بفرست. "
                                     "کمبود سقف، چرخه نیازمند پرداخت و تمدید آن را متوقف می‌کند.",
                                     reply_markup=nonce_keyboard(state, [[("لغو", "cpage0")]], "nx"))
-    if action in ("ratebuy", "raterenew", "rateswitch", "rateok"):
+    if action in ("ratebuy", "raterenew", "rateswitch", "ratedaily", "rateok"):
         plan = cycle_rate_plan(uid, state)
+        if action == "ratedaily":
+            enable = not daily_renewals(plan)
+            state.update(step="rate_confirm", rate_kind="daily", rate=enable)
+            if enable:
+                detail = (f'تمدید فعلی و جایگزین فقط با سقف روزانهٔ {plan["cap"]} دلار انجام شود؟ '
+                          'حتی یک تمدید می‌تواند تمام بودجهٔ باقی‌مانده را مصرف کند. '
+                          'سقف ساعتی تمدید و تعویض بر اساس قیمت نادیده گرفته می‌شوند. '
+                          'سقف مشترک روزانه، سقف خرید و زمان‌بندی خرید تغییر نمی‌کنند.')
+            else:
+                detail = "محدودیت قبلی برگردد؟ " + renewal_description(dict(plan, daily_renewals=False))
+            return await msg.reply_text(f'{plan["domain"]}\n{detail}\nپس از تأیید «ادامه» را بزن.',
+                reply_markup=nonce_keyboard(state, [[("تأیید تغییر", "rateok"), ("لغو", "cycles")]], "nx"))
         if action == "rateok":
             if state.get("step") != "rate_confirm":
                 raise nanvps.APIError("تأیید منقضی شده است.")
             # Freeze the legacy renewal ceiling before changing the purchase price.
             plan["renew_limit"] = str(cycle_normal_limit(plan))
             rate = state.pop("rate")
-            if state["rate_kind"] == "switch":
+            if state["rate_kind"] == "daily":
+                plan["daily_renewals"] = rate
+                if plan["phase"] == "wait":
+                    plan["due"] = int(time.time())
+            elif state["rate_kind"] == "switch":
                 if rate is None:
                     plan.pop("replace_at", None)
                 else:
@@ -1241,6 +1277,8 @@ async def cycle_ui(msg, uid, state, action, key):
             action = "cycles"
         else:
             kind = action[4:]
+            if daily_renewals(plan) and kind != "buy":
+                raise nanvps.APIError("ابتدا حالت تمدید فقط با سقف روزانه را خاموش کن.")
             if kind == "renew" and "replace_at" in plan:
                 raise nanvps.APIError("ابتدا تعویض بر اساس قیمت را خاموش کن.")
             state.update(step="rate_input", rate_kind=kind)
@@ -1274,18 +1312,11 @@ async def cycle_ui(msg, uid, state, action, key):
                 [("همه چرخه‌ها و سقف مشترک", f"cpage{state.get('page', 0)}")], [("برگشت", "list")]]
         rates = ""
         if "buy_at" in current and "price" in current and "renew_price" in current:
-            rates = f'سقف ساعتی · خرید {cycle_rate(current, "buy")} · تمدید هر سرور {cycle_rate(current, "renew")} دلار\n'
-            if "replace_at" in current:
-                rates = (f'خرید تا {current["price"]} دلار · تمدید فقط زیر {current["replace_at"]} دلار'
-                         ' · از آستانه به بالا تعویض\n')
+            rates = f'خرید تا {current["price"]} دلار · {renewal_description(current)}\n'
             if current["phase"] != "locked":
                 rows.insert(2, [("✏️ ویرایش چرخه", "edit")])
-            if current["paused"] and current["phase"] != "locked":
-                controls = [("سقف خرید", "ratebuy")]
-                if "replace_at" not in current:
-                    controls.insert(0, ("سقف تمدید", "raterenew"))
-                rows.insert(2, controls)
-                rows.insert(3, [("🔁 تعویض بر اساس قیمت", "rateswitch")])
+                if current["paused"]:
+                    rows[2:2] = [*cycle_renew_controls(current), [("سقف خرید", "ratebuy")]]
         funds = "نامشخص"
         try:
             funds = await nanvps.balance(nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid))
@@ -1420,12 +1451,12 @@ def cycle_renew_price(order):
 
 
 def cycle_expensive(plan, order):
-    return "replace_at" in plan and cycle_renew_price(order) >= cycle_rate(plan, "renew")
+    return not daily_renewals(plan) and "replace_at" in plan and cycle_renew_price(order) >= cycle_rate(plan, "renew")
 
 
 def cycle_review(plan, expiry):
     # Check early enough for a replacement, but don't renew a cheap lease early.
-    lead = plan["overlap"] + CYCLE_OVERLAP_MARGIN + 480 if "replace_at" in plan else 600
+    lead = plan["overlap"] + CYCLE_OVERLAP_MARGIN + 480 if "replace_at" in plan and not daily_renewals(plan) else 600
     return expiry - lead
 
 
@@ -1475,7 +1506,7 @@ async def cycle_tick(uid, p, now):
             raise nanvps.APIError(f"قیمت {label} صفر است. استعلام را بررسی کن.")
         if renew and cycle_expensive(p, target):
             raise nanvps.APIError(f"{label} · {price} دلار به آستانه {ceiling} رسیده است. جایگزین موجود است. خرید تکراری انجام نشد.")
-        if price > ceiling:
+        if ceiling is not None and price > ceiling:
             raise nanvps.APIError(f"{label} · قیمت {price} دلار بیشتر از سقف ساعتی {ceiling} دلار است.")
         if total > nanvps.amount(p["cap"]):
             raise nanvps.APIError(f'{label} · هزینه امروز {p["spent"]} + {price} بیشتر از سقف روزانه {p["cap"]} دلار است.')
@@ -1501,7 +1532,12 @@ async def cycle_tick(uid, p, now):
             p[prefix+"confirm_by"] = int(time.time()) + 180
             p.update(phase=phase, due=int(time.time())+30, spent=str(total-price+actual))
             if actual > price:
-                raise nanvps.APIError("مبلغ تمدید بیش از استعلام بود. تراکنش را بررسی کن.")
+                if not daily_renewals(p):
+                    raise nanvps.APIError("مبلغ تمدید بیش از استعلام بود. تراکنش را بررسی کن.")
+                shared_cap, shared_spent = cycle_budget(uid, day)
+                if (nanvps.amount(p["spent"]) > nanvps.amount(p["cap"]) or
+                        (shared_cap is not None and shared_spent > nanvps.amount(shared_cap))):
+                    raise nanvps.APIError(f"برداشت واقعی تمدید {actual} دلار بود و از سقف روزانه عبور کرد. تراکنش را بررسی کن.")
             return f'تمدید یک ساعت · {nan_address(target)} · {actual} دلار'
         cycle_charge(uid, day, price, p)
         return price, wallet, total, day
@@ -1552,7 +1588,7 @@ async def cycle_tick(uid, p, now):
     if cycle_expiry(order) <= now + CYCLE_MIN_REMAINING:
         raise nanvps.APIError("زمان کافی برای انتقال به سرویس جدید باقی نمانده است.")
     new_rate = cycle_renew_price(order)
-    if "replace_at" not in p and new_rate > cycle_rate(p, "renew"):
+    if not daily_renewals(p) and "replace_at" not in p and new_rate > cycle_rate(p, "renew"):
         raise nanvps.APIError(f'تمدید جایگزین · قیمت {new_rate} دلار بیشتر از سقف ساعتی {cycle_rate(p, "renew")} دلار است.')
     if ":" in ip or ip == p["ip"] or p.get("new_ip",ip) != ip:
         raise nanvps.APIError("IPv4 جدید معتبر نیست.")
@@ -1948,7 +1984,7 @@ async def nan_button(update, context):
             return await msg.reply_text("فاکتورهای اخیر" if bills else "هنوز فاکتوری نداری.", reply_markup=InlineKeyboardMarkup(rows))
         if action == "topup" or (state.get("step") in ("top_coin","top_confirm") and action != "list"):
             return await nan_topup(msg, uid, state, action)
-        if (action in ("cycle", "cycles", "toggle", "drop", "ccap", "ratebuy", "raterenew", "rateswitch", "rateok") or action.startswith(("plan", "cpage", "ed")) or
+        if (action in ("cycle", "cycles", "toggle", "drop", "ccap", "ratebuy", "raterenew", "rateswitch", "ratedaily", "rateok") or action.startswith(("plan", "cpage", "ed")) or
                 (state.get("step") in ("cycle_choose","cycle_confirm","edit_pick") and action != "list")):
             try:
                 return await cycle_ui(msg, uid, state, action, key)
@@ -12826,7 +12862,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
         r"^(?:nan:(?:topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|(?:pick|more)[0-9]{1,5}))$"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|ratedaily|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))

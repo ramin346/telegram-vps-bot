@@ -320,6 +320,12 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertEqual(plan["cap"], "5")
 
     async def test_renew_two_cent_replacement_and_keep_daily_guard(self):
+        await self.replacement_renewal(False)
+
+    async def test_replacement_daily_only(self):
+        await self.replacement_renewal(True)
+
+    async def replacement_renewal(self, daily):
         from datetime import datetime, timezone
         from contextlib import ExitStack
         now = int(bot.time.time())
@@ -348,7 +354,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             api = mock(nanvps,"commerce",return_value=dict(orderId="second",priceUsd="0.02"))
             with self.assertRaisesRegex(nanvps.APIError,"تمدید جایگزین.*0.02.*0.01"):
                 await bot.cycle_tick(7,p,now)
-            p.update(renew_limit="0.02", day=bot.cycle_day(), spent="0.01")
+            p.update(renew_limit="0.01" if daily else "0.02", daily_renewals=daily, day=bot.cycle_day(), spent="0.01")
             with self.assertRaisesRegex(nanvps.APIError,"سقف روزانه"):
                 await bot.cycle_tick(7,p,now)
             api.assert_not_awaited()
@@ -518,12 +524,12 @@ class NanVPS(IsolatedAsyncioTestCase):
             self.assertNotIn("replace_at", plan)
             self.assertEqual(str(bot.cycle_rate(plan, "renew")), "0.02")
 
-    async def switch_attempt(self, quote, expected, cap="1", purchase="0.02", seconds=540):
+    async def switch_attempt(self, quote, expected, cap="1", purchase="0.02", seconds=540, *, daily=False, actual=None, scheduled=False):
         from datetime import datetime, timezone
         from contextlib import ExitStack
         now = int(bot.time.time())
-        p = self.plan(1, buy_at=now+7200, overlap=300, interval=10800, price="0.02",
-                      renew_price="0.01", replace_at="0.08", cap=cap)
+        p = self.plan(1, buy_at=now if scheduled else now+7200, overlap=300, interval=10800, price="0.02",
+                      renew_price="0.01", replace_at="0.08", cap=cap, daily_renewals=daily)
         old = dict(ORDER, expiresAt=datetime.fromtimestamp(now+seconds,timezone.utc).isoformat(),
                    extend={"prices":{"1":quote},"trafficOverageUsd":"0.05"})
         with ExitStack() as stack:
@@ -537,7 +543,7 @@ class NanVPS(IsolatedAsyncioTestCase):
             mock(nanvps,"wallet",return_value="nb_test")
             mock(nanvps,"balance",return_value=5)
             mock(nanvps,"credentials",return_value=("1","old","nx_old"))
-            result = (dict(orderId="1", priceUsd=quote) if expected=="/extend" else
+            result = (dict(orderId="1", priceUsd=actual or quote) if expected=="/extend" else
                       dict(orderId="second",token="nx_second",priceUsd=purchase))
             api = mock(nanvps,"commerce",return_value=result)
             if expected is None:
@@ -557,6 +563,45 @@ class NanVPS(IsolatedAsyncioTestCase):
                 self.assertEqual(p["phase"],"delivery")
                 self.assertEqual(p["ip"],"1.1.1.1")
                 self.assertEqual(p["count"],1)
+
+    async def test_daily_setting_confirm_restore_and_isolation(self):
+        first = self.plan(1, paused=True, replace_at="0.08", price="0.02", renew_price="0.01")
+        with patch.object(bot, "cycle_remaining", return_value="active"):
+            await self.click("nan:cycles")
+            await self.click("ratedaily")
+            self.assertFalse(bot.daily_renewals(bot.cycle_load(7)))
+            await self.click("rateok")
+            current = bot.cycle_load(7)
+            self.assertTrue(bot.daily_renewals(current))
+            self.assertTrue(current["paused"])
+            self.assertEqual(str(bot.cycle_rate(current, "buy")), "0.02")
+            self.assertEqual(bot.cycle_review(current, 4000), 3400)
+            other = self.plan(2)
+            self.assertFalse(bot.daily_renewals(other))
+            await self.click("ratedaily")
+            await self.click("rateok")
+            current = bot.cycle_load(7, first["cycle_id"])
+            self.assertFalse(bot.daily_renewals(current))
+            self.assertEqual(str(bot.cycle_rate(current, "renew")), "0.08")
+
+    async def test_daily_renew_above_switch_with_adjusted_charge(self):
+        await self.switch_attempt("0.12", "/extend", daily=True, actual="0.13", cap="0.13")
+        self.assertEqual(str(bot.cycle_budget(7,bot.cycle_day())[1]), "0.13")
+
+    async def test_daily_renew_blocks_above_remaining_budget(self):
+        await self.switch_attempt("0.12", None, daily=True, cap="0.11")
+
+    async def test_daily_renew_still_respects_shared_budget(self):
+        self.db.execute("INSERT INTO nan_cycle_budget(user_id,cap) VALUES(7,'0.10')")
+        await self.switch_attempt("0.12", None, daily=True)
+
+    async def test_daily_keeps_scheduled_buy_limit(self):
+        await self.switch_attempt("0.12", None, daily=True, scheduled=True, seconds=3600, purchase="0.03")
+
+    async def test_daily_charge_above_cap_is_reported(self):
+        with self.assertRaisesRegex(nanvps.APIError, "برداشت واقعی"):
+            await self.switch_attempt("0.12", "/extend", daily=True, actual="0.14", cap="0.13")
+        self.assertEqual(str(bot.cycle_budget(7,bot.cycle_day())[1]), "0.14")
 
     async def test_renew_below_trigger_with_overage_already_in_quote(self):
         await self.switch_attempt("0.07","/extend")
