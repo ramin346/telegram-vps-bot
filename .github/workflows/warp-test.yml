@@ -1,16 +1,36 @@
-name: Check Linux dependencies
+name: Hermes WARP tests
 on:
   push:
     branches: [test/hermes-warp-bb87f18]
 permissions:
   contents: read
 jobs:
-  inspect:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          gh api repos/patterniha/Aether/releases/tags/v2.5.4 --jq '.assets[]|select(.name|contains("linux"))|[.name,.digest]'
-          gh api repos/jqlang/jq/releases/tags/jq-1.8.1 --jq '.assets[]|select(.name=="jq-linux-amd64" or .name=="jq-linux-arm64")|[.name,.digest]'
-          gh api repos/XTLS/Xray-core/releases/latest --jq '.tag_name, (.assets[]|select(.name=="Xray-linux-64.zip")|[.name,.digest])'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise Xray with two local VLESS listeners and a loopback SOCKS fixture
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip -o /tmp/x.zip
+          echo '70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e  /tmp/x.zip' | sha256sum -c -
+          unzip -q /tmp/x.zip xray -d /tmp
+          chmod +x /tmp/xray
+          XRAY_TEST=/tmp/xray python warp/test_routes.py -v
+      - name: Verify release pins and executable names
+        run: |
+          python - <<'PY'
+          from warp import agent
+          import subprocess
+          for arch in agent.PINS:
+              agent.platform.machine=lambda:arch
+              binary,jq=agent.prepare()
+              if arch=='x86_64':
+                  for name,data in [('aether',binary),('jq',jq)]:
+                      agent.write(agent.Path('/tmp')/name,data,0o755)
+                      helptext=subprocess.check_output(['/tmp/'+name,'--help'],stderr=subprocess.STDOUT)
+                      if name=='aether':
+                          assert all(f in helptext for f in (b'--ip',b'--masque-sni',b'--h2',b'--bind'))
+          PY
