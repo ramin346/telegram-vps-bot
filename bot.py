@@ -76,6 +76,7 @@ import replacement
 import resource_watch
 import ssh_auth
 import sudoku_install
+import hermes_warp
 import totp_accounts
 import vultr
 
@@ -5136,6 +5137,16 @@ async def show_saved_password_retry(message, state):
     )
 
 
+def warp_dependencies():
+    return SimpleNamespace(private_operator=private_operator, ADMIN_DB=ADMIN_DB, server_label=server_label,
+                           ssh_auth=ssh_auth, SERVER_CIPHER=SERVER_CIPHER, connect=connect,
+                           run=run, show_servers=show_servers)
+
+
+async def warp_button(update, context):
+    return await hermes_warp.callback(update, context, warp_dependencies())
+
+
 async def server_button(update, context):
     query = update.callback_query
     state = context.user_data
@@ -5200,6 +5211,8 @@ async def server_button(update, context):
         return
     host, port, username, secret = row
     action = state.get("action")
+    if verb == "warp" and not action and private_operator(update):
+        return await hermes_warp.begin(query.message, state, server_id, row, warp_dependencies())
     if verb == "delete" and not action:
         with ADMIN_DB:
             ADMIN_DB.execute("DELETE FROM servers WHERE user_id = ? AND id = ?", (user_id, server_id))
@@ -5220,6 +5233,8 @@ async def server_button(update, context):
             f"{server_label(host, port, username)}\nپوشه: {folder[0] if folder else 'بدون پوشه'}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("اتصال SSH", callback_data=f"s:{token}:connect:{server_id}")],
+                *([[InlineKeyboardButton("⚡ مدیریت وارپ نود", callback_data=f"s:{token}:warp:{server_id}")]]
+                  if private_operator(update) else []),
                 [InlineKeyboardButton("📂 افزودن به پوشه", callback_data=f"s:{token}:move:{server_id}")],
                 [InlineKeyboardButton("حذف سرور", callback_data=f"s:{token}:delete:{server_id}")],
                 [InlineKeyboardButton("بازگشت به فهرست", callback_data=f"s:{token}:page:0")],
@@ -12489,6 +12504,8 @@ async def handle_text(update, context):
         return
     if not private_admin(update):
         return
+    if state.get("hermes_warp", {}).get("input") and private_operator(update):
+        return await hermes_warp.text(update, context, warp_dependencies())
     if state.get("cinema_input") and private_operator(update):
         manager = context.bot_data.get("downloader")
         if not manager:
@@ -12950,9 +12967,10 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(host_resources_button, pattern=r"^host_resources$"))
     add(CallbackQueryHandler(my_servers, pattern=r"^my_servers$"))
     add(CallbackQueryHandler(sudoku_button, pattern=sudoku_install.CALLBACK_PATTERN))
+    add(CallbackQueryHandler(warp_button, pattern=hermes_warp.PATTERN))
     add(CallbackQueryHandler(
         server_button,
-        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|delete|folder_new|folders_page|search|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
+        pattern=r"^s:[0-9a-f]{12}:(?:pick|page|new|connect|warp|delete|folder_new|folders_page|search|folder|move|move_page|move_to|new_password):[0-9]{1,19}$",
     ))
     add(CallbackQueryHandler(
         license_button,

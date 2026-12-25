@@ -71,6 +71,16 @@ def prepare():
     jq=download('https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-'+arch,jh)
     return binary,jq
 
+def legacy_format(cid,real):
+    flat={"address":"127.0.0.1","port":PROXY}
+    for legacy in (False,True):
+        settings={"servers":[flat]} if legacy else flat
+        raw=json.dumps({"outbounds":[{"protocol":"socks","settings":settings}]})
+        result=subprocess.run(['docker','exec','-i',cid,real,'run','-test','-c','stdin:'],
+            input=raw.encode(),timeout=15,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if result.returncode==0:return json.dumps(legacy)
+    raise ValueError('layout')
+
 def unit(cfg):
     return f"""[Unit]
 Description=Hermes WARP local SOCKS
@@ -196,6 +206,7 @@ def setup(cfg,files,old):
             write(ROOT/'original.env',before)
             command('docker','exec',cid,str(ROOT/'jq'),'--version')
             command('docker','exec',cid,real,'version')
+            write(ROOT/'legacy',legacy_format(cid,real))
         write(UNIT,unit(cfg),0o644)
         command('systemctl','daemon-reload')
         command('systemctl','enable',SERVICE)

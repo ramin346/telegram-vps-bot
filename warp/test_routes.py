@@ -17,7 +17,7 @@ def config():
         "routing":{"rules":[{"type":"field","port":25,"outboundTag":"deny"},{"type":"field","network":"tcp,udp","outboundTag":"direct"}]}}
 
 def transform(data,ports=("18080",),live=False):
-    return json.loads(subprocess.run(["jq","-ce","--argjson","live",json.dumps(live),"--argjson","existing",'["t18080"]',
+    return json.loads(subprocess.run(["jq","-ce","--argjson","legacy","false","--argjson","live",json.dumps(live),"--argjson","existing",'["t18080"]',
         "--argjson","ports",json.dumps(ports),"-f",BASE/"route.jq"],input=json.dumps(data),capture_output=True,text=True,check=True).stdout)
 
 class Test(unittest.TestCase):
@@ -48,6 +48,7 @@ class Test(unittest.TestCase):
             launcher.write_text((BASE/"launch.sh").read_text().replace("/var/lib/pg-node/hermes-warp",folder).replace("/tmp/hermes-warp-tags.json",folder+"/tags"))
             launcher.chmod(0o700)
             (d/"real").write_text(os.environ["XRAY_TEST"])
+            (d/"legacy").write_text("false")
             (d/"ports").write_text('["18080"]')
             (d/"jq").symlink_to(shutil.which("jq"))
             shutil.copy(BASE/"route.jq",d)
