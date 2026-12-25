@@ -35,3 +35,10 @@ jobs:
                       if name=='aether':
                           assert all(f in helptext for f in (b'--ip',b'--masque-sni',b'--h2',b'--bind'))
           PY
+      - name: Test manager authorization, rollback and Telegram confirmation
+        if: always()
+        run: |
+          python -m venv /tmp/warp-venv
+          /tmp/warp-venv/bin/pip install 'python-telegram-bot>=22,<23'
+          /tmp/warp-venv/bin/python -m unittest warp.test_manager -v
+          python -m py_compile bot.py

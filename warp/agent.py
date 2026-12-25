@@ -19,6 +19,7 @@ APP = Path('/opt/pg-node')
 ENV = APP / '.env'
 DATA = Path('/var/lib/pg-node')
 ROOT = DATA / 'hermes-warp'
+BACKUP = APP / '.hermes-warp.env.bak'
 UNIT = Path('/etc/systemd/system/hermes-warp.service')
 SERVICE = UNIT.name
 PROXY = 21819
@@ -155,7 +156,8 @@ def health(cfg):
         return False
 
 def recreate():
-    command(*COMPOSE,'up','-d','--no-deps','--force-recreate','--pull','never','node',timeout=100)
+    pull=['--pull','never'] if COMPOSE[0]=='docker' else []
+    command(*COMPOSE,'up','-d','--no-deps','--force-recreate',*pull,'node',timeout=100)
 
 def restore_service(old):
     if old is not None:
@@ -186,7 +188,7 @@ def setup(cfg,files,old):
         real=old['real']
         cfg['real']=real
     else:
-        require(not ROOT.exists() and not UNIT.exists() and not UNIT.is_symlink(),'conflict')
+        require(not ROOT.exists() and not BACKUP.exists() and not BACKUP.is_symlink() and not UNIT.exists() and not UNIT.is_symlink(),'conflict')
         require(real in (BIN,str(DATA/'xray-core/xray')),'layout')
         require(not listening([PROXY]),'conflict')
         cfg['real']=real
@@ -203,7 +205,7 @@ def setup(cfg,files,old):
             write(ROOT/'real',real)
             write(ROOT/'launch.sh',files['launch.sh'],0o755)
             write(ROOT/'route.jq',files['route.jq'])
-            write(ROOT/'original.env',before)
+            write(BACKUP,before)
             command('docker','exec',cid,str(ROOT/'jq'),'--version')
             command('docker','exec',cid,real,'version')
             write(ROOT/'legacy',legacy_format(cid,real))
@@ -231,37 +233,47 @@ def setup(cfg,files,old):
                 recreate()
                 require(wait_for(lambda:health(old) if old else (container() and inspect_node(container())==real and listening(cfg['ports'])),75),'rollback')
             restore_service(previous)
-            if not old:shutil.rmtree(ROOT)
+            if not old:
+                shutil.rmtree(ROOT)
+                BACKUP.unlink(missing_ok=True)
         except Exception:raise ValueError('rollback')
         raise err
 
 def managed(cfg):
-    original=(ROOT/'original.env').read_bytes()
+    original=BACKUP.read_bytes()
     return re.sub(rb'(?m)^[ \t]*(?:export[ \t]+)?XRAY_EXECUTABLE_PATH[ \t]*=.*$',b'',original)+(
         '\n# Hermes WARP\nXRAY_EXECUTABLE_PATH='+HOOK+'\n').encode()
 
 def remove(old):
+    # Ports may have been retired in the panel since activation.
+    previously_listening=[p for p in old['ports'] if listening([p])]
     require(ENV.read_bytes()==managed(old),'drift')
-    write(ENV,(ROOT/'original.env').read_bytes())
+    write(ENV,BACKUP.read_bytes())
     try:
         recreate()
-        require(wait_for(lambda:container() and inspect_node(container())==old['real'] and listening(old['ports']),80),'listener')
+        require(wait_for(lambda:container() and inspect_node(container())==old['real'] and listening(previously_listening),80),'listener')
     except Exception:
         write(ENV,managed(old))
         recreate()
         raise ValueError('rollback')
     restore_service(None)
     shutil.rmtree(ROOT)
+    BACKUP.unlink()
     return {'ok':'removed'}
 
 def main(action,cfg,files):
     os.umask(0o077)
     require(ENV.is_file() and not ENV.is_symlink() and (APP/'docker-compose.yml').is_file() and DATA.is_dir(),'node')
-    require(not ROOT.is_symlink() and not UNIT.is_symlink(),'conflict')
+    require(not ROOT.is_symlink() and not BACKUP.is_symlink() and not UNIT.is_symlink(),'conflict')
     os.chdir(APP)
+    if not command('docker','compose','version',optional=True):
+        require(shutil.which('docker-compose'),'layout')
+        COMPOSE[:2]=['docker-compose']
     path=ROOT/'settings.json'
     old=json.loads(path.read_text()) if path.is_file() else None
-    if old:validate(old)
+    if old:
+        validate(old)
+        require(BACKUP.is_file() and UNIT.is_file(),'drift')
     if action=='apply':return setup(cfg,files,old)
     if not old:
         require(not ROOT.exists(),'conflict')
