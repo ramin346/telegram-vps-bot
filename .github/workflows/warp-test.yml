@@ -20,6 +20,7 @@ jobs:
           chmod +x /tmp/xray
           XRAY_TEST=/tmp/xray python warp/test_routes.py -v
       - name: Verify release pins and executable names
+        if: always()
         run: |
           python - <<'PY'
           from warp import agent

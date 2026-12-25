@@ -55,13 +55,15 @@ class Test(unittest.TestCase):
             subprocess.run([launcher,"version"],check=True)
             proc=subprocess.Popen([launcher,"-c","stdin:"],stdin=subprocess.PIPE)
             try:
-                proc.stdin.write(json.dumps(config()).encode());proc.stdin.close()
+                fixture=config()
+                fixture["outbounds"][0]={"protocol":"socks","tag":"direct","settings":{"address":"127.0.0.1","port":19844}}
+                proc.stdin.write(json.dumps(fixture).encode());proc.stdin.close()
                 for i in range(60):
                     if (d/"tags").exists():break
                     time.sleep(.1)
                 time.sleep(.7)
                 self.assertIsNone(proc.poll())
-                x=config();del x["inbounds"]
+                x=fixture;del x["inbounds"]
                 (d/"live.json").write_text(json.dumps(x))
                 subprocess.run([launcher,"convert","pb","-o",d/"live.pb",d/"live.json"],check=True)
                 self.assertIn(b'hermes-warp',(d/"live.pb").read_bytes())
@@ -72,13 +74,15 @@ class Test(unittest.TestCase):
                         import uuid
                         c=socket.create_connection(("127.0.0.1",port),timeout=3)
                         self.addCleanup(c.close)
-                        c.sendall(b'\x00'+uuid.UUID(UUID).bytes+b'\x00\x01'+(19844).to_bytes(2,"big")+b'\x01\x7f\0\0\1test')
+                        c.sendall(b'\x00'+uuid.UUID(UUID).bytes+b'\x00\x01'+(80).to_bytes(2,"big")+b'\x01\xc0\x00\x02\x01test' )
                     request(18081)
-                    with direct.accept()[0] as target:self.assertEqual(target.recv(4),b'test')
+                    with direct.accept()[0] as target:self.assertEqual(target.recv(1),b'\x05')
                     request(18080)
                     with warp.accept()[0] as target:self.assertEqual(target.recv(1),b'\x05')
-                request(18080)
-                time.sleep(.5)
+                    warp.close()
+                    request(18080)
+                    direct.settimeout(1.5)
+                    with self.assertRaises(socket.timeout):direct.accept()
                 self.assertIsNone(proc.poll())
             finally:
                 proc.terminate();proc.wait(timeout=5)
