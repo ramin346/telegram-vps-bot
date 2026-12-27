@@ -69,6 +69,7 @@ import node_quality
 import nanvps
 import nocthost
 import pasarguard
+import host_templates
 import panel_dns
 import port_tunnel
 import panel_install
@@ -504,6 +505,7 @@ def init_servers(db):
     license_codes.set_required(db, True)
     totp_accounts.init(db)
     pasarguard.init(db)
+    host_templates.init(db)
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS installed_nodes (
             server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
@@ -7399,6 +7401,7 @@ def panel_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📦 نصب پاسارگارد", callback_data="pg:install")],
         [InlineKeyboardButton("🔄 مدیریت نودهای نصب‌شده", callback_data="node_history")],
+        [InlineKeyboardButton("🏷 قالب‌های نام Host", callback_data="pg:templates")],
         [InlineKeyboardButton("🔑 تنظیم اتصال پنل", callback_data="pg:key")],
         [InlineKeyboardButton("🔌 نودهای قطع", callback_data="pg:disconnected")],
         [InlineKeyboardButton("📉 کم‌مصرف‌ترین نودها", callback_data="pg:usage-low"),
@@ -7615,6 +7618,106 @@ async def show_panel_host_confirmation(message, user_id, ticket, draft, inbound)
     )
 
 
+async def show_host_templates(message, state, uid, page=0):
+    picking = state["step"] == "host_name"
+    entries = host_templates.page(ADMIN_DB, uid, page)
+    verb = "pick" if picking else "manage"
+    rows = []
+    for row_id, sample, last in entries[:8]:
+        label = sample
+        if picking:
+            try:
+                label = host_templates.generate(sample, last, ())[0]
+            except pasarguard.PanelError:
+                label = "⚠️ " + sample
+        rows.append([(label[:64], f"{verb}:{row_id}")])
+    pages = []
+    if page:
+        pages.append(("قبلی", f"page:{page-1}"))
+    if len(entries) > 8:
+        pages.append(("بعدی", f"page:{page+1}"))
+    if pages:
+        rows.append(pages)
+    if picking:
+        text = "اسم Host را دستی بفرست یا یک قالب انتخاب کن. شمارهٔ پیشنهادی بعد از بررسی نام‌های پنل به‌روز می‌شود."
+        if not entries:
+            text += "\nبرای ذخیرهٔ قالب به «پاسارگارد ← قالب‌های نام Host» برو."
+    else:
+        text = "🏷 قالب‌های نام Host\nبرای ویرایش یا حذف، یک قالب را انتخاب کن."
+        rows.append([("➕ قالب جدید", "add")])
+    buttons = nonce_keyboard(state, rows, "pgt").inline_keyboard if rows else ()
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup([
+        *buttons, [InlineKeyboardButton("🛡 پاسارگارد", callback_data="pg")],
+    ]))
+
+
+async def host_template_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private_admin(update):
+        return
+    uid, message = update.effective_user.id, query.message
+    if query.data == "pg:templates":
+        clear(context)
+        state = context.user_data["pasarguard"] = {"step": "templates"}
+        return await show_host_templates(message, state, uid)
+    state = context.user_data.get("pasarguard", {})
+    _, nonce, verb, *args = query.data.split(":")
+    picking = state.get("step") == "host_name"
+    if (state.get("nonce") != nonce or state.get("step") not in ("templates", "host_name")
+            or (verb != "page" and picking != (verb == "pick"))):
+        return await message.reply_text("این دکمه قدیمی است. فهرست را دوباره باز کن.")
+    try:
+        if verb == "page":
+            return await show_host_templates(message, state, uid, int(args[0]))
+        row_id = int(args[0]) if args else None
+        if row_id is not None:
+            sample, last = host_templates.get(ADMIN_DB, uid, row_id)
+        if picking:
+            url, credentials, core, inbound = pasarguard.account(ADMIN_DB, SERVER_CIPHER, uid)
+            ticket = state["ticket"]
+            draft = pasarguard.load_install(ADMIN_DB, SERVER_CIPHER, uid, ticket)
+            if draft.get("started") or draft.get("completed") or draft.get("target") != [url, core, inbound]:
+                raise pasarguard.PanelError("مقصد یا وضعیت ثبت تغییر کرده. دوباره از ثبت نود وارد شو.")
+            async with pasarguard.connect(url, credentials) as panel:
+                name, number = host_templates.generate(sample, last, await panel.hosts())
+            draft.update(remark=name, host_template=[row_id, sample, number])
+            return await ask_panel_host_address(message, state, uid, ticket, draft)
+        if verb == "manage":
+            return await message.reply_text(f"{sample}\nآخرین شمارهٔ ذخیره‌شده · {last}",
+                reply_markup=nonce_keyboard(state, [[("✏️ ویرایش", f"edit:{row_id}"),
+                                                     ("🗑 حذف", f"delete:{row_id}")],
+                                                    [("بازگشت", "page:0")]], "pgt"))
+        if verb == "delete":
+            return await message.reply_text(f"قالب {sample} حذف شود؟ هاست‌های پنل باقی می‌مانند.",
+                reply_markup=nonce_keyboard(state, [[("تأیید حذف", f"confirm:{row_id}"), ("لغو", "page:0")]], "pgt"))
+        if verb == "confirm":
+            with ADMIN_DB:
+                ADMIN_DB.execute("DELETE FROM pg_host_templates WHERE user_id=? AND id=?", (uid, row_id))
+            return await show_host_templates(message, state, uid)
+        if verb in ("edit", "add"):
+            state.update(step="template_input", template_id=row_id)
+            return await message.reply_text(
+                (f"قالب فعلی · {sample}\n" if row_id else "") +
+                "نمونهٔ کامل با آخرین شماره را بفرست. مثلاً 🇺🇸 ┃ US-14┊ Gemini\n"
+                "فقط اولین عدد بعد از خط تیره زیاد می‌شود. برای شروع از ۱ به‌جای عدد {n} بگذار. "
+                "اگر شمارهٔ بزرگ‌تری در پنل باشد، از آن ادامه می‌دهم.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="pg:templates")]]))
+    except (pasarguard.PanelError, InvalidToken, KeyError, TypeError, IndexError) as exc:
+        await message.reply_text(str(exc) if isinstance(exc, pasarguard.PanelError) else "اطلاعات پنل خوانده نشد.")
+
+
+async def host_template_text(update, context):
+    state = context.user_data["pasarguard"]
+    uid = update.effective_user.id
+    try:
+        host_templates.save(ADMIN_DB, uid, update.message.text, state["template_id"])
+    except pasarguard.PanelError as exc:
+        return await update.message.reply_text(str(exc))
+    state.update(step="templates")
+    await show_host_templates(update.message, state, uid)
+
+
 async def ask_panel_host_address(message, state, user_id, ticket, draft):
     draft.pop("dns", None)
     draft.pop("host_address", None)
@@ -7627,7 +7730,7 @@ async def ask_panel_host_address(message, state, user_id, ticket, draft):
         [("🔄 جایگزینی IP ساب‌دامنه", "replace")],
     ], "pgdns")
     await message.reply_text(
-        "آدرس Host رو انتخاب کن. برای تونل، IP یا ساب‌دامنهٔ دیگه رو همین‌جا بفرست.",
+        f"نام Host · {draft['remark']}\nآدرس Host رو انتخاب کن. برای تونل، IP یا ساب‌دامنهٔ دیگه رو همین‌جا بفرست.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(f"🌐 استفاده از IP نود ({ip})", callback_data=f"pg:nodeip:{ticket}")],
             *buttons.inline_keyboard,
@@ -7667,6 +7770,7 @@ async def panel_host_text(update, context):
         if draft.get("completed") or draft.get("started") or draft.get("target") != [url, core_id, inbound]:
             raise pasarguard.PanelError("این مرحله دیگر فعال نیست. دوباره دکمهٔ اضافه‌کردن به پنل را بزن.")
         if entering_name:
+            draft.pop("host_template", None)
             draft["remark"] = value
             draft.pop("host_address", None)
             await ask_panel_host_address(message, state, user_id, ticket, draft)
@@ -8130,7 +8234,7 @@ async def panel_button(update, context):
                     draft.pop("confirm_nonce", None)
                     pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
                     state.update(step="host_name", ticket=ticket)
-                    await message.reply_text("اسم دلخواه Host رو بفرست. پرچم و ایموجی هم می‌تونی بذاری. مثلاً 🇩🇪 آلمان ۱")
+                    await show_host_templates(message, state, user_id)
                 elif not draft.get("started") and (operation == "address" or not draft.get("host_address")):
                     await ask_panel_host_address(message, state, user_id, ticket, draft)
                 else:
@@ -8184,6 +8288,9 @@ async def panel_button(update, context):
                     raise pasarguard.PanelError(
                         f"{done}، اما ثبت Host کامل نشد. {error} برای تلاش دوباره همان دکمهٔ ثبت را بزن."
                     ) from None
+            if existing is None:
+                with ADMIN_DB:
+                    host_templates.complete(ADMIN_DB, user_id, draft)
             draft["completed"] = True
             draft["node"] = {"name": node["name"], "address": node["address"]}
             pasarguard.update_install(ADMIN_DB, SERVER_CIPHER, user_id, ticket, draft)
@@ -12599,6 +12706,8 @@ async def handle_text(update, context):
     if state.get("panel_install_step") in {"domain", "email", "confirm"}:
         await panel_install_text(update, context)
         return
+    if state.get("pasarguard", {}).get("step") == "template_input":
+        return await host_template_text(update, context)
     if state.get("pasarguard", {}).get("step") == "dns_search":
         await pg_dns_input(update, context)
         return
@@ -12920,6 +13029,9 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(node_history_button, pattern=(
         r"^(?:node_history(?::[0-9]{1,8})?|nm:(?:pick|read|rebuild):[0-9]{1,19}|nm:confirm:[0-9]{1,19}:[a-f0-9]{16})$"
+    )))
+    add(CallbackQueryHandler(host_template_button, pattern=(
+        r"^(?:pg:templates|pgt:[a-f0-9]{16}:(?:add|page:[0-9]{1,8}|(?:manage|edit|delete|confirm|pick):[0-9]{1,19}))$"
     )))
     add(CallbackQueryHandler(panel_install_button, pattern=r"^pg:install(?::confirm:[a-f0-9]{16})?$"))
     add(CallbackQueryHandler(select, pattern=r"^(ssh|node|ssl|on|off|update)$"))
