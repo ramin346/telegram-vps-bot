@@ -753,6 +753,8 @@ async def nan_details(message, state, key, name, order):
             rows.append([("🔄 ساخت چرخه با این سرور", "cycle")])
         if (order.get("extend") or {}).get("prices"):
             rows.append([("📅 تمدید با موجودی", "extend")])
+            if "1" in order["extend"]["prices"] and order["extend"].get("unit", "hours") == "hours":
+                rows.append([("⏱ تمدید ساعتی پشت‌سرهم", "hourly")])
         actions = list(nanvps.POWER) if order["type"] == "vps" else ["reboot"]
         rows.append([(nanvps.POWER[action], action) for action in actions])
         if server.get("password"):
@@ -1690,6 +1692,8 @@ async def run_nan_cycle(context, uid, cid):
     now = int(time.time())
     if not p or p["paused"] or (p["due"] > now and "buy_at" in p):
         return
+    if p.get("remote") in NAN_BATCHES or p.get("new_remote") in NAN_BATCHES:
+        return
     CYCLE_BUSY.add((uid, cid))
     try:
         try:
@@ -1724,9 +1728,156 @@ async def nan_picker(msg, state, page=0):
         pages.append(("بعدی", f"more{page+1}"))
     if pages:
         rows.append(pages)
+    if field == "hours" and state.get("hourly"):
+        rows.append([("⏱ تمدید ساعتی پشت‌سرهم", "hourly")])
     rows.append([("انصراف", "edit" if state.get("step") == "edit_pick" else "list")])
     hint = " برای جست‌وجو نماد ارز مثل USDT را بفرست." if field == "coin" else ""
     await msg.reply_text(f"NanVPS · {title} را انتخاب کن." + hint, reply_markup=nonce_keyboard(state, rows, "nx"))
+
+
+# One manual batch per provider order, including orders shared across accounts.
+NAN_BATCHES = {}
+
+
+def batch_expiry(order):
+    try:
+        expiry = cycle_expiry(order)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        raise nanvps.APIError("زمان انقضای سرویس مشخص نیست.") from None
+    if order.get("status") != "active" or expiry <= time.time():
+        raise nanvps.APIError("سرویس فعال نیست یا زمان آن تمام شده.")
+    return expiry
+
+
+async def batch_quote(msg, uid, state, value):
+    if not value.isdecimal() or len(value) > 4 or int(value) < 1:
+        return await msg.reply_text("تعداد ساعت را با یک عدد صحیح از ۱ تا ۹۹۹۹ بفرست.")
+    count = int(value)
+    try:
+        name, order = await nan_order(uid, state["key"])
+        expiry = batch_expiry(order)
+        unit = cycle_renew_price(order)
+        wallet_id = cycle_wallet(uid)
+        funds = await nanvps.balance(nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid))
+    except (nanvps.APIError, InvalidToken) as exc:
+        return await msg.reply_text(str(exc) if isinstance(exc, nanvps.APIError) else "کلید ذخیره‌شده خوانده نشد.")
+    total = unit * count
+    label = name + " · " + (nan_address(order) or order["orderId"])
+    text = (f"تمدید ساعتی پشت‌سرهم · {label}\n{count} پرداخت یک‌ساعته با نرخ فعلی {unit} دلار"
+            f"\nجمع برآوردی {total} دلار · موجودی {funds} دلار")
+    if funds < total:
+        return await msg.reply_text(text + "\nموجودی کافی نیست. تعداد کمتری بفرست.",
+                                    reply_markup=nonce_keyboard(state, [[("انصراف","refresh")]], "nx"))
+    state.update(step="batch_confirm", count=count, limit=total, remote=order["orderId"],
+                 expiry=expiry, wallet_id=wallet_id, label=label, deadline=time.monotonic()+300)
+    await msg.reply_text(text + "\nپرداخت‌ها همین حالا انجام می‌شوند. اگر هزینهٔ مرحلهٔ بعد از مبلغ باقی‌مانده بیشتر شود، ادامه نمی‌دهم."
+                         "\nاین تمدید دستی جدا از بودجهٔ چرخه است.",
+                         reply_markup=nonce_keyboard(state, [[("✅ تأیید و پرداخت", "confirm")],
+                                                             [("تغییر تعداد", "hourly"), ("لغو", "refresh")]], "nx"))
+
+
+async def batch_verify(uid, key, remote, previous):
+    # Poll the order only. Never resend a charge on a stale or missing response.
+    for delay in (0, 2, 4, 8, 15, 30, 30, 30):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            _, order = await nan_order(uid, key)
+        except nanvps.APIError:
+            continue
+        if order["orderId"] != remote:
+            raise nanvps.APIError("شناسهٔ سفارش تغییر کرده است.")
+        expiry = batch_expiry(order)
+        if expiry >= previous + 3600:
+            return order
+    raise nanvps.APIError("افزایش یک‌ساعتهٔ انقضا هنوز تأیید نشده است.")
+
+
+async def run_hourly_batch(app, uid, job):
+    key, remote, count = job["key"], job["remote"], job["count"]
+    done, spent, expiry = 0, Decimal(0), job["expiry"]
+    pending = False
+    progress = None
+    status = "✅ تمدید کامل شد."
+    cancel = InlineKeyboardMarkup([[colored_button("⏹ توقف بعد از پرداخت جاری", "nan:halt:"+job["stop_id"])]])
+    try:
+        progress = await app.bot.send_message(uid, f"⏳ {job['label']} · شروع {count} تمدید یک‌ساعته", reply_markup=cancel)
+        _, order = await nan_order(uid, key)
+        while done < count:
+            if job["stop"] or not app.running:
+                status = "تمدیدهای باقی‌مانده متوقف شدند."
+                break
+            if order["orderId"] != remote or batch_expiry(order) != expiry:
+                raise nanvps.APIError("سفارش یا زمان انقضا تغییر کرد. وضعیت را دوباره بررسی کن.")
+            price = cycle_renew_price(order)
+            if spent + price > job["limit"]:
+                raise nanvps.APIError("قیمت مرحلهٔ بعد از بودجهٔ تأییدشده بیشتر است.")
+            wallet = nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
+            if cycle_wallet(uid) != job["wallet_id"] or await nanvps.balance(wallet) < price:
+                raise nanvps.APIError("کلید موجودی تغییر کرده یا موجودی کافی نیست.")
+            current, _, token = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+            if current != remote or cycle_wallet(uid) != job["wallet_id"] or not user_has_access(uid):
+                raise nanvps.APIError("سفارش، دسترسی یا کلید موجودی تغییر کرد.")
+            if job["stop"] or not app.running:
+                status = "تمدیدهای باقی‌مانده متوقف شدند."
+                break
+            pending = True
+            result = await nanvps.commerce("/extend", bearer=token,
+                body=dict(hours=1, balanceToken=wallet, payinCurrency="BALANCE"))
+            if result.get("orderId") != remote:
+                raise nanvps.APIError("شناسهٔ پاسخ تمدید معتبر نیست.")
+            actual = nanvps.amount(result.get("priceUsd", price))
+            order = await batch_verify(uid, key, remote, expiry)
+            expiry = batch_expiry(order)
+            pending = False
+            spent += actual
+            done += 1
+            if spent > job["limit"]:
+                raise nanvps.APIError("مبلغ برداشت‌شده از جمع تأییدشده بیشتر شد. پرداخت را بررسی کن.")
+            if done < count:
+                try:
+                    await progress.edit_text(f"{job['label']}\n{done} از {count} تمدید تأیید شد · {spent} دلار",
+                                             reply_markup=cancel)
+                except TelegramError:
+                    pass
+    except Exception as exc:
+        status = "⏸ " + (str(exc) if isinstance(exc, nanvps.APIError) else "تمدید متوقف شد. وضعیت سرویس را بررسی کن.")
+        if pending:
+            status += f"\nمرحلهٔ {done+1} تأیید نشد. قبل از تکرار، انقضا و تراکنش‌ها را بررسی کن."
+    finally:
+        NAN_BATCHES.pop(remote, None)
+    if progress is not None:
+        try:
+            await progress.edit_reply_markup(reply_markup=None)
+        except TelegramError:
+            pass
+    until = datetime.fromtimestamp(expiry, ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+    await app.bot.send_message(uid, f"{job['label']}\n{status}\nتأییدشده {done} از {count} ساعت · جمع {spent} دلار"
+                               f"\nآخرین انقضای تأییدشده به وقت تهران · {until}",
+                               reply_markup=InlineKeyboardMarkup([[colored_button("مشاهدهٔ سرویس", f"nan:view:{key}")]]))
+
+
+def launch_hourly_batch(app, uid, state):
+    job = dict(state, uid=uid, stop=False, stop_id=secrets.token_hex(8))
+    state.clear()
+    remote = job["remote"]
+    if time.monotonic() > job["deadline"]:
+        raise nanvps.APIError("مهلت تأیید تمام شده. دوباره تعداد ساعت را انتخاب کن.")
+    if remote in NAN_BATCHES:
+        raise nanvps.APIError("تمدید همین سرویس در حال اجراست.")
+    for owner, cid in CYCLE_BUSY:
+        plan = cycle_load(owner, cid)
+        if plan and remote in (plan.get("remote"), plan.get("new_remote")):
+            raise nanvps.APIError("چرخه در حال اجرای عملیات است. بعد از پایان این مرحله دوباره تلاش کن.")
+    for plan in cycle_plans(uid):
+        for prefix in ("", "new_"):
+            if plan.get(prefix+"remote") != remote:
+                continue
+            if (plan.get("phase") == "locked" or
+                    job["expiry"] <= plan.get(prefix+"renewed_from", 0)):
+                raise nanvps.APIError("نتیجهٔ عملیات قبلی چرخه هنوز مشخص نیست. وضعیت سرویس را بررسی کن.")
+    NAN_BATCHES[remote] = job
+    app.create_task(run_hourly_batch(app, uid, job))
 
 
 async def nan_quote(uid, state):
@@ -1753,6 +1904,7 @@ async def nan_checkout(msg, uid, state, action, key):
         if action == "extend":
             name, order = await nan_order(uid, key)
             prices = (order.get("extend") or {}).get("prices") or {}
+            state["hourly"] = "1" in prices and order["extend"].get("unit", "hours") == "hours"
             state["labels"].append(name + " · " + (nan_address(order) or order["orderId"]))
             state["choices"] = ("hours", "مدت تمدید", [
                 (int(h), f"{h} ساعت · {nanvps.amount(p)} USD") for h, p in prices.items() if h.isdigit()])
@@ -1966,6 +2118,12 @@ async def nan_button(update, context):
     msg, uid = q.message, update.effective_user.id
     state = context.user_data.get("nanvps", {})
     try:
+        if q.data.startswith("nan:halt:"):
+            for job in NAN_BATCHES.values():
+                if job["uid"] == uid and job["stop_id"] == q.data.split(":")[2]:
+                    job["stop"] = True
+                    return await msg.reply_text("پرداخت جدیدی شروع نمی‌شود. نتیجهٔ مرحلهٔ جاری را بررسی می‌کنم.")
+            return await msg.reply_text("این تمدید دیگر فعال نیست.")
         if q.data.startswith("nx:"):
             _, nonce, action = q.data.split(":")
             if nonce != state.get("nonce"):
@@ -1977,6 +2135,21 @@ async def nan_button(update, context):
             state = context.user_data["nanvps"] = {}
             _, action, *args = q.data.split(":")
             key = int(args[0]) if args else 0
+        if action == "hourly" and key and state.get("step") in ("details","choose","batch_confirm"):
+            nanvps.wallet(ADMIN_DB, SERVER_CIPHER, uid)
+            state.clear()
+            state.update(step="batch_hours", key=key)
+            return await msg.reply_text("چند بار یک ساعت تمدید کنم؟ عدد دلخواه را بفرست یا انتخاب کن.",
+                reply_markup=nonce_keyboard(state, [[(f"{n} ساعت",f"hours{n}") for n in (3,5,7)],
+                                                    [("لغو","refresh")]], "nx"))
+        if action.startswith("hours") and state.get("step") == "batch_hours":
+            return await batch_quote(msg, uid, state, action[5:])
+        if action == "confirm" and state.get("step") == "batch_confirm":
+            return launch_hourly_batch(context.application, uid, state)
+        if key and action in ("confirm","extend") and NAN_BATCHES:
+            remote, _, _ = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+            if remote in NAN_BATCHES:
+                raise nanvps.APIError("ابتدا تمدید ساعتی این سرویس را تمام یا متوقف کن.")
         if action == "invoice":
             _, text = await nan_invoice(uid, key)
             return await msg.reply_text(text, protect_content=True, disable_web_page_preview=True,
@@ -2067,6 +2240,8 @@ async def nan_text(update, context):
     msg, uid = update.message, update.effective_user.id
     state = context.user_data["nanvps"]
     value = msg.text.strip()
+    if state["step"] == "batch_hours":
+        return await batch_quote(msg, uid, state, value)
     if state["step"] == "top_amount":
         return await nan_top_amount(msg, state, value)
     if state["step"] == "top_coin":
@@ -10382,8 +10557,8 @@ async def backup_button(update, context):
         clear(context)
         try:
             async with ROTATION_LOCK:
-                if CYCLE_BUSY:
-                    await message.reply_text("چرخه NanVPS در حال اجراست. پس از پایان مرحله دوباره تلاش کن.")
+                if CYCLE_BUSY or NAN_BATCHES:
+                    await message.reply_text("چرخه یا تمدید NanVPS در حال اجراست. پس از پایان مرحله دوباره تلاش کن.")
                     return
                 database_backup.replace_data(ADMIN_DB, rows)
         except sqlite3.Error:
@@ -12816,7 +12991,7 @@ async def handle_text(update, context):
     if state.get("gcore", {}).get("step") in {"token", "origin", "hostname", "account_name", "rename", "search"}:
         await gcore_text(update, context)
         return
-    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input", "cycle_cap", "rate_input", "edit_input", "top_amount", "top_coin"):
+    if state.get("nanvps", {}).get("step") in ("token", "wallet", "rename", "cycle_input", "cycle_cap", "rate_input", "edit_input", "batch_hours", "top_amount", "top_coin"):
         await nan_text(update, context)
         return
     if state.get("nocthost", {}).get("step") in {"key", "label", "amount"}:
@@ -13136,8 +13311,8 @@ if __name__ == "__main__":
     ))
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
-        r"^(?:nan:(?:topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|ratedaily|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|(?:pick|more)[0-9]{1,5}))$"
+        r"^(?:nan:(?:halt:[a-f0-9]{16}|topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|ratedaily|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|hourly|hours[357]|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
