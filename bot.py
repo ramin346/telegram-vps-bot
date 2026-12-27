@@ -478,6 +478,9 @@ def init_servers(db):
         db.execute("CREATE TABLE IF NOT EXISTS doprax_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         shelter.init(db)
         nanvps.init(db)
+        db.execute("""CREATE TABLE IF NOT EXISTS nan_expiry_alerts(
+            order_id INTEGER PRIMARY KEY REFERENCES nanvps_orders(id) ON DELETE CASCADE,
+            enabled INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0)""")
         init_cycles(db)
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS gcore_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
@@ -755,6 +758,8 @@ async def nan_details(message, state, key, name, order):
             rows.append([("📅 تمدید با موجودی", "extend")])
             if "1" in order["extend"]["prices"] and order["extend"].get("unit", "hours") == "hours":
                 rows.append([("⏱ تمدید ساعتی پشت‌سرهم", "hourly")])
+        rows.append([("🔔 هشدار یک ساعت قبل · روشن" if nan_alert_enabled(key)
+                      else "🔕 هشدار یک ساعت قبل · خاموش", "alert")])
         actions = list(nanvps.POWER) if order["type"] == "vps" else ["reboot"]
         rows.append([(nanvps.POWER[action], action) for action in actions])
         if server.get("password"):
@@ -1962,6 +1967,79 @@ async def nan_checkout(msg, uid, state, action, key):
     await msg.reply_text(text, reply_markup=InlineKeyboardMarkup([[colored_button("مشاهده سرویس", f"nan:view:{key}")]]))
 
 
+def nan_alert_enabled(key):
+    row = ADMIN_DB.execute("SELECT enabled FROM nan_expiry_alerts WHERE order_id=?", (key,)).fetchone()
+    return row is None or bool(row[0])
+
+
+def nan_alert_schedule(key, due, sent=0):
+    with ADMIN_DB:
+        ADMIN_DB.execute("""UPDATE nan_expiry_alerts SET due=?, notified=max(notified,?)
+                            WHERE order_id=?""", (due, sent, key))
+
+
+async def nan_expiry_check(bot, uid, key, remote):
+    now = int(time.time())
+    if not user_has_access(uid):
+        nan_alert_schedule(key, now + 900)
+        return
+    if remote in NAN_BATCHES:
+        return
+    try:
+        name, order = await nan_order(uid, key)
+        row = ADMIN_DB.execute("""SELECT a.notified FROM nan_expiry_alerts a
+            JOIN nanvps_orders o ON o.id=a.order_id
+            WHERE o.user_id=? AND o.id=? AND o.remote=? AND a.enabled=1""", (uid,key,remote)).fetchone()
+        if (not row or order["orderId"] != remote or remote in NAN_BATCHES
+                or not user_has_access(uid)):
+            return
+        now = int(time.time())
+        if order.get("status") in ("expired","destroyed","refunded","cancelled","error"):
+            nan_alert_schedule(key, 0)
+            return
+        if order.get("status") != "active":
+            nan_alert_schedule(key, now + 120)
+            return
+        expiry = cycle_expiry(order)
+        left = expiry - now
+        if left <= 0:
+            nan_alert_schedule(key, now + 300)
+        elif left > 3600:
+            nan_alert_schedule(key, min(expiry - 3600, now + 1800))
+        elif row[0] >= expiry:
+            nan_alert_schedule(key, min(expiry, now + 300))
+        else:
+            until = datetime.fromtimestamp(expiry, ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
+            minutes = (left + 59) // 60
+            await bot.send_message(chat_id=uid, text=(
+                f"⏰ هشدار انقضای NanVPS · {name}\n"
+                f"IP · {nan_address(order) or '—'}\n"
+                f"حدود {minutes} دقیقه تا انقضا\nزمان پایان به وقت تهران · {until}"),
+                reply_markup=InlineKeyboardMarkup([[
+                    colored_button("📅 مشاهده و تمدید سرویس", f"nan:view:{key}")
+                ]]), protect_content=True)
+            nan_alert_schedule(key, min(expiry, now + 300), expiry)
+    except (nanvps.APIError, InvalidToken, TelegramError, KeyError, ValueError, TypeError,
+            AttributeError, OverflowError, OSError):
+        # A failed lookup or Telegram delivery does not consume the reminder.
+        nan_alert_schedule(key, now + 60)
+
+
+async def nan_expiry_job(context):
+    now = int(time.time())
+    with ADMIN_DB:
+        # Include orders saved before this update, imports and automatic purchases.
+        ADMIN_DB.execute("""INSERT OR IGNORE INTO nan_expiry_alerts(order_id,due)
+                            SELECT id,1 FROM nanvps_orders""")
+        rows = ADMIN_DB.execute("""SELECT o.user_id,o.id,o.remote FROM nan_expiry_alerts a
+            JOIN nanvps_orders o ON o.id=a.order_id WHERE a.enabled=1 AND a.due BETWEEN 1 AND ?
+            ORDER BY a.due,o.id LIMIT 16""", (now,)).fetchall()
+        ADMIN_DB.executemany("UPDATE nan_expiry_alerts SET due=? WHERE order_id=?",
+                             [(now+30,key) for _,key,_ in rows])
+    for i in range(0, len(rows), 4):
+        await asyncio.gather(*(nan_expiry_check(context.bot,*row) for row in rows[i:i+4]))
+
+
 async def nan_delivery_job(context):
     now = int(time.time())
     db = ADMIN_DB
@@ -2211,6 +2289,11 @@ async def nan_button(update, context):
                 [colored_button("🔄 وضعیت سرور", f"nan:view:{key}")]]))
             return
         name, order = await nan_order(uid, key)
+        if action == "alert" and state.get("step") == "details":
+            enabled = not nan_alert_enabled(key)
+            with ADMIN_DB:
+                ADMIN_DB.execute("""INSERT INTO nan_expiry_alerts(order_id,enabled,due) VALUES(?,?,1)
+                    ON CONFLICT(order_id) DO UPDATE SET enabled=excluded.enabled, due=1""", (key,int(enabled)))
         if action in ("password", "save"):
             server = order.get("server") or {}
             password = server.get("password")
@@ -2291,6 +2374,7 @@ async def nan_text(update, context):
         return
     key = nanvps.save(ADMIN_DB, SERVER_CIPHER, uid, value, order, nan_address(order))
     _, name, _ = nanvps.credentials(ADMIN_DB, SERVER_CIPHER, uid, key)
+    nan_alert_schedule(key, 1)
     await nan_details(msg, state, key, name, order)
 
 
@@ -13312,7 +13396,7 @@ if __name__ == "__main__":
     add(CallbackQueryHandler(gcore_button, pattern=r"^(?:gcore|gc:(?:add|search|list:[0-9]{1,18}:[0-9]{1,8}|(?:account|key|new|usage|rename|page):[0-9]{1,18}|[a-f0-9]{16}:(?:HTTP|HTTPS|confirm)))$"))
     add(CallbackQueryHandler(nan_button, pattern=(
         r"^(?:nan:(?:halt:[a-f0-9]{16}|topup|bills|cycles|list|add|buy|balance|wallet|(?:invoice|view|page):[0-9]{1,19})|nx:[a-f0-9]{16}:"
-        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|ratedaily|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|hourly|hours[357]|(?:pick|more)[0-9]{1,5}))$"
+        r"(?:list|rename|refresh|password|save|start|stop|reboot|forget|confirm|cycle|cycles|toggle|drop|ccap|ratebuy|raterenew|rateswitch|ratedaily|rateok|ed(?:it|pause|save|interval|overlap|cap|dns|spec)|(?:plan|cpage)[0-9]{1,19}|extend|alert|hourly|hours[357]|(?:pick|more)[0-9]{1,5}))$"
     )))
     add(CallbackQueryHandler(nocthost_button, pattern=r"^(?:nocthost|nh:(?:key|list|new|balance|topup|deposits)|np:[a-f0-9]{16}:(?:(?:pick|page):[0-9]{1,8}|list|ipv4|nat|refresh|windows|root_password|start|stop|reboot|delete|confirm))$"))
     add(CallbackQueryHandler(datacenter_node_button, pattern=r"^dcnode:[a-f0-9]{16}:(?:install|usage)$"))
@@ -13436,6 +13520,7 @@ if __name__ == "__main__":
     application.job_queue.run_repeating(dispatch_nan_cycles, interval=30, first=20)
     application.job_queue.run_repeating(balance_alert_job, interval=900, first=35)
     application.job_queue.run_repeating(nan_topup_job, interval=60, first=25)
+    application.job_queue.run_repeating(nan_expiry_job, interval=30, first=12)
     application.job_queue.run_repeating(nan_delivery_job, interval=15, first=8)
     application.job_queue.run_repeating(cloud_saved_job, interval=60, first=10)
     application.job_queue.run_repeating(replacement_job, interval=30, first=15)
