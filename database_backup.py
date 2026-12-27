@@ -55,6 +55,8 @@ TABLES = {
     "cloudflare_accounts": (("user_id", "i"), ("token", "s")),
     "cloudflare_profiles": (("id", "i"), ("user_id", "i"), ("name", "t"), ("token", "s")),
     "vultr_accounts": (("user_id", "i"), ("token", "s")),
+    "pg_saved_domains": (("id","i"), ("user_id","i"), ("account_id","i?"), ("zone_id","t"),
+                         ("record_id","t"), ("name","t"), ("kind","t")),
     "pg_host_templates": (("id","i"), ("user_id","i"), ("sample","t"), ("last_number","n")),
     "pasarguard_accounts": (("user_id", "i"), ("url", "t"), ("credentials", "s"),
                            ("core_id", "i?"), ("inbound", "t?"), ("next_number", "i")),
@@ -146,7 +148,7 @@ def restore_file(data, password, storage_cipher):
     section = "schema"
     try:
         contents = json.loads(payload)
-        optional = {"pg_host_templates", "shelter_accounts", "balance_levels", "shelter_orders", "nan_topups", "nanvps_balances", "nanvps_pending", "nanvps_orders", "linode_passwords", "bot_preferences", "menu_sticker", "menu_settings", "ai_keys", "ai_settings", "ai_posts", "ai_votes", "config_last_post", "config_votes", "config_publish", "config_posted", "config_sources", "config_schedule", "config_seen", "individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
+        optional = {"pg_saved_domains", "pg_host_templates", "shelter_accounts", "balance_levels", "shelter_orders", "nan_topups", "nanvps_balances", "nanvps_pending", "nanvps_orders", "linode_passwords", "bot_preferences", "menu_sticker", "menu_settings", "ai_keys", "ai_settings", "ai_posts", "ai_votes", "config_last_post", "config_votes", "config_publish", "config_posted", "config_sources", "config_schedule", "config_seen", "individual_license_required", "linode_profiles", "gcore_profiles", "gcore_accounts", "kamatera_profiles", "nocthost_accounts", "doprax_accounts", "mizbanertebat_accounts", "bot_users", "license_codes", "timed_licenses", "server_resource_watches", "quality_targets", "dns_watches", "aws_accounts", "pasarguard_accounts", "node_replacements", "host_monitor_settings", "cherry_accounts", "cloud_saved_names", "cloud_saved_pending", "dns_rotations", "vultr_accounts", "server_folders", "server_folder_members", "host_monitors", "cloudflare_profiles"}
         if not isinstance(contents, dict) or not TABLES.keys() - optional <= contents.keys() <= TABLES.keys():
             raise ValueError
         if isinstance(contents.get("config_publish"), list):
