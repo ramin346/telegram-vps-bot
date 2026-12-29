@@ -5334,10 +5334,8 @@ async def show_servers(update, context, page=0):
         """, (user_id, folder_id, page * 8)).fetchall()
     if not rows and page:
         return await show_servers(update, context, page - 1)
-    if not rows and state.get("action") == "panel_install":
-        await message.reply_text("ابتدا سرور را در «سرورهای من» ذخیره کن.", reply_markup=panel_menu())
-        return
-    if not rows and state.get("action"):
+    installing_panel = state.get("action") == "panel_install"
+    if not rows and state.get("action") and not installing_panel:
         await ask_address(message)
         return
     token = server_list_token(state)
@@ -5352,11 +5350,14 @@ async def show_servers(update, context, page=0):
         navigation.append(InlineKeyboardButton("بعدی", callback_data=f"s:{token}:page:{page + 1}"))
     if navigation:
         keyboard.append(navigation)
-    if state.get("action") and state["action"] != "panel_install":
+    if state.get("action"):
         keyboard.append([InlineKeyboardButton("➕ سرور جدید", callback_data=f"s:{token}:new:0")])
     back = "cancel" if folder_id is None and search_ip is None else f"s:{token}:folders_page:0"
     keyboard.append([InlineKeyboardButton("بازگشت", callback_data=back)])
     title = "یک سرور انتخاب کن." if rows else "در این پوشه سروری نیست."
+    if installing_panel:
+        title = ("برای نصب پنل پاسارگارد، سرور ذخیره‌شده را انتخاب کن یا «سرور جدید» را بزن."
+                 if rows else "برای نصب پنل پاسارگارد روی یک VPS، «سرور جدید» را بزن.")
     if search_ip is not None:
         title = f"نتیجهٔ جست‌وجوی {search_ip}\n" + (
             "یک سرور انتخاب کن." if rows else "سروری با این IP پیدا نشد."
@@ -5463,6 +5464,9 @@ async def server_button(update, context):
         return
     if verb == "new":
         state.pop("servers_token")
+        if state.get("action") == "panel_install":
+            clear(context)
+            state.update(action="panel_install", new_panel_server=True)
         await ask_address(query.message)
         return
     server_id = number
@@ -7729,6 +7733,10 @@ async def panel_install_button(update, context):
             or query.data.rsplit(":", 1)[1] != state.get("panel_install_nonce")):
         await query.message.reply_text("این درخواست نصب منقضی شده است.", reply_markup=panel_menu())
         return
+    if state.get("new_panel_server"):
+        state["panel_install_step"] = "connect"
+        state.pop("panel_install_nonce")
+        return await ask_password(query.message, state, private_owner(update))
     row = ADMIN_DB.execute(
         "SELECT host, port, username, secret FROM servers WHERE user_id = ? AND id = ?",
         (update.effective_user.id, state["saved_server_id"]),
@@ -13196,6 +13204,9 @@ async def handle_text(update, context):
             await message.reply_text("نام کاربری معتبر نیست. دوباره بفرست.")
             return
         state["username"] = username
+        if state.get("new_panel_server"):
+            state["panel_install_step"] = "domain"
+            return await message.reply_text("ساب‌دامنهٔ پنل را بفرست. مثلاً panel.example.com. پس از تأیید نصب، روش ورود SSH را انتخاب می‌کنی.")
         await ask_password(message, state, private_owner(update))
         return
     if "client" not in state:
@@ -13221,6 +13232,9 @@ async def handle_text(update, context):
 async def login_server(update, context, password, remember=True, *, pkey=None, key_data=None):
     state = context.user_data
     message = update.effective_message
+    if state.get("action") == "panel_install" and state.get("panel_install_step") != "connect":
+        await message.reply_text("ابتدا مشخصات نصب پنل را تأیید کن.")
+        return False
     try:
         client = await asyncio.to_thread(
             connect, *state["address"], state["username"], password, pkey,
