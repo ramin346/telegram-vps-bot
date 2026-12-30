@@ -11,8 +11,8 @@ import nanvps
 
 class Expiry(IsolatedAsyncioTestCase):
     def setUp(self):
-        tmp = self.enterContext(TemporaryDirectory())
-        with patch.object(Path, "home", return_value=Path(tmp)):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        with patch.object(Path, "home", return_value=self.home):
             self.db, _ = bot.load_admins()
             self.cipher = bot.init_servers(self.db)
         self.addCleanup(self.db.close)
@@ -89,3 +89,48 @@ class Expiry(IsolatedAsyncioTestCase):
         await self.tick(300)
         self.request.assert_awaited_once()
         self.ctx.bot.send_message.assert_not_awaited()
+
+    async def test_all_thresholds_and_new_lease(self):
+        send = self.ctx.bot.send_message
+        await self.tick()
+        await self.tick(1799)
+        send.assert_awaited_once()
+        await self.tick(1)
+        await self.tick(1199)
+        self.assertEqual(send.await_count,2)
+        await self.tick(1)
+        await self.tick(300)
+        self.assertEqual(send.await_count,3)
+        for call, minutes in zip(send.await_args_list, (60,30,10)):
+            self.assertIn(f"{minutes} دقیقه", call.kwargs["text"])
+        self.expire_in(3900)
+        await self.tick(300)
+        self.assertEqual(send.await_count,4)
+
+    async def test_late_poll_skips_missed_warnings(self):
+        self.expire_in(540)
+        await self.tick()
+        await self.tick(300)
+        await self.tick(300)
+        self.ctx.bot.send_message.assert_awaited_once()
+        self.assertIn("9 دقیقه", self.ctx.bot.send_message.await_args.kwargs["text"])
+
+    async def test_old_database_and_backup_keep_hour_notice(self):
+        import database_backup as backup
+        with self.db:
+            self.db.execute("DROP TABLE nan_expiry_alerts")
+            self.db.execute("CREATE TABLE nan_expiry_alerts(order_id INTEGER PRIMARY KEY,enabled INTEGER,due INTEGER,notified INTEGER)")
+            self.db.execute("INSERT INTO nan_expiry_alerts VALUES(?,1,1,?)",(self.key,self.now+3600))
+        with patch.object(Path, "home", return_value=self.home):
+            bot.init_servers(self.db)
+        rows = backup.snapshot(self.db)
+        self.assertEqual(rows["nan_expiry_alerts"][0][-1],3600)
+        rows["nan_expiry_alerts"] = [rows["nan_expiry_alerts"][0][:4]]
+        data = backup.export_file(rows,self.cipher,"test-password")
+        restored = backup.restore_file(data,"test-password",self.cipher)
+        backup.replace_data(self.db,restored)
+        await self.tick()
+        self.ctx.bot.send_message.assert_not_awaited()
+        await self.tick(1800)
+        self.ctx.bot.send_message.assert_awaited_once()
+        self.assertIn("30 دقیقه",self.ctx.bot.send_message.await_args.kwargs["text"])

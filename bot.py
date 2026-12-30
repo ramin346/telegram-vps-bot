@@ -481,6 +481,9 @@ def init_servers(db):
         db.execute("""CREATE TABLE IF NOT EXISTS nan_expiry_alerts(
             order_id INTEGER PRIMARY KEY REFERENCES nanvps_orders(id) ON DELETE CASCADE,
             enabled INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0)""")
+        if "last_threshold" not in {row[1] for row in db.execute("PRAGMA table_info(nan_expiry_alerts)")}:
+            # Before this migration, every delivered notice was the one-hour notice.
+            db.execute("ALTER TABLE nan_expiry_alerts ADD COLUMN last_threshold INTEGER NOT NULL DEFAULT 3600")
         init_cycles(db)
         db.execute("CREATE TABLE IF NOT EXISTS nocthost_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS gcore_accounts (user_id INTEGER PRIMARY KEY, token BLOB NOT NULL)")
@@ -758,8 +761,8 @@ async def nan_details(message, state, key, name, order):
             rows.append([("📅 تمدید با موجودی", "extend")])
             if "1" in order["extend"]["prices"] and order["extend"].get("unit", "hours") == "hours":
                 rows.append([("⏱ تمدید ساعتی پشت‌سرهم", "hourly")])
-        rows.append([("🔔 هشدار یک ساعت قبل · روشن" if nan_alert_enabled(key)
-                      else "🔕 هشدار یک ساعت قبل · خاموش", "alert")])
+        rows.append([("🔔 هشدار ۶۰، ۳۰ و ۱۰ دقیقه · روشن" if nan_alert_enabled(key)
+                      else "🔕 هشدار ۶۰، ۳۰ و ۱۰ دقیقه · خاموش", "alert")])
         actions = list(nanvps.POWER) if order["type"] == "vps" else ["reboot"]
         rows.append([(nanvps.POWER[action], action) for action in actions])
         if server.get("password"):
@@ -1972,10 +1975,16 @@ def nan_alert_enabled(key):
     return row is None or bool(row[0])
 
 
-def nan_alert_schedule(key, due, sent=0):
+NAN_ALERT_THRESHOLDS = (3600, 1800, 600)
+
+
+def nan_alert_schedule(key, due, sent=None, threshold=None):
     with ADMIN_DB:
-        ADMIN_DB.execute("""UPDATE nan_expiry_alerts SET due=?, notified=max(notified,?)
-                            WHERE order_id=?""", (due, sent, key))
+        if sent is None:
+            ADMIN_DB.execute("UPDATE nan_expiry_alerts SET due=? WHERE order_id=?", (due, key))
+        else:
+            ADMIN_DB.execute("""UPDATE nan_expiry_alerts SET due=?, notified=?, last_threshold=?
+                                WHERE order_id=?""", (due, sent, threshold, key))
 
 
 async def nan_expiry_check(bot, uid, key, remote):
@@ -1987,7 +1996,7 @@ async def nan_expiry_check(bot, uid, key, remote):
         return
     try:
         name, order = await nan_order(uid, key)
-        row = ADMIN_DB.execute("""SELECT a.notified FROM nan_expiry_alerts a
+        row = ADMIN_DB.execute("""SELECT a.notified,a.last_threshold FROM nan_expiry_alerts a
             JOIN nanvps_orders o ON o.id=a.order_id
             WHERE o.user_id=? AND o.id=? AND o.remote=? AND a.enabled=1""", (uid,key,remote)).fetchone()
         if (not row or order["orderId"] != remote or remote in NAN_BATCHES
@@ -2004,10 +2013,13 @@ async def nan_expiry_check(bot, uid, key, remote):
         left = expiry - now
         if left <= 0:
             nan_alert_schedule(key, now + 300)
-        elif left > 3600:
-            nan_alert_schedule(key, min(expiry - 3600, now + 1800))
-        elif row[0] >= expiry:
-            nan_alert_schedule(key, min(expiry, now + 300))
+            return
+        # If polling was delayed, deliver only the most relevant remaining warning.
+        threshold = min((t for t in NAN_ALERT_THRESHOLDS if left <= t), default=None)
+        next_threshold = max((t for t in NAN_ALERT_THRESHOLDS if t < left), default=0)
+        due = min(expiry - next_threshold, now + (1800 if threshold is None else 300))
+        if threshold is None or row[0] > expiry or (row[0] == expiry and row[1] <= threshold):
+            nan_alert_schedule(key, due)
         else:
             until = datetime.fromtimestamp(expiry, ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")
             minutes = (left + 59) // 60
@@ -2018,7 +2030,7 @@ async def nan_expiry_check(bot, uid, key, remote):
                 reply_markup=InlineKeyboardMarkup([[
                     colored_button("📅 مشاهده و تمدید سرویس", f"nan:view:{key}")
                 ]]), protect_content=True)
-            nan_alert_schedule(key, min(expiry, now + 300), expiry)
+            nan_alert_schedule(key, due, expiry, threshold)
     except (nanvps.APIError, InvalidToken, TelegramError, KeyError, ValueError, TypeError,
             AttributeError, OverflowError, OSError):
         # A failed lookup or Telegram delivery does not consume the reminder.
@@ -8005,6 +8017,7 @@ async def show_panel_host_confirmation(message, user_id, ticket, draft, inbound)
         ])
     await message.reply_text(
         f"نود: {draft['node']['address']}\n"
+        "وضعیت‌های Host جدید · Active و On Hold\n"
         f"نام Host: {draft['remark']}\nآدرس Host: {draft['host_address']}\n"
         f"اینباند: {inbound}\n{summary}ثبت شود؟",
         reply_markup=InlineKeyboardMarkup(rows),

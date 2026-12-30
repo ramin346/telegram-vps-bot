@@ -70,7 +70,7 @@ TABLES = {
                    ("ticker","t"), ("due","n"), ("until_at","i")),
     "nanvps_balances": (("user_id", "i"), ("token", "s")),
     "nanvps_orders": (("id", "i"), ("user_id", "i"), ("remote", "t"), ("name", "t"), ("ip", "t"), ("token", "s")),
-    "nan_expiry_alerts": (("order_id","i"), ("enabled","n"), ("due","n"), ("notified","n")),
+    "nan_expiry_alerts": (("order_id","i"), ("enabled","n"), ("due","n"), ("notified","n"), ("last_threshold","n")),
     "nanvps_pending": (("order_id", "i"), ("due", "n"), ("attempts", "n")),
     "nocthost_accounts": (("user_id", "i"), ("token", "s")),
     "doprax_accounts": (("user_id", "i"), ("token", "s")),
@@ -166,6 +166,12 @@ def restore_file(data, password, storage_cipher):
             contents["linode_accounts"] = [
                 row + ["پیش‌فرض"] if isinstance(row, list) and len(row) == 2 else row
                 for row in legacy_linode
+            ]
+        alerts = contents.get("nan_expiry_alerts", [])
+        if isinstance(alerts, list):
+            contents["nan_expiry_alerts"] = [
+                row + [3600] if isinstance(row, list) and len(row) == 4 else row
+                for row in alerts
             ]
         rotations = contents.get("dns_rotations", [])
         if isinstance(rotations, list):

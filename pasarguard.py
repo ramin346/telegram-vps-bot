@@ -202,6 +202,7 @@ class Panel:
             return
         await self.request("POST", "host/", json={
             "remark": remark, "address": [ip], "inbound_tag": inbound, "priority": 0,
+            "status": ["active", "on_hold"],
         })
 
 
