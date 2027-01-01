@@ -213,8 +213,8 @@ def deploy(pair, run, state, report):
     )
 
 
-async def wizard(update, context, owner, servers, login, run):
-    q = update.callback_query
+async def wizard(update, context, owner, servers, login, run, *, added=None):
+    q = update.callback_query if added is None else None
     if update.effective_user.id != owner or update.effective_chat.type != "private":
         if q:
             await q.answer("فقط مالک اصلی")
@@ -224,7 +224,12 @@ async def wizard(update, context, owner, servers, login, run):
     s = context.user_data.get("backpack")
     if q:
         await q.answer()
-    if action == "new":
+    if added is not None:
+        role, sid = added
+        if not s or role not in ("iran", "out"):
+            return
+        action = f"pick{role}-{sid}" if sid != s.get("iran") else "out0"
+    elif action == "new":
         s = context.user_data["backpack"] = {
             "key": secrets.token_hex(4),
             "manual": set(),
@@ -253,6 +258,8 @@ async def wizard(update, context, owner, servers, login, run):
     if action == "cancel":
         context.user_data.pop("backpack", None)
         return await msg.edit_text("لغو شد.")
+    if action in ("addiran", "addout"):
+        return action[3:]
     saved = dict(servers())
     if action.startswith("pick"):
         role, sid = action[4:].split("-")
@@ -274,7 +281,8 @@ async def wizard(update, context, owner, servers, login, run):
         if nav:
             rows.append(nav)
         title = "🇮🇷 سرور ایران" if role == "iran" else "🌍 سرور خارج"
-        return await show(title if items else "دو سرور ذخیره‌شده لازم است.", rows)
+        rows.insert(0, [button("➕ افزودن سرور جدید", "add" + role)])
+        return await show(title + " را انتخاب کن یا با دسترسی root اضافه کن.", rows)
     if action == "path":
         return await show(
             "مسیر تست",

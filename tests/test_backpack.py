@@ -65,6 +65,40 @@ class BackPack(TestCase):
 
 
 class Wizard(IsolatedAsyncioTestCase):
+    async def test_add_both_from_empty_picker(self):
+        import bot
+        import sqlite3
+        from cryptography.fernet import Fernet
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE servers(id INTEGER PRIMARY KEY,user_id,host,port,username,secret,"
+                   "UNIQUE(user_id,host,port,username))")
+        ctx = SimpleNamespace(user_data={})
+        update = MagicMock()
+        update.effective_chat.type = "private"
+        update.effective_user.id = 1
+        update.effective_message = AsyncMock()
+        client = MagicMock()
+        with patch.multiple(bot, MAIN_OWNER_ID=1, ADMIN_DB=db, SERVER_CIPHER=Fernet(Fernet.generate_key()),
+                            connect=MagicMock(return_value=client), create=True):
+            update.callback_query = AsyncMock(data="bp:new")
+            await bot.backpack_button(update, ctx)
+            for role, host in [("iran", "a.example"), ("out", "a.example"), ("out", "b.example")]:
+                picker = ctx.user_data["backpack"]
+                self.assertIn("add" + role, picker["options"])
+                update.callback_query = AsyncMock(data=f"bp:{picker['key']}:add{role}")
+                await bot.backpack_button(update, ctx)
+                self.assertEqual(ctx.user_data["backpack_role"], role)
+                update.callback_query = None
+                ctx.user_data.update(address=(host, 22), username="root")
+                self.assertTrue(await bot.login_server(update, ctx, "test-password"))
+                self.assertEqual(picker["iran"], 1)
+                self.assertNotIn("action", ctx.user_data)
+            self.assertEqual(picker["out"], 2)
+            self.assertIn("ip6", picker["options"])
+            self.assertEqual(client.close.call_count, 3)
+
     async def test_flow(self):
         ctx = SimpleNamespace(user_data={})
         update = MagicMock()

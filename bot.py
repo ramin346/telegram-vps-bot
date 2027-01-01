@@ -12995,7 +12995,12 @@ async def downloader_button(update, context):
 
 
 async def backpack_button(update, context):
-    await backpack.wizard(update, context, MAIN_OWNER_ID, torrent_servers, torrent_login, run)
+    role = await backpack.wizard(update, context, MAIN_OWNER_ID, torrent_servers, torrent_login, run)
+    if role in ("iran", "out"):
+        picker = context.user_data["backpack"]
+        clear(context)
+        context.user_data.update(action="add_backpack_server", backpack=picker, backpack_role=role)
+        await ask_address(update.effective_message)
 
 
 def torrent_servers():
@@ -13223,6 +13228,9 @@ async def handle_text(update, context):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
             await message.reply_text("نام کاربری معتبر نیست. دوباره بفرست.")
             return
+        if state["action"] == "add_backpack_server" and username != "root":
+            await message.reply_text("برای نصب BackPack نام کاربری root لازم است.")
+            return
         state["username"] = username
         if state.get("new_panel_server"):
             state["panel_install_step"] = "domain"
@@ -13290,6 +13298,33 @@ async def login_server(update, context, password, remember=True, *, pkey=None, k
     except (paramiko.SSHException, ValueError):
         await message.reply_text("نشست SSH کامل نشد. همان IP و نام کاربری را در Termux یا کنسول سرور امتحان کن.")
         return False
+    if state["action"] == "add_backpack_server":
+        try:
+            if not private_operator(update):
+                clear(context)
+                return True
+            uid = update.effective_user.id
+            address, username = state["address"], state["username"]
+            save_server(uid, address, username, password, key_data)
+            sid, = ADMIN_DB.execute(
+                "SELECT id FROM servers WHERE user_id=? AND host=? AND port=? AND username=?",
+                (uid, *address, username),
+            ).fetchone()
+        except sqlite3.Error:
+            await message.reply_text("اتصال برقرار شد، اما ذخیرهٔ سرور ناموفق بود.")
+            return False
+        finally:
+            client.close()
+        role, picker = state["backpack_role"], state["backpack"]
+        clear(context)
+        context.user_data["backpack"] = picker
+        if sid == picker.get("iran"):
+            await message.reply_text("این سرور برای ایران انتخاب شده. سرور دیگری برای خارج انتخاب کن.")
+        else:
+            await message.reply_text("✅ سرور ذخیره و برای " + ("ایران" if role == "iran" else "خارج") + " انتخاب شد.")
+        await backpack.wizard(update, context, MAIN_OWNER_ID, torrent_servers, torrent_login, run,
+                              added=(role, sid))
+        return True
     if state["action"] == "add_sudoku_server":
         try:
             save_server(update.effective_user.id, state["address"], state["username"], password, key_data)
