@@ -4808,6 +4808,7 @@ async def register_commands(application):
     owner = public + [
         BotCommand("uploads", "⚙️ مدیریت آپلود پیشرفته"),
         BotCommand("downloads", "📥 دانلود منیجر"),
+        BotCommand("backpack", "🔗 تانل هوشمند BackPack"),
         BotCommand("movies", "🎬 فیلم و سریال"),
         BotCommand("resources", "📊 منابع میزبان ربات"),
         BotCommand("update", "🔄 به‌روزرسانی هرمس"),
