@@ -38,6 +38,7 @@ from telegram.ext import (
 )
 
 import aws_ec2
+import backpack
 import cherry
 import cloudflare
 import config_rename
@@ -683,6 +684,7 @@ def menu(owner):
     rows.append([colored_button("🔀 پورت تانل", "port_tunnel"), colored_button("✏️ تغییر اسم کانفیگ", "config_rename")])
     if owner:
         rows.append([colored_button("📥 دانلود منیجر", "dl:menu"), cinema.START])
+        rows.append([colored_button("🔗 تانل هوشمند BackPack", "bp:new")])
         rows.append([colored_button("🧩 نصب Sudoku", "sudoku_install")])
         rows.append([
             colored_button("👑 پنل مدیریت", "license_panel"),
@@ -12991,6 +12993,10 @@ async def downloader_button(update, context):
         await manager.menu(update.effective_message)
 
 
+async def backpack_button(update, context):
+    await backpack.wizard(update, context, MAIN_OWNER_ID, torrent_servers, torrent_login, run)
+
+
 def torrent_servers():
     return [(sid, server_label(host, port, user)) for sid, host, port, user in ADMIN_DB.execute(
         "SELECT id,host,port,username FROM servers WHERE user_id=? ORDER BY id DESC", (MAIN_OWNER_ID,))]
@@ -13381,6 +13387,8 @@ if __name__ == "__main__":
         handler.callback = navigation.track(handler.callback, user_has_access, stickers_enabled, custom_sticker)
         application.add_handler(handler)
 
+    add(CommandHandler("backpack", backpack_button))
+    add(CallbackQueryHandler(backpack_button, pattern=r"^bp:"))
     add(CommandHandler("movies", cinema_button))
     add(CallbackQueryHandler(cinema_button,pattern=cinema.PATTERN))
     add(CommandHandler(["downloads", "uploads"], downloader_button))
